@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""
+Signal tracker — the accountability layer.
+
+  tracker.py log        ingest today's report.json into SQLite
+  tracker.py evaluate   replay real prices against open calls, update states
+  tracker.py export     write out/open_calls.json for the analyst
+
+States: PENDING (entry not touched) -> TRIGGERED -> WON / LOST
+        PENDING -> EXPIRED (validity window passed untriggered)
+
+Conventions (deliberately conservative):
+- Entry is considered filled at the TOP of the entry zone when the day's low
+  touches the zone (you never get credited a better fill than realistic).
+- If stop and target are both touched the same day, it counts as a LOSS.
+- Crypto tickers map to Yahoo symbols (BTC -> BTC-USD).
+"""
+import datetime as dt
+import json
+import os
+import sqlite3
+import sys
+
+import yfinance as yf
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "out")
+DB = os.path.join(ROOT, "data", "calls.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pub_date TEXT, section TEXT, ticker TEXT, name TEXT, action TEXT,
+  currency TEXT, entry_lo REAL, entry_hi REAL, stop_loss REAL,
+  target_1 REAL, target_2 REAL, validity_days INTEGER, alloc_pct REAL,
+  risk_tier TEXT, conviction TEXT,
+  status TEXT DEFAULT 'PENDING',
+  trigger_date TEXT, entry_fill REAL,
+  close_date TEXT, close_price REAL,
+  pct_return REAL, r_multiple REAL,
+  last_price REAL, updated TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+"""
+
+
+def db() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(DB), exist_ok=True)
+    conn = sqlite3.connect(DB)
+    conn.executescript(SCHEMA)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def yahoo_symbol(ticker: str, section: str) -> str:
+    if section == "crypto" and not ticker.endswith("-USD"):
+        return ticker.upper() + "-USD"
+    return ticker
+
+
+# ------------------------------------------------------------------ log
+def log_report() -> None:
+    path = os.path.join(OUT, "report.json")
+    if not os.path.exists(path):
+        print("[tracker] no report.json; nothing to log")
+        return
+    with open(path) as f:
+        rep = json.load(f)
+    conn = db()
+    if not conn.execute("SELECT v FROM meta WHERE k='inception'").fetchone():
+        conn.execute(
+            "INSERT INTO meta VALUES ('inception', ?)", (rep["date"],)
+        )
+    n = 0
+    for i in rep.get("ideas", []):
+        dup = conn.execute(
+            "SELECT 1 FROM calls WHERE ticker=? AND status IN "
+            "('PENDING','TRIGGERED')",
+            (i["ticker"],),
+        ).fetchone()
+        if dup:
+            continue  # don't stack duplicate live calls on one ticker
+        conn.execute(
+            """INSERT INTO calls (pub_date, section, ticker, name, action,
+               currency, entry_lo, entry_hi, stop_loss, target_1, target_2,
+               validity_days, alloc_pct, risk_tier, conviction, updated)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                rep["date"], i["section"], i["ticker"], i.get("name", ""),
+                i.get("action", "BUY"), i.get("currency", "INR"),
+                i["entry_zone"][0], i["entry_zone"][1], i["stop_loss"],
+                i["target_1"], i.get("target_2"), i.get("validity_days", 5),
+                i.get("alloc_pct", 5), i.get("risk_tier", "MEDIUM"),
+                i.get("conviction", "MEDIUM"), rep["date"],
+            ),
+        )
+        n += 1
+    conn.commit()
+    print(f"[tracker] logged {n} new calls")
+
+
+# -------------------------------------------------------------- evaluate
+def evaluate() -> None:
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM calls WHERE status IN ('PENDING','TRIGGERED')"
+    ).fetchall()
+    today = dt.date.today()
+    for r in rows:
+        sym = yahoo_symbol(r["ticker"], r["section"])
+        start = r["trigger_date"] or r["pub_date"]
+        try:
+            hist = yf.download(
+                sym, start=start, interval="1d",
+                progress=False, auto_adjust=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[tracker] {sym} fetch failed: {e}")
+            continue
+        if hist.empty:
+            continue
+        if hasattr(hist.columns, "levels"):  # flatten multiindex
+            hist.columns = hist.columns.get_level_values(0)
+
+        status, trigger_date, entry_fill = (
+            r["status"], r["trigger_date"], r["entry_fill"],
+        )
+        close_date = close_price = pct = rmult = None
+        last = float(hist["Close"].iloc[-1])
+
+        for day, row in hist.iterrows():
+            lo, hi = float(row["Low"]), float(row["High"])
+            if status == "PENDING":
+                if lo <= r["entry_hi"]:
+                    status, trigger_date = "TRIGGERED", day.date().isoformat()
+                    entry_fill = r["entry_hi"]
+                elif (day.date() - dt.date.fromisoformat(r["pub_date"])).days \
+                        > r["validity_days"]:
+                    status = "EXPIRED"
+                    break
+            if status == "TRIGGERED":
+                hit_stop = lo <= r["stop_loss"]
+                hit_tgt = hi >= r["target_1"]
+                if hit_stop:  # conservative: same-day both-hit = loss
+                    status, close_price = "LOST", r["stop_loss"]
+                elif hit_tgt:
+                    status, close_price = "WON", r["target_1"]
+                if close_price:
+                    close_date = day.date().isoformat()
+                    break
+
+        if status == "PENDING" and (
+            today - dt.date.fromisoformat(r["pub_date"])
+        ).days > r["validity_days"]:
+            status = "EXPIRED"
+
+        if close_price and entry_fill:
+            pct = (close_price / entry_fill - 1) * 100
+            risk = entry_fill - r["stop_loss"]
+            rmult = (close_price - entry_fill) / risk if risk > 0 else None
+
+        conn.execute(
+            """UPDATE calls SET status=?, trigger_date=?, entry_fill=?,
+               close_date=?, close_price=?, pct_return=?, r_multiple=?,
+               last_price=?, updated=? WHERE id=?""",
+            (
+                status, trigger_date, entry_fill, close_date, close_price,
+                round(pct, 2) if pct is not None else None,
+                round(rmult, 2) if rmult is not None else None,
+                round(last, 4), today.isoformat(), r["id"],
+            ),
+        )
+    conn.commit()
+    print(f"[tracker] evaluated {len(rows)} live calls")
+
+
+# ---------------------------------------------------------------- export
+def export_open() -> None:
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM calls WHERE status IN ('PENDING','TRIGGERED') "
+        "ORDER BY pub_date"
+    ).fetchall()
+    data = [dict(r) for r in rows]
+    with open(os.path.join(OUT, "open_calls.json"), "w") as f:
+        json.dump(data, f, indent=1)
+    print(f"[tracker] exported {len(data)} open calls")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "evaluate"
+    {"log": log_report, "evaluate": evaluate, "export": export_open}[cmd]()
