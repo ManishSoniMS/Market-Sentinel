@@ -1,23 +1,23 @@
 {
- "date": "2026-07-04",
+ "date": "2026-07-06",
  "indices": [
   {
    "index": "NIFTY 50",
-   "last": 24270.85,
-   "chg_1d_pct": 0.39,
-   "chg_1w_pct": 0.89
+   "last": 24419.5,
+   "chg_1d_pct": 0.61,
+   "chg_1w_pct": 1.98
   },
   {
    "index": "BANK NIFTY",
-   "last": 57938.5,
-   "chg_1d_pct": -0.16,
-   "chg_1w_pct": -0.41
+   "last": 58301.65,
+   "chg_1d_pct": 0.63,
+   "chg_1w_pct": 0.99
   },
   {
    "index": "SENSEX",
-   "last": 77763.91,
-   "chg_1d_pct": 0.34,
-   "chg_1w_pct": 0.86
+   "last": 78203.14,
+   "chg_1d_pct": 0.56,
+   "chg_1w_pct": 1.92
   },
   {
    "index": "S&P 500",
@@ -33,64 +33,108 @@
   },
   {
    "index": "USD/INR",
-   "last": 95.2,
-   "chg_1d_pct": -0.23,
-   "chg_1w_pct": 0.85
+   "last": 95.37,
+   "chg_1d_pct": -0.17,
+   "chg_1w_pct": 1.07
+  }
+ ],
+ "commodities": [
+  {
+   "commodity": "Gold",
+   "last_usd": 4158.4,
+   "chg_1d_pct": 1.11,
+   "chg_1w_pct": 1.95,
+   "chg_1m_pct": -6.27
+  },
+  {
+   "commodity": "Silver",
+   "last_usd": 62.55,
+   "chg_1d_pct": 3.14,
+   "chg_1w_pct": 5.63,
+   "chg_1m_pct": -14.87
+  },
+  {
+   "commodity": "Crude (WTI)",
+   "last_usd": 68.5,
+   "chg_1d_pct": -0.28,
+   "chg_1w_pct": -1.05,
+   "chg_1m_pct": -28.66
+  },
+  {
+   "commodity": "Brent",
+   "last_usd": 71.87,
+   "chg_1d_pct": 0.1,
+   "chg_1w_pct": -0.17,
+   "chg_1m_pct": -26.52
+  },
+  {
+   "commodity": "Nat Gas",
+   "last_usd": 3.22,
+   "chg_1d_pct": 0.91,
+   "chg_1w_pct": -0.19,
+   "chg_1m_pct": 0.34
+  },
+  {
+   "commodity": "Copper",
+   "last_usd": 6.22,
+   "chg_1d_pct": 1.79,
+   "chg_1w_pct": 1.34,
+   "chg_1m_pct": -3.97
   }
  ],
  "crypto": [
   {
    "coin": "BTC",
    "name": "Bitcoin",
-   "price_usd": 62846,
-   "chg_24h_pct": 1.69,
-   "chg_7d_pct": 3.92,
-   "chg_30d_pct": -1.82,
+   "price_usd": 62687,
+   "chg_24h_pct": 0.0,
+   "chg_7d_pct": 4.54,
+   "chg_30d_pct": 2.8,
    "mcap_rank": 1
   },
   {
    "coin": "ETH",
    "name": "Ethereum",
-   "price_usd": 1789.86,
-   "chg_24h_pct": 3.38,
-   "chg_7d_pct": 12.66,
-   "chg_30d_pct": 0.42,
+   "price_usd": 1760.48,
+   "chg_24h_pct": 0.03,
+   "chg_7d_pct": 11.55,
+   "chg_30d_pct": 11.77,
    "mcap_rank": 2
   },
   {
    "coin": "BNB",
    "name": "BNB",
-   "price_usd": 576.37,
-   "chg_24h_pct": 2.07,
-   "chg_7d_pct": 2.32,
-   "chg_30d_pct": -4.49,
+   "price_usd": 579.39,
+   "chg_24h_pct": 0.67,
+   "chg_7d_pct": 4.78,
+   "chg_30d_pct": 0.08,
    "mcap_rank": 4
   },
   {
    "coin": "XRP",
    "name": "XRP",
-   "price_usd": 1.17,
-   "chg_24h_pct": 4.77,
-   "chg_7d_pct": 9.74,
-   "chg_30d_pct": 0.07,
+   "price_usd": 1.14,
+   "chg_24h_pct": 0.37,
+   "chg_7d_pct": 8.53,
+   "chg_30d_pct": 4.0,
    "mcap_rank": 6
   },
   {
    "coin": "SOL",
    "name": "Solana",
-   "price_usd": 82.16,
-   "chg_24h_pct": 1.23,
-   "chg_7d_pct": 13.73,
-   "chg_30d_pct": 17.55,
+   "price_usd": 80.29,
+   "chg_24h_pct": 0.18,
+   "chg_7d_pct": 10.54,
+   "chg_30d_pct": 26.88,
    "mcap_rank": 7
   },
   {
    "coin": "ADA",
    "name": "Cardano",
-   "price_usd": 0.188406,
-   "chg_24h_pct": 10.02,
-   "chg_7d_pct": 27.02,
-   "chg_30d_pct": -0.36,
+   "price_usd": 0.183428,
+   "chg_24h_pct": -3.75,
+   "chg_7d_pct": 27.39,
+   "chg_30d_pct": 15.16,
    "mcap_rank": 17
   }
  ],

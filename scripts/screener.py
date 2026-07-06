@@ -176,6 +176,38 @@ def indices_snapshot() -> list[dict]:
     return out
 
 
+def commodities_snapshot() -> list[dict]:
+    """Global commodity prices as MACRO CONTEXT (drivers of equity ideas),
+    not directly tradeable on Groww without F&O."""
+    symbols = {
+        "GC=F": "Gold", "SI=F": "Silver", "CL=F": "Crude (WTI)",
+        "BZ=F": "Brent", "NG=F": "Nat Gas", "HG=F": "Copper",
+    }
+    out = []
+    try:
+        data = yf.download(
+            list(symbols), period="3mo", interval="1d",
+            group_by="ticker", progress=False, auto_adjust=True,
+        )
+        for s, label in symbols.items():
+            try:
+                c = data[s]["Close"].dropna()
+                out.append(
+                    {
+                        "commodity": label,
+                        "last_usd": round(float(c.iloc[-1]), 2),
+                        "chg_1d_pct": round(float(c.iloc[-1] / c.iloc[-2] - 1) * 100, 2),
+                        "chg_1w_pct": round(float(c.iloc[-1] / c.iloc[-6] - 1) * 100, 2),
+                        "chg_1m_pct": round(float(c.iloc[-1] / c.iloc[-22] - 1) * 100, 2),
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception as e:  # noqa: BLE001
+        print(f"[context] commodities failed: {e}")
+    return out
+
+
 def crypto_snapshot() -> list[dict]:
     ids = ",".join(CFG["crypto_majors"])
     url = (
@@ -235,6 +267,7 @@ if __name__ == "__main__":
     context = {
         "date": today,
         "indices": indices_snapshot(),
+        "commodities": commodities_snapshot(),
         "crypto": crypto_snapshot(),
         "headlines": news_headlines(),
     }

@@ -8,7 +8,7 @@ decision-ready ideas to your Telegram. Every Sunday it sends an honest
 scorecard of its own calls versus NIFTY 50, S&P 500 and Bitcoin, plus a
 week-ahead calendar. You make and execute every decision manually.
 
-```bash
+```
 07:15 cron ──> screener.py (quant scan, free data)
           ──> claude -p (deep research on your Pro plan)
           ──> tracker.py (log calls, judge old calls vs real prices)
@@ -141,7 +141,7 @@ crontab -e
 
 and add (phone clock is already IST):
 
-```bash
+```
 15 7 * * 1-5 ~/run_sentinel_daily.sh
 0  9 * * 0   ~/run_sentinel_weekly.sh
 ```

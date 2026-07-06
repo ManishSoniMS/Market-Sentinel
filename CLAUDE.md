@@ -7,7 +7,6 @@ invocation is defined by ONE prompt file:
 - Sunday run -> scripts/analyst_prompt_weekly.md -> write out/week_ahead.json
 
 Rules that always apply:
-
 - Output ONLY the JSON file specified by the prompt. No extra files,
   no markdown reports, no commentary.
 - Never edit code, config, or the SQLite database.
