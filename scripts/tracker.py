@@ -127,24 +127,41 @@ def evaluate() -> None:
         )
         close_date = close_price = pct = rmult = None
         last = float(hist["Close"].iloc[-1])
+        is_short = (r["section"] == "short"
+                    or r["action"] in ("SELL", "SHORT"))
 
         for day, row in hist.iterrows():
             lo, hi = float(row["Low"]), float(row["High"])
             if status == "PENDING":
-                if lo <= r["entry_hi"]:
+                if is_short:
+                    if hi >= r["entry_lo"]:      # short fills at worse (lower)
+                        status = "TRIGGERED"
+                        trigger_date = day.date().isoformat()
+                        entry_fill = r["entry_lo"]
+                elif lo <= r["entry_hi"]:
                     status, trigger_date = "TRIGGERED", day.date().isoformat()
                     entry_fill = r["entry_hi"]
-                elif (day.date() - dt.date.fromisoformat(r["pub_date"])).days \
-                        > r["validity_days"]:
+                if status == "PENDING" and (
+                    day.date() - dt.date.fromisoformat(r["pub_date"])
+                ).days > r["validity_days"]:
                     status = "EXPIRED"
                     break
             if status == "TRIGGERED":
-                hit_stop = lo <= r["stop_loss"]
-                hit_tgt = hi >= r["target_1"]
+                if is_short:
+                    hit_stop = hi >= r["stop_loss"]
+                    hit_tgt = lo <= r["target_1"]
+                else:
+                    hit_stop = lo <= r["stop_loss"]
+                    hit_tgt = hi >= r["target_1"]
                 if hit_stop:  # conservative: same-day both-hit = loss
                     status, close_price = "LOST", r["stop_loss"]
                 elif hit_tgt:
                     status, close_price = "WON", r["target_1"]
+                # intraday shorts MUST close at day end if neither hit
+                if is_short and not close_price \
+                        and day.date().isoformat() >= (trigger_date or ""):
+                    close_price = float(row["Close"])
+                    status = "WON" if close_price < entry_fill else "LOST"
                 if close_price:
                     close_date = day.date().isoformat()
                     break
@@ -155,9 +172,14 @@ def evaluate() -> None:
             status = "EXPIRED"
 
         if close_price and entry_fill:
-            pct = (close_price / entry_fill - 1) * 100
-            risk = entry_fill - r["stop_loss"]
-            rmult = (close_price - entry_fill) / risk if risk > 0 else None
+            if is_short:
+                pct = (entry_fill / close_price - 1) * 100
+                risk = r["stop_loss"] - entry_fill
+                rmult = (entry_fill - close_price) / risk if risk > 0 else None
+            else:
+                pct = (close_price / entry_fill - 1) * 100
+                risk = entry_fill - r["stop_loss"]
+                rmult = (close_price - entry_fill) / risk if risk > 0 else None
 
         conn.execute(
             """UPDATE calls SET status=?, trigger_date=?, entry_fill=?,
@@ -187,6 +209,22 @@ def export_open() -> None:
     print(f"[tracker] exported {len(data)} open calls")
 
 
+def export_closed() -> None:
+    """Calls closed or expired in the last 7 days — post-mortem input."""
+    conn = db()
+    week_ago = (dt.date.today() - dt.timedelta(days=7)).isoformat()
+    rows = conn.execute(
+        "SELECT * FROM calls WHERE (close_date >= ? OR "
+        "(status='EXPIRED' AND updated >= ?)) ORDER BY close_date",
+        (week_ago, week_ago),
+    ).fetchall()
+    data = [dict(r) for r in rows]
+    with open(os.path.join(OUT, "closed_this_week.json"), "w") as f:
+        json.dump(data, f, indent=1)
+    print(f"[tracker] exported {len(data)} closed/expired calls")
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "evaluate"
-    {"log": log_report, "evaluate": evaluate, "export": export_open}[cmd]()
+    {"log": log_report, "evaluate": evaluate, "export": export_open,
+     "export_closed": export_closed}[cmd]()

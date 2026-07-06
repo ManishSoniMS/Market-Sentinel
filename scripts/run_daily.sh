@@ -38,6 +38,10 @@ claude -p "Follow the instructions in scripts/analyst_prompt_daily.md exactly." 
 python3 -c "import json;json.load(open('out/report.json'))" \
   || fail "report.json is not valid JSON"
 
+# 3.5) deterministic cost/tax enrichment — adds breakeven & net numbers,
+#      drops ideas whose net edge is dust
+python3 scripts/costs.py enrich >>"$LOG" 2>&1 || fail "cost enrichment failed"
+
 # 4) log today's calls, then send
 python3 scripts/tracker.py log >>"$LOG" 2>&1 || fail "tracker log failed"
 python3 scripts/send_telegram.py daily >>"$LOG" 2>&1 || fail "telegram send failed"

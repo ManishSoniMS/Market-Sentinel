@@ -20,7 +20,7 @@ week-ahead calendar. You make and execute every decision manually.
 ## Part 1 — Prepare the phone (30 min, one time)
 
 1. **Install Termux from F-Droid** (NOT Play Store — that build is dead).
-   Get F-Droid from <https://f-droid.org>, then install "Termux" and
+   Get F-Droid from https://f-droid.org, then install "Termux" and
    "Termux:Boot" from it.
 2. **Tame MIUI** (or it will kill your 7:15 job):
    - Settings → Apps → Manage apps → Termux → **Autostart: ON**
@@ -32,14 +32,11 @@ week-ahead calendar. You make and execute every decision manually.
    24/7 charging deserve care — ideally use a smart plug on a schedule
    (charge to ~80%, pause, resume) or remove the case to keep it cool.
 4. In Termux, allow background wake:
-
    ```bash
    pkg update -y && pkg install -y termux-services cronie proot-distro
    termux-wake-lock
    ```
-
 5. **Termux:Boot**: open the Termux:Boot app once. Then:
-
    ```bash
    mkdir -p ~/.termux/boot
    cat > ~/.termux/boot/start.sh <<'EOF'
@@ -49,7 +46,6 @@ week-ahead calendar. You make and execute every decision manually.
    EOF
    chmod +x ~/.termux/boot/start.sh
    ```
-
    Now cron survives phone reboots.
 
 ## Part 2 — Linux environment with Claude Code (30–45 min)
@@ -67,20 +63,17 @@ claude --version
 ```
 
 **Log in on your Pro subscription** (this is what makes it ₹0/month):
-
 ```bash
 claude
 # choose "Log in with Claude account", open the URL it prints in your
 # phone browser, approve, paste the code back. Do NOT set ANTHROPIC_API_KEY
 # anywhere — if that variable exists, you'd be billed API usage instead.
 ```
-
 One daily headless run fits comfortably inside Pro usage limits.
 
 ## Part 3 — Install the pipeline
 
 Still inside Ubuntu:
-
 ```bash
 cd ~ && git init market-sentinel   # or just copy the folder here
 # copy/unzip the project into ~/market-sentinel, then:
@@ -90,9 +83,7 @@ pip install -r requirements.txt
 python3 scripts/fetch_universe.py     # builds NIFTY500 + US lists
 chmod +x scripts/*.sh cron/setup_cron.sh
 ```
-
 Add the venv to the run scripts' environment by appending to `~/.bashrc`:
-
 ```bash
 echo 'source ~/market-sentinel/.venv/bin/activate' >> ~/.bashrc
 ```
@@ -106,12 +97,10 @@ echo 'source ~/market-sentinel/.venv/bin/activate' >> ~/.bashrc
    `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser and read
    `"chat":{"id": ... }`.
 4. In the project folder:
-
    ```bash
    cp .env.example .env && nano .env    # paste token + chat id
    chmod 600 .env
    ```
-
 5. Optional privacy: in BotFather, `/setjoingroups` → Disable.
 
 ## Part 5 — Test, then schedule
@@ -122,10 +111,8 @@ python3 scripts/screener.py                 # ~5–10 min on the phone
 python3 scripts/tracker.py export
 bash scripts/run_daily.sh                   # full end-to-end dry run
 ```
-
 If the daily report lands on your Telegram — schedule it. Cron must run in
 Termux (outside proot) and reach into Ubuntu, so in **Termux** (not Ubuntu):
-
 ```bash
 cat > ~/run_sentinel_daily.sh <<'EOF'
 #!/data/data/com.termux/files/usr/bin/sh
@@ -138,14 +125,11 @@ EOF
 chmod +x ~/run_sentinel_*.sh
 crontab -e
 ```
-
 and add (phone clock is already IST):
-
 ```
 15 7 * * 1-5 ~/run_sentinel_daily.sh
 0  9 * * 0   ~/run_sentinel_weekly.sh
 ```
-
 Then `sv-enable crond` (or just `crond`) and reboot once to confirm
 Termux:Boot restarts everything.
 

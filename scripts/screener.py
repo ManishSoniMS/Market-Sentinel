@@ -153,9 +153,10 @@ def indices_snapshot() -> list[dict]:
         "^GSPC": "S&P 500", "^IXIC": "NASDAQ", "INR=X": "USD/INR",
     }
     out = []
+    regime = {"state": "UNKNOWN", "detail": ""}
     try:
         data = yf.download(
-            list(symbols), period="1mo", interval="1d",
+            list(symbols), period="6mo", interval="1d",
             group_by="ticker", progress=False, auto_adjust=True,
         )
         for s, label in symbols.items():
@@ -169,11 +170,24 @@ def indices_snapshot() -> list[dict]:
                         "chg_1w_pct": round(float(c.iloc[-1] / c.iloc[-6] - 1) * 100, 2),
                     }
                 )
+                if s == "^NSEI" and len(c) > 55:
+                    sma50 = c.rolling(50).mean()
+                    above = float(c.iloc[-1]) > float(sma50.iloc[-1])
+                    rising = float(sma50.iloc[-1]) > float(sma50.iloc[-6])
+                    if above and rising:
+                        regime = {"state": "BULLISH",
+                                  "detail": "NIFTY above rising 50DMA"}
+                    elif not above and not rising:
+                        regime = {"state": "BEARISH",
+                                  "detail": "NIFTY below falling 50DMA"}
+                    else:
+                        regime = {"state": "NEUTRAL",
+                                  "detail": "NIFTY/50DMA mixed"}
             except Exception:  # noqa: BLE001
                 continue
     except Exception as e:  # noqa: BLE001
         print(f"[context] indices failed: {e}")
-    return out
+    return out, regime
 
 
 def commodities_snapshot() -> list[dict]:
@@ -264,9 +278,11 @@ def news_headlines(max_age_hours: int = 26, per_feed: int = 15) -> list[dict]:
 if __name__ == "__main__":
     today = dt.date.today().isoformat()
 
+    indices, regime = indices_snapshot()
     context = {
         "date": today,
-        "indices": indices_snapshot(),
+        "regime_mechanical": regime,
+        "indices": indices,
         "commodities": commodities_snapshot(),
         "crypto": crypto_snapshot(),
         "headlines": news_headlines(),

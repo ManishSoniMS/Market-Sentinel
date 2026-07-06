@@ -22,7 +22,7 @@ TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT = os.environ["TELEGRAM_CHAT_ID"]
 API = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
-SECTION_ICON = {"trade": "⚡", "invest": "🏦", "crypto": "🪙"}
+SECTION_ICON = {"trade": "⚡", "invest": "🏦", "crypto": "🪙", "short": "🔻"}
 TIER_ICON = {"LOW": "🟢", "MEDIUM": "🟡", "HIGH": "🔴"}
 
 
@@ -64,6 +64,30 @@ def fmt_idea(i: dict, n: int) -> str:
         f"💼 Alloc {i.get('alloc_pct','?')}% | min ₹{i.get('min_amount_inr','?')} | "
         f"Valuation: <b>{esc(i.get('valuation','?'))}</b> "
         f"({esc(i.get('valuation_basis',''))})",
+    ]
+    if i.get("net_target_pct") is not None:
+        lines.append(
+            f"🧾 Net after costs+tax: <b>{i['net_target_pct']}%</b> "
+            f"(gross {i.get('gross_target_pct','?')}%, breakeven "
+            f"{i.get('breakeven_move_pct','?')}%, tax "
+            f"{i.get('tax_rate_applied_pct','?')}%"
+            + (f", net R:R {i['net_risk_reward']}"
+               if i.get("net_risk_reward") else "") + ")"
+        )
+    m = i.get("money")
+    if m:
+        lines.append(
+            f"💰 Put in ₹{m['put_in_inr']:,} → charges ₹"
+            f"{m['total_charges_inr']:,} → at target <b>+₹"
+            f"{m['at_target_profit_inr']:,}</b> net | at stop "
+            f"−₹{abs(m['at_stop_loss_inr']):,}"
+        )
+    if i["section"] == "short":
+        lines.append(
+            "🔻 <b>INTRADAY SHORT — must square off by 15:20 IST same day. "
+            "High risk.</b>"
+        )
+    lines += [
         f"📌 {esc(i.get('thesis',''))}",
     ]
     if i.get("catalysts"):
@@ -129,7 +153,12 @@ def weekly() -> None:
             f"├ Avg win {sc['avg_win_pct']}% | Avg loss {sc['avg_loss_pct']}%"
         )
     if sc["expectancy_r"] is not None:
-        msg.append(f"└ Expectancy: {sc['expectancy_r']}R per closed call")
+        msg.append(f"├ Expectancy: {sc['expectancy_r']}R per closed call")
+    if sc.get("fast_stopouts"):
+        msg.append(
+            f"└ ⚠️ Fast stop-outs (≤2 days): {sc['fast_stopouts']} — "
+            f"if recurring, stops are too tight"
+        )
 
     msg.append("\n<b>📈 Model portfolio vs benchmarks</b>")
     msg.append(

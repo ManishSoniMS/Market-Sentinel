@@ -27,6 +27,7 @@ python3 scripts/fetch_universe.py >>"$LOG" 2>&1 \
 # --- scorecard --------------------------------------------------------
 python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
 python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
+python3 scripts/tracker.py export_closed >>"$LOG" 2>&1 || fail "tracker export_closed failed"
 python3 scripts/screener.py         >>"$LOG" 2>&1 \
   || echo "[warn] context refresh failed" | tee -a "$LOG"
 python3 scripts/scorecard.py        >>"$LOG" 2>&1 || fail "scorecard failed"

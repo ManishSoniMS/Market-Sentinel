@@ -7,12 +7,13 @@
 # release in that family, so you auto-upgrade on new versions.
 # When a brand-new family ships (e.g. a next-gen model), change
 # this one line. `claude update` in the weekly job keeps the CLI itself fresh.
-model: "sonnet"
+model: "opus"
 
 # How many ideas per daily report (system may return fewer on weak days)
 max_ideas: 5
 min_ideas: 0            # 0 = honest no-trade days allowed
 max_crypto_ideas: 1     # hard cap, per your rule
+max_short_ideas: 2      # intraday shorts, only in bearish regimes
 
 # Screener shortlist sizes fed to Claude for deep research
 shortlist_india: 15
@@ -22,7 +23,7 @@ crypto_majors: ["bitcoin", "ethereum", "solana", "ripple", "binancecoin", "carda
 # Risk framing defaults (Claude can tighten, never loosen)
 max_alloc_pct_per_trade: 10      # % of trading capital per swing idea
 max_alloc_pct_per_invest: 15     # % of investing capital per long-term idea
-min_ticket_inr: 1000             # smallest sensible order size on Groww
+min_ticket_inr: 2000            # below this, fixed charges eat the edge
 
 # Call validity: days an entry zone stays live before "not triggered"
 validity_days_trade: 5
@@ -49,3 +50,35 @@ news_feeds:
 # Universe files (built by fetch_universe.py)
 universe_india: "data/universe_india.csv"
 universe_us: "data/universe_us.csv"
+
+# ------------------------------------------------------------------
+# Costs & taxes (verified Jul 2026, FY 2025-26 / AY 2026-27).
+# Budget-day changes = edit here, no code change.
+# ------------------------------------------------------------------
+costs:
+  assumed_ticket_inr: 2000       # ticket used for net math if idea min is lower
+  min_net_target_pct: 2.0         # ideas netting less than this are dropped
+  india:                          # NSE delivery via Groww
+    brokerage_pct: 0.1            # per order, capped
+    brokerage_cap_inr: 20
+    brokerage_min_inr: 5
+    stt_delivery_pct: 0.1         # buy AND sell
+    stamp_buy_pct: 0.015
+    stt_intraday_sell_pct: 0.025  # intraday: STT on sell side only
+    stamp_intraday_buy_pct: 0.003
+    exchange_txn_pct: 0.00297
+    sebi_ipft_pct: 0.0002
+    gst_pct: 18
+    dp_sell_inr: 20               # per ISIN per sell day (+GST)
+  crypto:
+    exchange_fee_pct: 0.5         # per side; set to your exchange's taker fee
+    tds_sell_pct: 1.0             # Sec 194S TDS on sell
+  us:
+    fx_conversion_pct: 0.75       # per conversion leg (verify your rate)
+    platform_fee_pct: 0.2         # misc platform/withdrawal amortized
+  tax:                            # on GAINS, incl 4% cess
+    stcg_equity_pct: 20.8         # <12m, Sec 111A
+    ltcg_equity_pct: 13.0         # >12m, Sec 112A (₹1.25L/yr exempt — bonus)
+    crypto_pct: 31.2              # flat 30% + cess, NO loss set-off
+    intraday_slab_pct: 31.2       # shorts = speculative income at YOUR slab
+                                  # (set to your actual slab: 20.8 / 31.2)

@@ -76,6 +76,19 @@ def main() -> None:
         sum(contrib(c) for c in all_calls
             if (c["close_date"] or c["updated"] or "") >= week_ago), 2)
 
+    # failure-mode buckets: fast stop-outs hint at stops-too-tight
+    def days_between(a, b):
+        import datetime as _d
+        try:
+            return (_d.date.fromisoformat(b) - _d.date.fromisoformat(a)).days
+        except Exception:
+            return None
+    fast_stopouts = len([
+        c for c in losses
+        if c["trigger_date"] and c["close_date"]
+        and (days_between(c["trigger_date"], c["close_date"]) or 99) <= 2
+    ])
+
     worst = None
     if losses:
         w = min(losses, key=lambda c: c["pct_return"] or 0)
@@ -110,6 +123,7 @@ def main() -> None:
         "avg_win_pct": avg([c["pct_return"] for c in wins]),
         "avg_loss_pct": avg([c["pct_return"] for c in losses]),
         "expectancy_r": avg(r_all),
+        "fast_stopouts": fast_stopouts,
         "model_week_pct": model_week,
         "model_inception_pct": model_inception,
         "benchmarks": benchmarks,
