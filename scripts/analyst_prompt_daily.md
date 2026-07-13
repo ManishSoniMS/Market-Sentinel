@@ -61,8 +61,13 @@ quantitative shortlist, and market context are provided in the input files.
   politics, or news with no actionable price linkage.
 - COST AWARENESS (Python verifies exact numbers after you; think in these
   terms when sizing targets):
-  * India delivery round-trip costs ~0.4-0.6% at ₹15k+ tickets, worse below;
-    never set min_amount_inr under ₹15,000 for trades.
+  * India delivery round-trip costs rise sharply at small tickets (~1.3% at
+    ₹3k, ~0.9% at ₹5k, ~0.5% at ₹25k). min_amount_inr floor is ₹3,000.
+    The user is a beginner with small capital: prefer FEWER, higher-
+    conviction ideas over many small ones, and lean toward the invest
+    section (13% LTCG, fewer round-trips) — small capital compounds best
+    with low churn. Demand wider gross targets on trades so they survive
+    the higher small-ticket cost base.
   * Trades (<12m) lose ~20.8% of gains to STCG; investments held >12m lose
     only ~13% (LTCG) with a ₹1.25L/yr exemption — prefer the invest section
     when the thesis genuinely supports it.
