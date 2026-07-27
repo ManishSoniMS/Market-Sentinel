@@ -19,7 +19,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 
 with open(os.path.join(ROOT, "config.yaml")) as f:
-    C = yaml.safe_load(f)["costs"]
+    _CFG = yaml.safe_load(f)
+C = _CFG["costs"]
+GOV_MODE = _CFG.get("governor_mode", "advise")
+MAX_OPEN = _CFG.get("max_open_positions", 10)
 
 
 # ------------------------------------------------- round-trip cost models
@@ -124,10 +127,23 @@ def net_numbers(section: str, currency: str, entry: float, target: float,
 
 
 # ----------------------------------------------------------------- enrich
+STOP_CAPS = {"trade": 8.0, "invest": 12.0, "short": 3.0, "crypto": 10.0}
+MAX_RISK_BUDGET = 120.0        # alloc_pct x stop_dist_pct ceiling (~1.2%)
+
+
 def enrich() -> None:
     path = os.path.join(OUT, "report.json")
     with open(path) as f:
         rep = json.load(f)
+
+    # portfolio governor: hard cap on simultaneous open calls
+    open_path = os.path.join(OUT, "open_calls.json")
+    open_count = 0
+    if os.path.exists(open_path):
+        with open(open_path) as f:
+            open_count = len(json.load(f))
+    slots = max(0, MAX_OPEN - open_count)
+
     dropped = []
     kept = []
     for i in rep.get("ideas", []):
@@ -145,10 +161,41 @@ def enrich() -> None:
         risk = abs(entry - i["stop_loss"]) / entry * 100
         i["net_risk_reward"] = round(nn["net_target_pct"] / risk, 2) \
             if risk > 0 else None
+
+        # hard stop-distance cap: wide stops are wrong-sized ideas
+        cap = STOP_CAPS.get(i["section"], 10.0)
+        if risk > cap:
+            i["_drop_reason"] = f"stop {risk:.1f}% > cap {cap}%"
+            dropped.append(f"{i['ticker']} ({i['_drop_reason']})")
+            continue
+        # risk budget: scale allocation so alloc x stop_dist <= ceiling
+        if risk > 0 and i.get("alloc_pct", 0) * risk > MAX_RISK_BUDGET:
+            i["alloc_pct"] = round(MAX_RISK_BUDGET / risk, 1)
+            i["alloc_note"] = "alloc reduced to fit 1.2% risk budget"
+
         if nn["net_target_pct"] < C["min_net_target_pct"]:
-            dropped.append(i["ticker"])
+            dropped.append(f"{i['ticker']} (net {nn['net_target_pct']}% < min)")
         else:
             kept.append(i)
+
+    # portfolio governor
+    kept.sort(key=lambda x: (x.get("net_risk_reward") or 0), reverse=True)
+    if GOV_MODE == "enforce" and len(kept) > slots:
+        for cut in kept[slots:]:
+            dropped.append(f"{cut['ticker']} (portfolio full: "
+                           f"{open_count} open, {slots} slots)")
+        kept = kept[:slots]
+    else:  # advise: full information always, honest flags on overflow
+        for n, i in enumerate(kept):
+            if n >= slots:
+                i["governor_flag"] = (
+                    f"BOOK FULL: {open_count} open vs cap {MAX_OPEN}. "
+                    f"Fund this only by exiting an open position"
+                    + (f" — suggested swap: {i['swap_suggestion']}"
+                       if i.get("swap_suggestion") else ""))
+    rep["governor"] = {"open_count": open_count, "cap": MAX_OPEN,
+                       "mode": GOV_MODE}
+
     rep["ideas"] = kept
     if dropped:
         rep.setdefault("cost_filtered_out", []).extend(dropped)

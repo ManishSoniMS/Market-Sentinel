@@ -76,6 +76,64 @@ def main() -> None:
         sum(contrib(c) for c in all_calls
             if (c["close_date"] or c["updated"] or "") >= week_ago), 2)
 
+    # -------- segmentation: judge each market where the money actually is
+    COMMODITY_TICKERS = {
+        "GOLDBEES.NS", "SILVERBEES.NS", "HDFCGOLD.NS",
+        "SILVERIETF.NS", "GOLDIETF.NS",
+    }
+
+    def segment_of(c) -> str:
+        if c["section"] == "crypto":
+            return "crypto"
+        if c["ticker"] in COMMODITY_TICKERS:
+            return "commodities"
+        if (c["currency"] or "INR") == "USD":
+            return "global"
+        return "local"
+
+    def stats_for(calls: list) -> dict:
+        cl = [c for c in calls
+              if c["close_date"] and c["close_date"] >= week_ago]
+        w = [c for c in cl if c["status"] == "WON"]
+        l = [c for c in cl if c["status"] == "LOST"]
+        return {
+            "published_week": len(
+                [c for c in calls if c["pub_date"] >= week_ago]),
+            "closed": len(cl),
+            "wins": len(w),
+            "losses": len(l),
+            "hit_rate_pct": round(100 * len(w) / len(cl), 1) if cl else None,
+            "avg_win_pct": avg([c["pct_return"] for c in w]),
+            "avg_loss_pct": avg([c["pct_return"] for c in l]),
+            "expectancy_r": avg([c["r_multiple"] for c in cl
+                                 if c["r_multiple"] is not None]),
+            "model_week_pct": round(
+                sum(contrib(c) for c in calls
+                    if (c["close_date"] or c["updated"] or "") >= week_ago), 2),
+            "model_inception_pct": round(
+                sum(contrib(c) for c in calls), 2),
+            "realized_pct": round(
+                sum(contrib(c) for c in calls
+                    if c["status"] in ("WON", "LOST")), 2),
+            "unrealized_pct": round(
+                sum(contrib(c) for c in calls
+                    if c["status"] == "TRIGGERED"), 2),
+            "open": len([c for c in calls
+                         if c["status"] in ("PENDING", "TRIGGERED")]),
+        }
+
+    segments = {}
+    for seg in ("local", "global", "commodities", "crypto"):
+        seg_calls = [c for c in all_calls if segment_of(c) == seg]
+        s = stats_for(seg_calls)
+        s["strategies"] = {
+            strat: stats_for(
+                [c for c in seg_calls if c["section"] == strat])
+            for strat in ("trade", "invest", "short")
+            if any(c["section"] == strat for c in seg_calls)
+        }
+        segments[seg] = s
+
     # failure-mode buckets: fast stop-outs hint at stops-too-tight
     def days_between(a, b):
         import datetime as _d
@@ -101,11 +159,96 @@ def main() -> None:
             p = bench_perf(b["symbol"], inception)
         except Exception:  # noqa: BLE001
             p = {"week_pct": None, "inception_pct": None}
-        benchmarks.append({"name": b["name"], **p})
+        benchmarks.append({"name": b["name"],
+                           "segment": b.get("segment", ""), **p})
 
     r_all = [c["r_multiple"] for c in closed_week if c["r_multiple"] is not None]
+    # ---------- YOUR REAL PORTFOLIO (equal billing with signals) ----------
+    portfolio = None
+    pf_path = os.path.join(OUT, "portfolio.json")
+    if os.path.exists(pf_path):
+        with open(pf_path) as f:
+            pf = json.load(f)
+        pos = pf.get("positions", [])
+        if pos:
+            def pseg(p) -> str:
+                if p.get("purpose") == "crypto" or p["ticker"] in (
+                        "BTC", "ETH", "SOL", "XRP", "BNB", "ADA"):
+                    return "crypto"
+                if p["ticker"] in COMMODITY_TICKERS:
+                    return "commodities"
+                return "global" if p.get("currency") == "USD" else "local"
+
+            pf_segments = {}
+            for seg in ("local", "global", "commodities", "crypto"):
+                sp = [p for p in pos if pseg(p) == seg]
+                if not sp:
+                    continue
+                inv = sum(p["invested"] for p in sp)
+                mv = sum(p.get("market_value") or p["invested"] for p in sp)
+                pf_segments[seg] = {
+                    "positions": len(sp),
+                    "invested": round(inv, 2),
+                    "market_value": round(mv, 2),
+                    "unrealized_amt": round(mv - inv, 2),
+                    "unrealized_pct": round(100 * (mv - inv) / inv, 2)
+                    if inv else 0,
+                    "by_purpose": {
+                        pur: round(sum(
+                            (p.get("market_value") or p["invested"])
+                            - p["invested"]
+                            for p in sp if p.get("purpose") == pur), 2)
+                        for pur in ("trade", "invest", "crypto")
+                        if any(p.get("purpose") == pur for p in sp)
+                    },
+                }
+
+            winners = [p for p in pos if (p.get("unrealized_pct") or 0) > 0]
+            losers = [p for p in pos if (p.get("unrealized_pct") or 0) < 0]
+            tax_soon = [
+                {"ticker": p["ticker"], "days": p["days_to_ltcg"],
+                 "unrealized_pct": p.get("unrealized_pct")}
+                for p in pos
+                if p.get("purpose") == "invest" and p.get("days_to_ltcg")
+                and p["days_to_ltcg"] <= 60
+                and (p.get("unrealized_pct") or 0) > 0
+            ]
+            near_stop = []
+            for p in pos:
+                call = next((c for c in all_calls
+                             if c["ticker"] == p["ticker"]
+                             and c["status"] in ("PENDING", "TRIGGERED")), None)
+                if call and p.get("last_price") and call["stop_loss"]:
+                    dist = (p["last_price"] / call["stop_loss"] - 1) * 100
+                    if 0 < dist <= 4:
+                        near_stop.append({"ticker": p["ticker"],
+                                          "pct_above_stop": round(dist, 1),
+                                          "stop": call["stop_loss"]})
+            portfolio = {
+                "invested_total": pf.get("invested_total"),
+                "market_value_total": pf.get("market_value_total"),
+                "unrealized_total": pf.get("unrealized_total"),
+                "unrealized_pct": pf.get("unrealized_pct"),
+                "realized": pf.get("realized", {}),
+                "position_count": len(pos),
+                "winners": len(winners),
+                "losers": len(losers),
+                "biggest_winner": max(
+                    pos, key=lambda p: p.get("unrealized_pct") or -999
+                )["ticker"] if winners else None,
+                "biggest_loser": min(
+                    pos, key=lambda p: p.get("unrealized_pct") or 999
+                )["ticker"] if losers else None,
+                "concentration_top_pct": pf.get("concentration_top"),
+                "segments": pf_segments,
+                "tax_opportunities": sorted(tax_soon,
+                                            key=lambda x: x["days"]),
+                "near_stop": near_stop,
+            }
+
     scorecard = {
         "week_ending": dt.date.today().isoformat(),
+        "portfolio": portfolio,
         "inception": inception,
         "published_this_week": len(week_pub),
         "triggered_this_week": len(
@@ -123,7 +266,12 @@ def main() -> None:
         "avg_win_pct": avg([c["pct_return"] for c in wins]),
         "avg_loss_pct": avg([c["pct_return"] for c in losses]),
         "expectancy_r": avg(r_all),
+        "exit_reasons": {
+            k: len([c for c in closed_week if (c["exit_reason"] or "?") == k])
+            for k in ("STOP", "TARGET", "TIME", "SQUAREOFF")
+        },
         "fast_stopouts": fast_stopouts,
+        "segments": segments,
         "model_week_pct": model_week,
         "model_inception_pct": model_inception,
         "benchmarks": benchmarks,

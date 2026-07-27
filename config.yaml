@@ -7,16 +7,29 @@
 # release in that family, so you auto-upgrade on new versions.
 # When a brand-new family ships (e.g. a next-gen model), change
 # this one line. `claude update` in the weekly job keeps the CLI itself fresh.
-model: "opus"    # deepest reasoning included with Pro; Claude Code
-                 # auto-falls back to Sonnet if Opus limits are hit.
-                 # Set to "fable" later if/when Fable 5 returns to
-                 # subscription plans (check Anthropic announcements).
+model: "claude-fable-5"   # LATEST model — full ID (the short alias
+                          # "fable" is not recognized by the CLI).
+                 # If unavailable on your plan or limits hit, the run
+                 # scripts automatically fall back down this chain:
+model_fallbacks: "opus sonnet"
 
 # How many ideas per daily report (system may return fewer on weak days)
 max_ideas: 5
 min_ideas: 0            # 0 = honest no-trade days allowed
 max_crypto_ideas: 1     # hard cap, per your rule
 max_short_ideas: 2      # intraday shorts, only in bearish regimes
+max_open_positions: 10  # portfolio governor threshold
+# Max days a TRIGGERED call may stay open before a mechanical time-exit
+# at market price. Prevents swing trades drifting into dead money.
+max_hold_days:
+  trade: 21
+  invest: 365
+  short: 1
+  crypto: 30
+
+governor_mode: "advise" # "advise": full idea cards always, with swap
+                        #   suggestions when book is full (recommended)
+                        # "enforce": hard-drop ideas beyond free slots
 
 # Screener shortlist sizes fed to Claude for deep research
 shortlist_india: 15
@@ -36,11 +49,12 @@ validity_days_crypto: 4
 # Timezone for all scheduling/reporting
 timezone: "Asia/Kolkata"
 
-# Benchmarks shown in the weekly scorecard
+# Benchmarks per segment — each market judged against ITS OWN yardstick
 benchmarks:
-  - {symbol: "^NSEI",   name: "NIFTY 50"}
-  - {symbol: "^GSPC",   name: "S&P 500"}
-  - {symbol: "BTC-USD", name: "Bitcoin"}
+  - {symbol: "^NSEI",   name: "NIFTY 50", segment: "local"}
+  - {symbol: "^GSPC",   name: "S&P 500",  segment: "global"}
+  - {symbol: "GC=F",    name: "Gold",     segment: "commodities"}
+  - {symbol: "BTC-USD", name: "Bitcoin",  segment: "crypto"}
 
 # RSS news feeds scanned for headlines/rumour context (last 24h)
 news_feeds:

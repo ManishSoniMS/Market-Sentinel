@@ -20,10 +20,15 @@ import json
 import os
 import sqlite3
 import sys
+import time
 
+import yaml
 import yfinance as yf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+with open(os.path.join(ROOT, "config.yaml")) as _f:
+    MAX_HOLD_DAYS = yaml.safe_load(_f).get(
+        "max_hold_days", {"trade": 21, "invest": 365, "short": 1, "crypto": 30})
 OUT = os.path.join(ROOT, "out")
 DB = os.path.join(ROOT, "data", "calls.db")
 
@@ -38,7 +43,7 @@ CREATE TABLE IF NOT EXISTS calls (
   trigger_date TEXT, entry_fill REAL,
   close_date TEXT, close_price REAL,
   pct_return REAL, r_multiple REAL,
-  last_price REAL, updated TEXT
+  last_price REAL, updated TEXT, exit_reason TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
@@ -48,6 +53,11 @@ def db() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB), exist_ok=True)
     conn = sqlite3.connect(DB)
     conn.executescript(SCHEMA)
+    # migrate older databases in place
+    cols = [c[1] for c in conn.execute("PRAGMA table_info(calls)")]
+    if "exit_reason" not in cols:
+        conn.execute("ALTER TABLE calls ADD COLUMN exit_reason TEXT")
+        conn.commit()
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -105,27 +115,61 @@ def evaluate() -> None:
     rows = conn.execute(
         "SELECT * FROM calls WHERE status IN ('PENDING','TRIGGERED')"
     ).fetchall()
+    if not rows:
+        print("[tracker] no live calls")
+        return
     today = dt.date.today()
+
+    # ---- batch fetch: one download for all symbols, with retries ----
+    syms = sorted({yahoo_symbol(r["ticker"], r["section"]) for r in rows})
+    earliest = min(r["trigger_date"] or r["pub_date"] for r in rows)
+    batch = None
+    for attempt in range(3):
+        try:
+            batch = yf.download(
+                syms, start=earliest, interval="1d", group_by="ticker",
+                threads=True, progress=False, auto_adjust=True,
+            )
+            break
+        except Exception as e:  # noqa: BLE001
+            print(f"[tracker] batch fetch attempt {attempt+1} failed: {e}")
+            time.sleep(10)
+
+    def hist_for(sym: str, start: str):
+        try:
+            df = batch[sym] if len(syms) > 1 else batch
+            df = df.dropna(how="all")
+            if hasattr(df.columns, "levels"):
+                df.columns = df.columns.get_level_values(0)
+            df = df[df.index >= start]
+            return df if not df.empty else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    stale = []
     for r in rows:
         sym = yahoo_symbol(r["ticker"], r["section"])
         start = r["trigger_date"] or r["pub_date"]
-        try:
-            hist = yf.download(
-                sym, start=start, interval="1d",
-                progress=False, auto_adjust=True,
-            )
-        except Exception as e:  # noqa: BLE001
-            print(f"[tracker] {sym} fetch failed: {e}")
-            continue
-        if hist.empty:
-            continue
-        if hasattr(hist.columns, "levels"):  # flatten multiindex
-            hist.columns = hist.columns.get_level_values(0)
+        hist = hist_for(sym, start) if batch is not None else None
+        if hist is None:
+            # single-symbol retry before declaring stale
+            try:
+                hist = yf.download(sym, start=start, interval="1d",
+                                   progress=False, auto_adjust=True)
+                if hasattr(hist.columns, "levels"):
+                    hist.columns = hist.columns.get_level_values(0)
+                hist = hist.dropna(how="all")
+            except Exception:  # noqa: BLE001
+                hist = None
+        if hist is None or len(hist) == 0:
+            stale.append(sym)
+            continue  # keep previous state/last_price; never silently reset
 
         status, trigger_date, entry_fill = (
             r["status"], r["trigger_date"], r["entry_fill"],
         )
         close_date = close_price = pct = rmult = None
+        exit_reason = None
         last = float(hist["Close"].iloc[-1])
         is_short = (r["section"] == "short"
                     or r["action"] in ("SELL", "SHORT"))
@@ -155,13 +199,27 @@ def evaluate() -> None:
                     hit_tgt = hi >= r["target_1"]
                 if hit_stop:  # conservative: same-day both-hit = loss
                     status, close_price = "LOST", r["stop_loss"]
+                    exit_reason = "STOP"
                 elif hit_tgt:
                     status, close_price = "WON", r["target_1"]
+                    exit_reason = "TARGET"
                 # intraday shorts MUST close at day end if neither hit
                 if is_short and not close_price \
                         and day.date().isoformat() >= (trigger_date or ""):
                     close_price = float(row["Close"])
                     status = "WON" if close_price < entry_fill else "LOST"
+                    exit_reason = "SQUAREOFF"
+                # TIME EXIT: a swing trade that overstays its horizon is no
+                # longer the idea that was published — close it at market.
+                if not close_price and trigger_date:
+                    held = (day.date()
+                            - dt.date.fromisoformat(trigger_date)).days
+                    if held > MAX_HOLD_DAYS.get(r["section"], 30):
+                        close_price = float(row["Close"])
+                        won = (close_price < entry_fill if is_short
+                               else close_price > entry_fill)
+                        status = "WON" if won else "LOST"
+                        exit_reason = "TIME"
                 if close_price:
                     close_date = day.date().isoformat()
                     break
@@ -184,16 +242,19 @@ def evaluate() -> None:
         conn.execute(
             """UPDATE calls SET status=?, trigger_date=?, entry_fill=?,
                close_date=?, close_price=?, pct_return=?, r_multiple=?,
-               last_price=?, updated=? WHERE id=?""",
+               last_price=?, updated=?, exit_reason=? WHERE id=?""",
             (
                 status, trigger_date, entry_fill, close_date, close_price,
                 round(pct, 2) if pct is not None else None,
                 round(rmult, 2) if rmult is not None else None,
-                round(last, 4), today.isoformat(), r["id"],
+                round(last, 4), today.isoformat(), exit_reason, r["id"],
             ),
         )
     conn.commit()
-    print(f"[tracker] evaluated {len(rows)} live calls")
+    msg = f"[tracker] evaluated {len(rows)} live calls"
+    if stale:
+        msg += f" | STALE (no price data, stops NOT checked): {', '.join(stale)}"
+    print(msg)
 
 
 # ---------------------------------------------------------------- export

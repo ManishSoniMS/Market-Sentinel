@@ -153,6 +153,69 @@ universe/context fall back to cached files.
 - **v2 ideas**: reply `took RELIANCE 2450 qty 10` to track real positions;
   intraday alert runs; portfolio-aware sizing.
 
+## Registering your real portfolio over Telegram
+
+The system tracks its own signals by default. To also track YOUR money —
+and get holdings-specific advice each morning — register trades by messaging
+the bot:
+
+```
+/buy RELIANCE 12 1418 invest          register a purchase
+/buy TATAMOTORS 15 682.5 trade        purpose: trade | invest | crypto
+/buy INFY 10 1520 invest 2026-05-14   back-date an older holding
+/sell RELIANCE 12 1620                register a sale (FIFO matched)
+/holdings                             positions, P&L, tax timing
+/list 10                              recent transactions with IDs
+/delete 7                             fix a mistake
+/undo                                 remove the last entry
+/help
+```
+
+Import an existing portfolio by sending one `/buy` line per holding with its
+original purchase date — back-dating makes the tax-timing advice correct.
+
+**What this unlocks in the daily report:**
+- A 💼 YOUR HOLDINGS block: HOLD / TRIM / EXIT verdict per position, with
+  reasons from fresh news and technicals
+- Tax timing: "35d to long-term" — waiting can cut tax from 20.8% to 13%
+- Concentration warnings when one position or sector dominates
+- Exit alerts repeated for anything you actually own
+
+Commands are read at every daily run and every 15 minutes via cron (the
+`*/15` line the installer adds). Only messages from your own chat ID are
+accepted; anything else is ignored. Data lives in `data/portfolio.db`,
+which is a transaction ledger — positions are always derived with FIFO, so
+history never drifts. Manual run: `python3 scripts/portfolio.py poll`.
+
+## When something fails: run the doctor first
+
+```bash
+proot-distro login ubuntu          # if not already inside Ubuntu
+cd ~/market-sentinel && bash scripts/doctor.sh
+```
+It checks every requirement and prints the exact fix for each ❌.
+
+**The most common Android failures (why it "works on Mac but not the phone"):**
+1. **Running in raw Termux instead of inside Ubuntu.** Termux's own Python
+   can't install pandas/numpy from pip. Always `proot-distro login ubuntu`
+   first — the doctor detects this and tells you.
+2. **lxml build failure** during `pip install`:
+   `apt install -y build-essential python3-dev libxml2-dev libxslt1-dev` then retry.
+3. **SSL/DNS errors in proot**: `apt install -y ca-certificates`; if DNS is
+   broken: `echo 'nameserver 8.8.8.8' > /etc/resolv.conf`.
+4. **Cron job "does nothing"**: cron does not read `.bashrc`, so the venv
+   was never activated (the run scripts now self-activate it — fixed), and
+   `crond` must actually be running in Termux: `pgrep crond || crond`.
+5. **MIUI killed Termux overnight**: re-check Autostart permission, battery
+   "No restrictions", and lock Termux in Recents (Part 1 step 2).
+
+## Running the weekly review any time
+
+`bash scripts/run_weekly.sh` is safe on ANY day — it always covers the
+trailing 7 days. And if a Sunday is ever missed (phone off, you forgot),
+the next daily run detects it and runs the weekly automatically (catch-up
+is built in via `data/.last_weekly`).
+
 ## Honest limits (read once)
 
 - This is decision support, not SEBI-registered investment advice. Signals

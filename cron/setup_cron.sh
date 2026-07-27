@@ -14,6 +14,8 @@ cat >> "$TMP" <<EOF
 # --- market-sentinel ---
 15 7 * * 1-5 bash $PROJECT/scripts/run_daily.sh  >> $PROJECT/out/cron.log 2>&1
 0  9 * * 0   bash $PROJECT/scripts/run_weekly.sh >> $PROJECT/out/cron.log 2>&1
+# portfolio commands: check Telegram every 15 min during waking hours
+*/15 7-23 * * * cd $PROJECT && python3 scripts/portfolio.py poll >> $PROJECT/out/cron.log 2>&1
 # --- market-sentinel end ---
 EOF
 crontab "$TMP"

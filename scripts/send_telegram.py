@@ -82,6 +82,10 @@ def fmt_idea(i: dict, n: int) -> str:
             f"{m['at_target_profit_inr']:,}</b> net | at stop "
             f"−₹{abs(m['at_stop_loss_inr']):,}"
         )
+    if i.get("swap_suggestion"):
+        lines.append(f"🔁 <b>Swap:</b> {esc(i['swap_suggestion'])}")
+    if i.get("governor_flag"):
+        lines.append(f"⚠️ <i>{esc(i['governor_flag'])}</i>")
     if i["section"] == "short":
         lines.append(
             "🔻 <b>INTRADAY SHORT — must square off by 15:20 IST same day. "
@@ -114,6 +118,25 @@ def daily() -> None:
         head.append(
             f"\n🚨 <b>EXIT ALERT — {esc(a['ticker'])}</b>: {esc(a['reason'])}"
         )
+    gov = rep.get("governor", {})
+    if gov and gov.get("open_count", 0) >= gov.get("cap", 99):
+        head.append(
+            f"\n📚 <b>Book status:</b> {gov['open_count']} open vs cap "
+            f"{gov['cap']} — new ideas below include swap suggestions; "
+            f"prefer replacing over adding."
+        )
+    hr = rep.get("holdings_review") or []
+    if hr:
+        V = {"HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪"}
+        head.append("\n💼 <b>YOUR HOLDINGS</b>")
+        for h in hr:
+            line = (f"{V.get(h.get('verdict'),'•')} <b>{esc(h['ticker'])}</b> "
+                    f"{esc(h.get('verdict',''))} — {esc(h.get('reason',''))}")
+            if h.get("tax_note"):
+                line += f" 🧾 {esc(h['tax_note'])}"
+            head.append(line)
+    if rep.get("portfolio_note"):
+        head.append(f"📐 {esc(rep['portfolio_note'])}")
     ideas = rep.get("ideas", [])
     if rep.get("no_trade_day") or not ideas:
         head.append(
@@ -139,9 +162,55 @@ def daily() -> None:
 def weekly() -> None:
     with open(os.path.join(OUT, "scorecard.json")) as f:
         sc = json.load(f)
-    msg = [
-        f"📊 <b>WEEKLY SCORECARD — w/e {esc(sc['week_ending'])}</b>",
-        "\n<b>Signal performance (paper-tracked)</b>",
+    msg = [f"📊 <b>WEEKLY REVIEW — w/e {esc(sc['week_ending'])}</b>"]
+
+    # ============ PART 1: YOUR REAL MONEY ============
+    pf = sc.get("portfolio")
+    if pf:
+        cur = "₹"
+        msg.append(
+            f"\n💼 <b>YOUR PORTFOLIO</b> — {pf['position_count']} positions")
+        msg.append(
+            f"├ Invested {cur}{pf['invested_total']:,.0f} → Value "
+            f"{cur}{pf['market_value_total']:,.0f} "
+            f"(<b>{pf['unrealized_total']:+,.0f}</b>, "
+            f"{pf['unrealized_pct']:+.2f}%)")
+        r = pf.get("realized") or {}
+        if r.get("sales_won") or r.get("sales_lost"):
+            msg.append(
+                f"├ Realized to date: {r['realized_pnl']:+,.0f} "
+                f"({r['sales_won']}W/{r['sales_lost']}L sales)")
+        msg.append(f"├ Winners {pf['winners']} / Losers {pf['losers']}"
+                   + (f" | best {esc(pf['biggest_winner'])}"
+                      if pf.get("biggest_winner") else "")
+                   + (f" | worst {esc(pf['biggest_loser'])}"
+                      if pf.get("biggest_loser") else ""))
+        SEGN = {"local": "🇮🇳 India", "global": "🌎 US",
+                "commodities": "🥇 Commodities", "crypto": "🪙 Crypto"}
+        for seg, d in (pf.get("segments") or {}).items():
+            purp = ", ".join(f"{k} {v:+,.0f}"
+                             for k, v in (d.get("by_purpose") or {}).items())
+            msg.append(
+                f"│  {SEGN.get(seg, seg)}: {d['unrealized_pct']:+.2f}% "
+                f"({d['unrealized_amt']:+,.0f}) on {d['positions']} pos"
+                + (f" — {purp}" if purp else ""))
+        if (pf.get("concentration_top_pct") or 0) > 25:
+            msg.append(
+                f"├ ⚠️ Concentration: largest position is "
+                f"{pf['concentration_top_pct']}% of portfolio")
+        for t in pf.get("tax_opportunities", [])[:3]:
+            msg.append(
+                f"├ 🧾 {esc(t['ticker'])}: {t['days']}d to long-term "
+                f"(tax 20.8% → 13%) while {t['unrealized_pct']:+.1f}% up")
+        for n in pf.get("near_stop", [])[:4]:
+            msg.append(
+                f"├ 🛑 {esc(n['ticker'])} only {n['pct_above_stop']}% above "
+                f"stop {n['stop']}")
+        msg.append("└ Position verdicts below in Week Ahead.")
+
+    # ============ PART 2: SIGNAL TRACK RECORD ============
+    msg += [
+        "\n<b>📡 Signal performance (paper-tracked)</b>",
         f"├ Published: {sc['published_this_week']} | "
         f"Expired untriggered: {sc['expired_untriggered']}",
         f"├ Closed: {sc['closed']} → ✅ {sc['wins']} / ❌ {sc['losses']}"
@@ -154,24 +223,75 @@ def weekly() -> None:
         )
     if sc["expectancy_r"] is not None:
         msg.append(f"├ Expectancy: {sc['expectancy_r']}R per closed call")
+    er_mix = sc.get("exit_reasons") or {}
+    if any(er_mix.values()):
+        msg.append("├ Exits: " + ", ".join(
+            f"{k.lower()} {v}" for k, v in er_mix.items() if v))
     if sc.get("fast_stopouts"):
         msg.append(
             f"└ ⚠️ Fast stop-outs (≤2 days): {sc['fast_stopouts']} — "
             f"if recurring, stops are too tight"
         )
 
-    msg.append("\n<b>📈 Model portfolio vs benchmarks</b>")
+    SEG_META = {
+        "local":       ("🇮🇳", "LOCAL — Indian equities"),
+        "global":      ("🌎", "GLOBAL — US equities"),
+        "commodities": ("🥇", "COMMODITIES — gold/silver ETFs"),
+        "crypto":      ("🪙", "CRYPTO"),
+    }
+    STRAT_ICON = {"trade": "⚡", "invest": "🏦", "short": "🔻"}
+    bench_by_seg = {b.get("segment"): b for b in sc["benchmarks"]}
+    msg.append("\n<b>📈 Performance by market</b> "
+               "<i>(each judged in its own arena)</i>")
+    for seg, (icon, label) in SEG_META.items():
+        s = sc.get("segments", {}).get(seg)
+        if not s or (s["published_week"] == 0 and s["open"] == 0
+                     and s["model_inception_pct"] == 0):
+            continue
+        msg.append(f"\n{icon} <b>{label}</b>")
+        line = (f"├ Model: {s['model_week_pct']:+.2f}% wk | "
+                f"{s['model_inception_pct']:+.2f}% incep "
+                f"(real {s.get('realized_pct',0):+.2f} / "
+                f"unreal {s.get('unrealized_pct',0):+.2f})")
+        b = bench_by_seg.get(seg)
+        if b and b["week_pct"] is not None:
+            line += (f"  vs {esc(b['name'])}: {b['week_pct']:+.2f}% | "
+                     f"{b['inception_pct']:+.2f}%")
+        msg.append(line)
+        if s["closed"]:
+            parts = [f"├ Closed {s['closed']}: ✅{s['wins']}/❌{s['losses']}"
+                     f" ({s['hit_rate_pct']}%)"]
+            if s["avg_win_pct"] is not None:
+                parts.append(f"avg win {s['avg_win_pct']}%")
+            if s["avg_loss_pct"] is not None:
+                parts.append(f"avg loss {s['avg_loss_pct']}%")
+            msg.append(" | ".join(parts))
+        for strat, ss in s.get("strategies", {}).items():
+            if ss["closed"] or ss["open"]:
+                msg.append(
+                    f"│  {STRAT_ICON.get(strat,'•')} {strat}: "
+                    f"{ss['model_inception_pct']:+.2f}% incep, "
+                    f"{ss['wins']}W/{ss['losses']}L, open {ss['open']}"
+                    + (f", exp {ss['expectancy_r']}R"
+                       if ss['expectancy_r'] is not None else ""))
+        msg.append(f"└ Open positions: {s['open']}")
     msg.append(
-        f"Model: {sc['model_week_pct']:+.2f}% wk | "
+        f"\n<b>Σ Combined model:</b> {sc['model_week_pct']:+.2f}% wk | "
         f"{sc['model_inception_pct']:+.2f}% since {esc(sc['inception'])}"
     )
-    for b in sc["benchmarks"]:
-        if b["week_pct"] is not None:
-            msg.append(
-                f"{esc(b['name'])}: {b['week_pct']:+.2f}% wk | "
-                f"{b['inception_pct']:+.2f}% inception"
-            )
 
+    # plain-language health verdict
+    er = sc.get("expectancy_r")
+    if er is not None and sc["closed"] >= 3:
+        if er >= 0.3:
+            verdict = "healthy — edge is positive after risk"
+        elif er >= 0:
+            verdict = ("flat — wins aren't paying for losses yet; watch "
+                       "avg-loss size vs avg-win size")
+        else:
+            verdict = ("negative — the system is currently destroying value; "
+                       "review lessons.md and cut position count")
+        msg.append(f"\n🩺 <b>Health:</b> {verdict}")
     if sc.get("worst_call"):
         w = sc["worst_call"]
         msg.append(
@@ -197,9 +317,28 @@ def weekly() -> None:
     if os.path.exists(wa_path):
         with open(wa_path) as f:
             wa = json.load(f)
+        pr = wa.get("portfolio_review") or []
+        if pr:
+            V = {"HOLD": "✅", "ADD": "➕", "TRIM": "✂️", "EXIT": "🚪"}
+            msg.append("\n💼 <b>Your positions — week verdicts</b>")
+            for h in pr:
+                line = (f"{V.get(h.get('verdict'),'•')} <b>"
+                        f"{esc(h['ticker'])}</b> {esc(h.get('verdict',''))}"
+                        f" — {esc(h.get('reason',''))}")
+                if h.get("tax_note"):
+                    line += f" 🧾 {esc(h['tax_note'])}"
+                msg.append(line)
+        if wa.get("portfolio_theme"):
+            msg.append(f"\n🎯 <b>For money deployed:</b> "
+                       f"{esc(wa['portfolio_theme'])}")
+        if wa.get("opportunity_theme"):
+            msg.append(f"🔍 <b>For new opportunities:</b> "
+                       f"{esc(wa['opportunity_theme'])}")
         msg.append("\n🔭 <b>Week ahead</b>")
         for e in wa.get("calendar", [])[:8]:
-            msg.append(f" • {esc(e['day'])}: {esc(e['event'])} [{esc(e['market'])}]")
+            flag = "💼 " if e.get("holding") else ""
+            msg.append(f" • {flag}{esc(e['day'])}: {esc(e['event'])} "
+                       f"[{esc(e['market'])}]")
         for lv in wa.get("levels", []):
             msg.append(
                 f" • {esc(lv['index'])}: S {lv['support']} / R "
