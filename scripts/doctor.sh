@@ -81,6 +81,24 @@ echo "── Data files ──────────────────�
 [ -f data/universe_us.csv ] && ok "US universe present" \
   || bad "US universe missing" "python3 scripts/fetch_universe.py"
 
+echo "── News feeds (sentiment layer) ────────────────────────"
+python3 - <<'PY' 2>/dev/null && ok "news feeds reachable" || bad "news feeds returned ZERO headlines" \
+"Sentiment layer is blind. Check internet/DNS; feeds are listed in config.yaml under news_feeds."
+import sys, yaml, requests, feedparser
+cfg = yaml.safe_load(open("config.yaml"))
+H = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"}
+total = 0
+for f in cfg["news_feeds"]:
+    try:
+        r = requests.get(f, headers=H, timeout=20)
+        n = len(feedparser.parse(r.content).entries)
+        total += n
+        print(f"    {f.split('/')[2][:32]:34} {n:>3} entries")
+    except Exception as e:
+        print(f"    {f.split('/')[2][:32]:34} FAILED {e}")
+sys.exit(0 if total else 1)
+PY
+
 echo "── Portfolio ledger ────────────────────────────────────"
 if [ -f data/portfolio.db ]; then
   N=$(python3 -c "import sqlite3;print(sqlite3.connect('data/portfolio.db').execute('SELECT COUNT(*) FROM txns').fetchone()[0])" 2>/dev/null || echo "?")

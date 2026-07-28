@@ -125,6 +125,15 @@ def daily() -> None:
             f"{gov['cap']} — new ideas below include swap suggestions; "
             f"prefer replacing over adding."
         )
+    try:
+        with open(os.path.join(OUT, "market_context.json")) as f:
+            _dq = json.load(f).get("data_quality", {})
+        if _dq.get("news_blind"):
+            head.append("\n⚠️ <i>News feeds returned nothing today — "
+                        "sentiment analysis relied on web search only. "
+                        "Treat conviction with extra caution.</i>")
+    except Exception:  # noqa: BLE001
+        pass
     hr = rep.get("holdings_review") or []
     if hr:
         V = {"HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪"}
