@@ -9,6 +9,7 @@ Formats report/scorecard JSON into Telegram messages and sends them.
 import html
 import json
 import os
+import re
 import sys
 
 import requests
@@ -18,48 +19,167 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 load_dotenv(os.path.join(ROOT, ".env"))
 
-TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT = os.environ["TELEGRAM_CHAT_ID"]
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 API = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
+
+def require_credentials() -> None:
+    """Checked when we are about to SEND, not when the module is imported —
+    so rendering and the test suite work on a machine with no .env."""
+    if not TOKEN or not CHAT:
+        print("[telegram] FATAL: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID "
+              "missing from .env — nothing can be delivered.")
+        sys.exit(1)
 
 SECTION_ICON = {"trade": "⚡", "invest": "🏦", "crypto": "🪙", "short": "🔻"}
 TIER_ICON = {"LOW": "🟢", "MEDIUM": "🟡", "HIGH": "🔴"}
 
 
-def send(text: str) -> None:
-    for i in range(0, len(text), 4000):  # Telegram 4096-char limit
-        r = requests.post(
-            API,
-            json={
-                "chat_id": CHAT,
-                "text": text[i : i + 4000],
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=30,
-        )
-        if not r.ok:
-            print(f"[telegram] send failed: {r.text}")
+def chunk_message(text: str, limit: int = 3500) -> list[str]:
+    """Split on LINE boundaries, never mid-HTML-tag.
+
+    The old code sliced raw characters every 4000 chars, which cut <b> tags
+    in half and made Telegram reject the whole message with a 400
+    'can't parse entities' error.
+    """
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(line) > limit:              # pathological single line
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            for i in range(0, len(line), limit):
+                chunks.append(line[i:i + limit])
+            continue
+        if len(cur) + len(line) + 1 > limit:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    return chunks or [""]
+
+
+def strip_tags(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", text)
+
+
+def send(text: str) -> bool:
+    """Send to Telegram. Returns True only if EVERY chunk was delivered.
+
+    On an HTML parse error, retries the same chunk as plain text so a
+    formatting bug can never cost you the whole report.
+    """
+    all_ok = True
+    for part in chunk_message(text):
+        if not part.strip():
+            continue
+        ok = False
+        for attempt, payload in enumerate((
+            {"text": part, "parse_mode": "HTML"},
+            {"text": strip_tags(part)},          # plain-text fallback
+        )):
+            try:
+                r = requests.post(
+                    API,
+                    json={"chat_id": CHAT,
+                          "disable_web_page_preview": True, **payload},
+                    timeout=30,
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"[telegram] NETWORK ERROR: {e}")
+                break
+            if r.ok:
+                ok = True
+                if attempt == 1:
+                    print("[telegram] sent as plain text (HTML was rejected)")
+                break
+            print(f"[telegram] API {r.status_code}: {r.text[:300]}")
+            if r.status_code == 400 and "parse" in r.text.lower():
+                continue                          # try plain text
+            break
+        all_ok = all_ok and ok
+    return all_ok
 
 
 def esc(s) -> str:
     return html.escape(str(s or ""))
 
 
+HEALTH_HINTS = {
+    "env_file_is_not_tracked_by_git":
+        "<code>.env</code> is tracked by git — your bot token is in the "
+        "repo history. Run <code>git rm --cached .env</code>, commit, then "
+        "rotate the token in @BotFather.",
+}
+
+
+def health_warning_lines() -> list:
+    """Advisory self-test warnings, carried to your phone.
+
+    These do not make today's figures wrong, which is why they did not stop
+    the run — but a warning that only ever lands in a log file is a warning
+    nobody reads.
+    """
+    path = os.path.join(OUT, "health_warnings.txt")
+    if not os.path.exists(path):
+        return []
+    try:
+        names = [n.strip() for n in open(path) if n.strip()]
+    except OSError:
+        return []
+    if not names:
+        return []
+    lines = ["\n🔧 <b>SYSTEM HEALTH — needs your attention</b>"]
+    for n in names:
+        lines.append(f"• {HEALTH_HINTS.get(n, f'self-test advisory: <code>{esc(n)}</code>')}")
+    lines.append("<i>Today's numbers are unaffected — these are setup "
+                 "issues. Run <code>bash scripts/doctor.sh</code> for the "
+                 "exact fixes.</i>")
+    return lines
+
+
+_LIFECYCLE_CACHE: dict | None = None
+
+
+def _durability_of(ticker) -> dict | None:
+    """The computed durability grade, so the card shows the machine's view
+    next to the analyst's — and shows when the two disagree."""
+    global _LIFECYCLE_CACHE
+    if _LIFECYCLE_CACHE is None:
+        try:
+            with open(os.path.join(OUT, "lifecycle.json")) as f:
+                _LIFECYCLE_CACHE = json.load(f).get("assets") or {}
+        except Exception:  # noqa: BLE001
+            _LIFECYCLE_CACHE = {}
+    a = _LIFECYCLE_CACHE.get(ticker or "")
+    d = (a or {}).get("durability") or {}
+    return d if d.get("score") is not None else None
+
+
 def fmt_idea(i: dict, n: int) -> str:
-    ic = SECTION_ICON.get(i["section"], "•")
+    # Every field here is read DEFENSIVELY on purpose: a missing key must
+    # degrade one line of one card, never kill the 07:15 delivery.
+    section = str(i.get("section") or "trade")
+    ic = SECTION_ICON.get(section, "•")
     tier = TIER_ICON.get(i.get("risk_tier", ""), "")
     cur = "₹" if i.get("currency") == "INR" else "$"
+    zone = i.get("entry_zone") or []
+    z_lo = zone[0] if len(zone) > 0 else i.get("current_price", "?")
+    z_hi = zone[1] if len(zone) > 1 else z_lo
     lines = [
-        f"\n{ic} <b>{n}. {esc(i['ticker'])} — {esc(i['name'])}</b> "
-        f"[{esc(i['section']).upper()}] {tier}{esc(i.get('risk_tier',''))}",
-        f"<b>{esc(i.get('action','BUY'))}</b> @ {cur}{i['entry_zone'][0]}–"
-        f"{cur}{i['entry_zone'][1]}  (now {cur}{i.get('current_price','?')}, "
+        f"\n{ic} <b>{n}. {esc(i.get('ticker'))} — {esc(i.get('name'))}</b> "
+        f"[{esc(section).upper()}] {tier}{esc(i.get('risk_tier',''))}",
+        f"<b>{esc(i.get('action','BUY'))}</b> @ {cur}{z_lo}–"
+        f"{cur}{z_hi}  (now {cur}{i.get('current_price','?')}, "
         f"Δentry {i.get('delta_to_entry_pct','?')}%)",
-        f"🎯 T1 {cur}{i['target_1']}"
+        f"🎯 T1 {cur}{i.get('target_1','?')}"
         + (f" | T2 {cur}{i['target_2']}" if i.get("target_2") else "")
         + f"  (Δ {i.get('delta_to_target_pct','?')}%)",
-        f"🛑 SL {cur}{i['stop_loss']}  |  R:R {i.get('risk_reward','?')}  |  "
+        f"🛑 SL {cur}{i.get('stop_loss','?')}  |  "
+        f"R:R {i.get('risk_reward','?')}  |  "
         f"⏱ {esc(i.get('horizon',''))}",
         f"💼 Alloc {i.get('alloc_pct','?')}% | min ₹{i.get('min_amount_inr','?')} | "
         f"Valuation: <b>{esc(i.get('valuation','?'))}</b> "
@@ -74,7 +194,30 @@ def fmt_idea(i: dict, n: int) -> str:
             + (f", net R:R {i['net_risk_reward']}"
                if i.get("net_risk_reward") else "") + ")"
         )
-    m = i.get("money")
+    dep = i.get("deployment")
+    if dep:
+        lines.append(
+            f"\U0001F4B8 <b>If you put in \u20b9{dep['you_spend_inr']:,.0f}:</b> "
+            f"fees \u20b9{dep['entry_fees_inr']:,.0f} \u2192 "
+            f"<b>\u20b9{dep['actually_invested_inr']:,.0f} invested</b>"
+            + (f" = {dep['quantity']:,.4f} units" if dep.get("quantity") else "")
+            + (f" | breakeven \u20b9{dep['breakeven_price']:,.2f}"
+               if dep.get("breakeven_price") else ""))
+        if dep.get("net_back_inr") is not None:
+            lines.append(
+                f"\u2502  At target: gross \u20b9{dep['at_target_gross_inr']:,.0f} "
+                f"\u2212 fees \u20b9{dep['exit_fees_inr']:,.0f} \u2212 tax "
+                f"\u20b9{dep['exit_tax_inr']:,.0f} = "
+                f"<b>\u20b9{dep['net_back_inr']:,.0f} back</b> "
+                f"(profit \u20b9{dep['net_profit_inr']:+,.0f}, "
+                f"{dep['net_profit_pct']:+.1f}%)")
+        if dep.get("affordable") is False:
+            lines.append("\u2502  \u26a0\ufe0f Exceeds your wallet balance \u2014 "
+                         "<code>/wallet</code> to check")
+    # The older "money" estimate and the exact "deployment" block answer the
+    # same question with slightly different numbers. Two profit figures on one
+    # card is worse than one: show the exact one and suppress the estimate.
+    m = None if dep else i.get("money")
     if m:
         lines.append(
             f"💰 Put in ₹{m['put_in_inr']:,} → charges ₹"
@@ -82,11 +225,52 @@ def fmt_idea(i: dict, n: int) -> str:
             f"{m['at_target_profit_inr']:,}</b> net | at stop "
             f"−₹{abs(m['at_stop_loss_inr']):,}"
         )
+    lc = i.get("lifecycle")
+    if isinstance(lc, dict):
+        past, pres, fut = (lc.get("past") or {}, lc.get("present") or {},
+                           lc.get("future") or {})
+        block = []
+        if past.get("track_record"):
+            block.append(f"│ <b>Past:</b> {esc(past['track_record'])}")
+        if past.get("drawdown_behaviour"):
+            block.append(f"│ <b>Has fallen:</b> "
+                         f"{esc(past['drawdown_behaviour'])}")
+        if pres.get("valuation_read"):
+            block.append(f"│ <b>Now:</b> {esc(pres['valuation_read'])}")
+        if pres.get("balance_sheet"):
+            block.append(f"│ <b>Books:</b> {esc(pres['balance_sheet'])}")
+        dg = _durability_of(i.get("ticker"))
+        if dg:
+            agree = pres.get("durability_agree")
+            block.append(
+                f"│ <b>Durability:</b> {esc(dg['grade'])} {dg['score']}/100"
+                + (f" — analyst {esc(agree)}s"
+                   f"{': ' + esc(pres.get('durability_comment','')) if agree == 'disagree' else ''}"
+                   if agree else ""))
+        if pres.get("flags_addressed") and \
+                pres["flags_addressed"].lower() not in ("no flags", "none"):
+            block.append(f"│ <b>Flags:</b> {esc(pres['flags_addressed'])}")
+        if fut.get("drivers"):
+            block.append(f"│ <b>Ahead:</b> {esc(fut['drivers'])}")
+        if fut.get("what_must_go_right"):
+            block.append(f"│ <b>Must go right:</b> "
+                         f"{esc(fut['what_must_go_right'])}")
+        if fut.get("what_would_break_it"):
+            block.append(f"│ <b>Breaks if:</b> "
+                         f"{esc(fut['what_would_break_it'])}")
+        if fut.get("three_year_view"):
+            block.append(f"│ <b>3-year view:</b> "
+                         f"{esc(fut['three_year_view'])}")
+        if lc.get("data_gap"):
+            block.append(f"│ ⚠️ <i>{esc(lc['data_gap'])}</i>")
+        if block:
+            lines.append("🕰 <b>Past · Present · Future</b>")
+            lines += block
     if i.get("swap_suggestion"):
         lines.append(f"🔁 <b>Swap:</b> {esc(i['swap_suggestion'])}")
     if i.get("governor_flag"):
         lines.append(f"⚠️ <i>{esc(i['governor_flag'])}</i>")
-    if i["section"] == "short":
+    if section == "short":
         lines.append(
             "🔻 <b>INTRADAY SHORT — must square off by 15:20 IST same day. "
             "High risk.</b>"
@@ -107,6 +291,98 @@ def fmt_idea(i: dict, n: int) -> str:
     return "\n".join(lines)
 
 
+
+def fmt_ipo_block() -> list:
+    """IPO section for the daily message. Affordability leads, because an
+    excellent issue you cannot size is not an opportunity."""
+    path = os.path.join(OUT, "ipo.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        return []
+    ipos = d.get("ipos") or []
+    if not ipos:
+        return []
+    V = {"APPLY (LONG TERM)": "🟢", "APPLY (LISTING GAIN)": "🟢",
+         "NEUTRAL": "🟡", "AVOID": "🔴",
+         "NOT SIZEABLE FOR YOU": "🚫", "DATA UNRELIABLE — VERIFY": "⚠️",
+         "INSUFFICIENT DATA": "⚠️"}
+    lines = [f"\n🏛 <b>IPO WATCH</b> <i>(your capital ₹"
+             f"{d.get('your_capital_inr', 0):,} → max lot ₹"
+             f"{d.get('max_lot_cost_inr', 0):,} at the "
+             f"{d.get('concentration_cap_pct', 25)}% cap)</i>"]
+    for i in ipos:
+        fv = i.get("verdict_final", "")
+        lines.append(
+            f"\n{V.get(fv, '•')} <b>{esc(i.get('name', '?'))}</b> — "
+            f"<b>{esc(fv)}</b>")
+        lines.append(
+            f"├ ₹{i.get('price_band_low', '?')}–{i.get('price_band_high', '?')}"
+            f" | lot {i.get('lot_size', '?')} = <b>₹"
+            f"{i.get('lot_cost_inr', 0):,}</b> "
+            f"(<b>{i.get('pct_of_your_portfolio', 0)}%</b> of your book) | "
+            f"closes {esc(i.get('close_date', '?'))}")
+        if not i.get("affordable", True):
+            lines.append(
+                f"├ 🚫 One lot is {i.get('pct_of_your_portfolio', 0)}% of your "
+                f"capital — far past the {d.get('concentration_cap_pct', 25)}% "
+                f"cap. Analysis below is for learning, not for acting.")
+        if i.get("pe_at_upper_band"):
+            lines.append(
+                f"├ PE {i['pe_at_upper_band']} at upper band — "
+                f"<b>{esc(i.get('valuation_verdict', '?'))}</b> vs peers. "
+                f"{esc(i.get('peer_comparison', ''))}")
+        fresh, ofs = i.get("fresh_issue_cr"), i.get("ofs_cr")
+        if fresh is not None and ofs is not None and (fresh + ofs) > 0:
+            ofs_pct = round(100 * ofs / (fresh + ofs))
+            note = " ⚠️ mostly promoters selling" if ofs_pct >= 60 else ""
+            lines.append(f"├ Issue ₹{i.get('issue_size_cr', 0):,} Cr: "
+                         f"{100 - ofs_pct}% fresh / {ofs_pct}% OFS{note}")
+        if i.get("roe_pct") or i.get("debt_to_equity") is not None:
+            lines.append(
+                f"├ RoE {i.get('roe_pct', '?')}% | D/E "
+                f"{i.get('debt_to_equity', '?')} | "
+                f"{esc(i.get('pat_trend', ''))}")
+        subs = []
+        for k, lbl in (("qib_subscription_x", "QIB"),
+                       ("hni_subscription_x", "HNI"),
+                       ("retail_subscription_x", "Retail")):
+            if i.get(k) is not None:
+                subs.append(f"{lbl} {i[k]}x")
+        if subs:
+            lines.append("├ Subscribed: " + ", ".join(subs))
+        if i.get("allotment_probability") is not None:
+            lines.append(
+                f"├ 🎲 Allotment odds ≈ "
+                f"<b>{i['allotment_probability'] * 100:.1f}%</b> "
+                f"(lottery when oversubscribed)")
+        if i.get("gmp") is not None:
+            ev = (f" | expected value ≈ ₹{i['expected_value_inr']:,.0f}"
+                  if i.get("expected_value_inr") is not None else "")
+            lines.append(
+                f"├ 🌫 GMP ₹{i['gmp']} → implied "
+                f"{i.get('gmp_implied_gain_pct', '?')}%, "
+                f"<b>{i.get('net_listing_gain_pct', '?')}% net</b> after "
+                f"charges + 20.8% STCG{ev}")
+            lines.append(
+                "│  <i>GMP is unofficial, unregulated and often manipulated "
+                "— treat as weak sentiment, never a target.</i>")
+        if i.get("red_flags") and i["red_flags"].lower() != "none found":
+            lines.append(f"├ 🚩 {esc(i['red_flags'])}")
+        if i.get("thesis"):
+            lines.append(f"├ 📌 {esc(i['thesis'])}")
+        if i.get("what_would_change_it"):
+            lines.append(f"├ 🔄 Would change if: {esc(i['what_would_change_it'])}")
+        for p in i.get("data_problems", []):
+            lines.append(f"├ ⚠️ Data check: {esc(p)}")
+        lines.append(f"└ Funds blocked via ASBA: ₹{i.get('funds_blocked_inr', 0):,} "
+                     f"for ~5-7 days")
+    return lines
+
+
 def daily() -> None:
     with open(os.path.join(OUT, "report.json")) as f:
         rep = json.load(f)
@@ -120,11 +396,17 @@ def daily() -> None:
         )
     gov = rep.get("governor", {})
     if gov and gov.get("open_count", 0) >= gov.get("cap", 99):
-        head.append(
-            f"\n📚 <b>Book status:</b> {gov['open_count']} open vs cap "
-            f"{gov['cap']} — new ideas below include swap suggestions; "
-            f"prefer replacing over adding."
-        )
+        if rep.get("ideas"):
+            head.append(
+                f"\n📚 <b>Book status:</b> {gov['open_count']} open vs cap "
+                f"{gov['cap']} — new ideas below include swap suggestions; "
+                f"prefer replacing over adding.")
+        else:
+            head.append(
+                f"\n📚 <b>Book status:</b> {gov['open_count']} open vs cap "
+                f"{gov['cap']} — over the limit, so this is a pruning phase: "
+                f"exits first, no new slots.")
+    head += health_warning_lines()
     try:
         with open(os.path.join(OUT, "market_context.json")) as f:
             _dq = json.load(f).get("data_quality", {})
@@ -134,6 +416,27 @@ def daily() -> None:
                         "Treat conviction with extra caution.</i>")
     except Exception:  # noqa: BLE001
         pass
+    try:
+        ipath = os.path.join(OUT, "intl.json")
+        if os.path.exists(ipath):
+            with open(ipath) as f:
+                _i = json.load(f)
+            cheap = [p for p in (_i.get("etf_premiums") or [])
+                     if p.get("premium_pct") is not None
+                     and p["premium_pct"] <= 2.0]
+            if cheap:
+                head.append(
+                    "\n🌍 <b>GLOBAL WINDOW OPEN</b> — " + ", ".join(
+                        f"{esc(p['ticker'])} at {p['premium_pct']:+.1f}% to NAV"
+                        for p in cheap)
+                    + ". These normally trade well above NAV; near-NAV is the "
+                      "only sane time to buy one.")
+    except Exception:  # noqa: BLE001
+        pass
+    wal = rep.get("wallet") or {}
+    if wal.get("balances"):
+        head.append("\n\U0001F45B <b>Wallet:</b> " + " | ".join(
+            f"{c} {v:,.0f}" for c, v in wal["balances"].items()))
     hr = rep.get("holdings_review") or []
     if hr:
         V = {"HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪"}
@@ -147,13 +450,49 @@ def daily() -> None:
     if rep.get("portfolio_note"):
         head.append(f"📐 {esc(rep['portfolio_note'])}")
     ideas = rep.get("ideas", [])
+    fn = rep.get("funnel") or {}
+    STAGE = {"regime": "market trend", "lesson": "learned lesson",
+             "theme_cap": "theme full", "catalyst": "waiting on event",
+             "valuation": "too expensive", "geometry": "no sane levels",
+             "news": "news risk", "other": "other"}
+    GATE = {"classification": "label vs horizon", "geometry": "unreachable levels",
+            "stop_cap": "stop too wide", "net_rr": "weak reward after costs",
+            "net_edge": "profit too small after tax", "portfolio_full": "book full",
+            "other": "other"}
+    if fn and not ideas:
+        cause_txt = {
+            "filter": ("⚙️ <b>System-driven:</b> Claude found "
+                       f"{fn.get('proposed', 0)} idea(s), but the safety "
+                       "filters removed all of them."),
+            "judgment": ("🌧 <b>Market-driven:</b> Claude considered "
+                         f"{fn.get('considered', 0)} candidate(s) and rejected "
+                         "every one on research grounds."),
+            "empty": ("📭 <b>Nothing reached consideration</b> — the screen "
+                      "produced no candidate worth researching."),
+        }.get(fn.get("cause"), "")
+        head.append(f"\n🔍 <b>WHY NO IDEAS TODAY</b> "
+                    f"<i>(regime: {esc(fn.get('regime', '?'))})</i>")
+        if cause_txt:
+            head.append(cause_txt)
+        head.append(
+            f"├ Funnel: {fn.get('screened', 0)} screened → "
+            f"{fn.get('considered', 0)} considered → "
+            f"{fn.get('proposed', 0)} proposed → "
+            f"<b>{fn.get('published', 0)} published</b>")
+        for g, n in (fn.get("dropped_by_gate") or {}).items():
+            head.append(f"├ ⚙️ {n} removed: {GATE.get(g, g)}")
+        for r in (rep.get("rejected_candidates") or [])[:5]:
+            head.append(
+                f"├ ✋ {esc(r.get('ticker', ''))} — "
+                f"{STAGE.get((r.get('stage') or '').lower(), r.get('stage', ''))}"
+                f": {esc(r.get('reason', ''))}")
     if rep.get("no_trade_day") or not ideas:
         head.append(
             "\n🧘 <b>No high-conviction setups today.</b> Staying out is a "
             "position. Watchlist below."
         )
     body = [fmt_idea(i, n + 1) for n, i in enumerate(ideas)]
-    tail = []
+    tail = fmt_ipo_block()
     if rep.get("watchlist"):
         tail.append("\n👀 <b>Watchlist:</b>")
         tail += [
@@ -164,14 +503,181 @@ def daily() -> None:
         "\n<i>Research automation, not SEBI-registered advice. "
         "Final decision & execution are yours.</i>"
     )
-    send("\n".join(head + body + tail))
-    print("[telegram] daily sent")
+    if not send("\n".join(head + body + tail)):
+        print("[telegram] ❌ DAILY REPORT WAS NOT DELIVERED (see API error "
+              "above). Run: python3 scripts/send_telegram.py test")
+        sys.exit(1)
+    print("[telegram] daily sent ✅")
+
+
+
+def fmt_intl_block() -> list:
+    """Global diversification section for the weekly review."""
+    path = os.path.join(OUT, "intl.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        return []
+    routes = d.get("routes") or []
+    if not routes:
+        return []
+    lines = [f"\n🌍 <b>GLOBAL DIVERSIFICATION</b> "
+             f"<i>(modelled on ₹{d.get('amount_modelled_inr', 0):,} = "
+             f"{d.get('planned_allocation_pct', 0)}% of your capital)</i>"]
+    aff = [r for r in routes if r.get("affordable")]
+    for r in sorted(aff, key=lambda x: x["total_first_year_inr"])[:3]:
+        star = "✅ " if r["route"] == d.get("recommended_route") else "• "
+        prem = (f" (incl. ₹{r['premium_risk_inr']:,} premium risk)"
+                if r.get("premium_risk_inr") else "")
+        lines.append(
+            f"{star}<b>{esc(r['route'])}</b> — first year ₹"
+            f"{r['total_first_year_inr']:,} "
+            f"({r['total_first_year_pct']}%){prem}")
+    blocked = [r for r in routes if not r.get("affordable")]
+    if blocked:
+        lines.append("├ 🚫 Out of reach at your size: " + ", ".join(
+            f"{esc(r['route'].split('(')[0].strip())} "
+            f"(min ₹{r['min_investment_inr']:,})" for r in blocked))
+    prems = d.get("etf_premiums") or []
+    if prems:
+        lines.append("├ 🏷 <b>India-listed global ETF premiums vs NAV:</b>")
+        for p in prems:
+            pp = p.get("premium_pct")
+            icon = ("❓" if pp is None else
+                    "✅" if pp <= 2 else "⚠️" if pp <= 10 else "🔴")
+            if pp is None:
+                lines.append(f"│  {icon} {esc(p['ticker'])}: "
+                             f"{esc(p.get('verdict', ''))}")
+            else:
+                lines.append(
+                    f"│  {icon} {esc(p['ticker'])}: <b>{pp:+.1f}%</b> "
+                    f"(price {p.get('market_price')} vs NAV {p.get('nav')}) "
+                    f"— {p.get('loss_if_premium_closes_pct', 0):.1f}% if it "
+                    f"normalises")
+        if d.get("premium_blocked"):
+            lines.append(
+                "│  <i>Premium is a potential loss, not a fee. Buying at "
+                "+18% means losing ~15% when it closes, even if the index "
+                "rises. Fund-of-funds units are created at NAV and cannot "
+                "do this.</i>")
+    lines.append("└ <i>Verify a fund is accepting subscriptions before "
+                 "planning — SEBI's cap opens and shuts them without "
+                 "notice.</i>")
+    return lines
+
+
+
+def fmt_attribution_block() -> list:
+    """Separates 'the system picked badly' from 'I bought different things'."""
+    path = os.path.join(OUT, "attribution.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        return []
+    ft = d.get("follow_through") or {}
+    fol, own = ft.get("followed", {}), ft.get("self_picked", {})
+    if not (fol.get("count") or own.get("count")):
+        return []
+
+    lines = ["\n🔬 <b>ATTRIBUTION</b> <i>(whose picks are actually losing?)</i>"]
+    lines.append(
+        f"├ Following system calls: <b>{ft.get('follow_rate_by_value_pct', 0)}%"
+        f"</b> of your money ({fol.get('count', 0)}/"
+        f"{fol.get('count', 0) + own.get('count', 0)} positions)")
+    for label, g in (("📡 From system calls", fol), ("✋ Your own picks", own)):
+        if not g.get("count"):
+            continue
+        ret = (f"{g['return_pct']:+.2f}%" if g.get("return_pct") is not None
+               else "n/a")
+        lines.append(
+            f"├ {label}: ₹{g['invested_inr']:,.0f} → "
+            f"<b>₹{g['pnl_inr']:+,.0f}</b> ({ret})")
+    if (fol.get("return_pct") is not None
+            and own.get("return_pct") is not None):
+        gap = fol["return_pct"] - own["return_pct"]
+        if abs(gap) >= 1.0:
+            better = "system calls" if gap > 0 else "your own picks"
+            lines.append(
+                f"├ 📊 {better.capitalize()} ahead by "
+                f"<b>{abs(gap):.2f} points</b>")
+        if ft.get("follow_rate_by_value_pct", 0) < 50:
+            lines.append(
+                "├ ⚠️ <i>Most of your money is not in system picks, so the "
+                "scorecard below and your P&L are measuring different "
+                "things — they cannot be compared directly.</i>")
+
+    et = d.get("entry_timing") or {}
+    if et.get("available"):
+        lines.append(
+            f"├ ⏱ Entry timing over {et['calls_measured']} calls: "
+            f"<b>{et['pct_red_on_day1']}%</b> red on day one "
+            f"(~50% = chance), avg day-1 {et['avg_day1_pct']:+.2f}%")
+        lines.append(
+            f"└ Avg worst drawdown after entry <b>{et['avg_mae_pct']:+.2f}%</b>"
+            f" vs best run-up {et['avg_mfe_pct']:+.2f}% | "
+            f"{et['near_stop_pct']}% came within 75% of their stop")
+    else:
+        lines.append("└ <i>Entry-timing stats unavailable "
+                     f"({esc(str(et.get('reason', 'no data')))})</i>")
+    return lines
+
+
+
+def fmt_compliance_block() -> list:
+    """Schedule FA obligations — only shown once foreign assets exist."""
+    path = os.path.join(OUT, "compliance.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        return []
+    s = d.get("status") or {}
+    if not s.get("holds_foreign_assets"):
+        return []
+    lines = ["\n\U0001F4D1 <b>FOREIGN-ASSET COMPLIANCE</b>"]
+    lines.append(
+        f"├ Schedule FA is <b>required</b> — {s['foreign_position_count']} "
+        f"foreign holding(s). File on ITR-2 or ITR-3.")
+    lines.append(
+        f"├ Reporting window: <b>{esc(s.get('reporting_period', ''))}</b> "
+        f"— note this is the calendar year, not the financial year")
+    lines.append(
+        f"├ Peak value tracked from {s.get('days_recorded_this_year', 0)} "
+        f"days of price history | aggregate peak ₹"
+        f"{s.get('aggregate_peak_inr', 0):,.0f}")
+    if s.get("above_penalty_threshold"):
+        lines.append(
+            "├ ⚠️ Above the ₹20 lakh aggregate threshold — Black Money "
+            "Act penalties can apply to non-disclosure")
+    if s.get("days_to_itr_due") is not None and s.get("reminder_active"):
+        lines.append(f"├ ⏰ ITR due {esc(s.get('itr_due_date', ''))} "
+                     f"({s['days_to_itr_due']} days)")
+    fa = (d.get("schedule_fa") or {}).get("holdings") or []
+    for h in fa[:4]:
+        lines.append(
+            f"│  {esc(h['ticker'])}: initial ₹{h['initial_value_inr']:,.0f} | "
+            f"peak ₹{h['peak_value_inr']:,.0f} ({esc(h['peak_date'])}) | "
+            f"closing ₹{h['closing_value_inr']:,.0f}")
+    lines.append(
+        f"└ LRS headroom this FY: ${s.get('lrs_headroom_usd', 0):,.0f} of "
+        f"${s.get('lrs_limit_usd', 0):,}. <i>Figures approximate — filing "
+        f"needs SBI TT rates. Not tax advice.</i>")
+    return lines
 
 
 def weekly() -> None:
     with open(os.path.join(OUT, "scorecard.json")) as f:
         sc = json.load(f)
     msg = [f"📊 <b>WEEKLY REVIEW — w/e {esc(sc['week_ending'])}</b>"]
+    msg += health_warning_lines()
 
     # ============ PART 1: YOUR REAL MONEY ============
     pf = sc.get("portfolio")
@@ -179,11 +685,19 @@ def weekly() -> None:
         cur = "₹"
         msg.append(
             f"\n💼 <b>YOUR PORTFOLIO</b> — {pf['position_count']} positions")
-        msg.append(
-            f"├ Invested {cur}{pf['invested_total']:,.0f} → Value "
-            f"{cur}{pf['market_value_total']:,.0f} "
-            f"(<b>{pf['unrealized_total']:+,.0f}</b>, "
-            f"{pf['unrealized_pct']:+.2f}%)")
+        inv = pf.get("invested_total")
+        mv = pf.get("market_value_total")
+        un = pf.get("unrealized_total")
+        up = pf.get("unrealized_pct")
+        if inv is not None and mv is not None:
+            msg.append(
+                f"├ Invested {cur}{inv:,.0f} → Value {cur}{mv:,.0f}"
+                + (f" (<b>{un:+,.0f}</b>" if un is not None else "")
+                + (f", {up:+.2f}%)" if up is not None
+                   else ")" if un is not None else ""))
+        else:
+            msg.append("├ ⚠️ Portfolio totals unavailable — run "
+                       "<code>portfolio.py export</code>")
         r = pf.get("realized") or {}
         if r.get("sales_won") or r.get("sales_lost"):
             msg.append(
@@ -203,6 +717,11 @@ def weekly() -> None:
                 f"│  {SEGN.get(seg, seg)}: {d['unrealized_pct']:+.2f}% "
                 f"({d['unrealized_amt']:+,.0f}) on {d['positions']} pos"
                 + (f" — {purp}" if purp else ""))
+        for u in pf.get("unresolved") or []:
+            msg.append(
+                f"├ 🚫 <b>{esc(u)} is valued at COST</b> — no price feed, so "
+                f"its gain/loss is invisible and the totals above are wrong. "
+                f"Fix: <code>/alias {esc(u)} &lt;symbol&gt;</code>")
         if (pf.get("concentration_top_pct") or 0) > 25:
             msg.append(
                 f"├ ⚠️ Concentration: largest position is "
@@ -217,6 +736,96 @@ def weekly() -> None:
                 f"stop {n['stop']}")
         msg.append("└ Position verdicts below in Week Ahead.")
 
+        rk_path = os.path.join(OUT, "risk.json")
+        if os.path.exists(rk_path):
+            try:
+                with open(rk_path) as f:
+                    rk = json.load(f)
+                msg.append("\n🧬 <b>RISK X-RAY</b> <i>(what the book is "
+                           "actually betting on)</i>")
+                if rk.get("coverage_warning"):
+                    msg.append(
+                        f"├ ⚠️ <b>Incomplete:</b> no price for "
+                        f"{esc(', '.join(rk.get('excluded_tickers', [])))} "
+                        f"({rk.get('excluded_capital_pct')}% of capital) — "
+                        f"figures below cover the rest only. Fix: "
+                        f"<code>/alias</code> or <code>/price</code>")
+                msg.append(
+                    f"├ Effective bets: <b>{rk['effective_bets']}</b> across "
+                    f"{rk['position_count']} positions | vol "
+                    f"{rk['annualised_vol_pct']}%/yr")
+                msg.append(
+                    f"├ Bad day (95% VaR): {rk['var95_daily_pct']}% "
+                    f"(₹{abs(rk['var95_daily_amt']):,.0f}) | worst 1y day "
+                    f"{rk['worst_day_1y_pct']}%")
+                heavy = [r for r in rk.get("risk_contribution", [])
+                         if (r.get("risk_vs_weight") or 0) > 1.25]
+                for r in heavy[:3]:
+                    msg.append(
+                        f"├ ⚠️ <b>{esc(r['ticker'])}</b>: {r['weight_pct']}% "
+                        f"of capital but <b>{r['risk_pct']}% of risk</b> "
+                        f"(vol {r['vol_pct']}%)")
+                for p in rk.get("correlated_pairs", [])[:2]:
+                    msg.append(
+                        f"├ 🔗 {esc(p['a'])} ↔ {esc(p['b'])} corr "
+                        f"{p['corr']} — one bet, not two")
+                fx = rk.get("factor_risk_share_pct") or {}
+                if fx:
+                    top = list(fx.items())[:3]
+                    weak = ("" if (rk.get("model_r2") or 0) >= 0.45
+                            else " ⚠️ weak fit")
+                    msg.append("├ Driven by: " + ", ".join(
+                        f"{k.replace('_',' ')} {v}%" for k, v in top)
+                        + f" (R² {rk.get('model_r2')}{weak})")
+                for s in (rk.get("scenarios") or [])[:2]:
+                    msg.append(
+                        f"└ 🌡 {esc(s['scenario'])}: "
+                        f"{s['portfolio_pct']:+.2f}% "
+                        f"(₹{s['portfolio_amt']:+,.0f})")
+            except Exception:  # noqa: BLE001
+                pass
+
+    msg += fmt_attribution_block()
+    msg += fmt_intl_block()
+    msg += fmt_compliance_block()
+
+    # ============ IDEA FUNNEL: market silence vs system silence ============
+    fw = sc.get("funnel_week")
+    if fw:
+        STAGE = {"regime": "market trend", "lesson": "learned lessons",
+                 "theme_cap": "theme limits", "catalyst": "waiting on events",
+                 "valuation": "valuation", "geometry": "no sane levels",
+                 "news": "news risk", "other": "other"}
+        GATE = {"classification": "label vs horizon",
+                "geometry": "unreachable levels", "stop_cap": "stop too wide",
+                "net_rr": "weak reward after costs",
+                "net_edge": "profit too small after tax",
+                "portfolio_full": "book full", "other": "other"}
+        msg.append(f"\n🔍 <b>IDEA FUNNEL</b> — {fw['days']} trading days "
+                   f"<i>(regime: {esc(', '.join(fw['regimes']))})</i>")
+        msg.append(f"├ {fw['screened']} screened → {fw['considered']} "
+                   f"considered → {fw['proposed']} proposed → "
+                   f"<b>{fw['published']} published</b>")
+        if fw["rejected_by_stage"]:
+            msg.append("├ Claude said no because: " + ", ".join(
+                f"{STAGE.get(k, k)} {v}"
+                for k, v in list(fw["rejected_by_stage"].items())[:4]))
+        if fw["dropped_by_gate"]:
+            msg.append("├ Filters removed: " + ", ".join(
+                f"{GATE.get(k, k)} {v}"
+                for k, v in list(fw["dropped_by_gate"].items())[:4]))
+        c = fw["day_causes"]
+        sys_days, mkt_days = c.get("filter", 0), c.get("judgment", 0) + c.get("empty", 0)
+        if fw["published"] == 0 and sys_days > mkt_days:
+            verdict = ("mostly SYSTEM-driven: ideas were found but filters "
+                       "removed them. A rule may be too strict — review it.")
+        elif fw["published"] == 0:
+            verdict = ("mostly MARKET-driven: Claude found nothing worth "
+                       "buying. Silence is the correct output here.")
+        else:
+            verdict = f"{fw['published']} idea(s) cleared every check."
+        msg.append(f"└ Verdict: {verdict}")
+
     # ============ PART 2: SIGNAL TRACK RECORD ============
     msg += [
         "\n<b>📡 Signal performance (paper-tracked)</b>",
@@ -226,10 +835,13 @@ def weekly() -> None:
         + (f"  ({sc['hit_rate_pct']}% hit rate)" if sc["hit_rate_pct"]
            is not None else ""),
     ]
-    if sc["avg_win_pct"] is not None or sc["avg_loss_pct"] is not None:
-        msg.append(
-            f"├ Avg win {sc['avg_win_pct']}% | Avg loss {sc['avg_loss_pct']}%"
-        )
+    avg_parts = []
+    if sc["avg_win_pct"] is not None:
+        avg_parts.append(f"Avg win {sc['avg_win_pct']}%")
+    if sc["avg_loss_pct"] is not None:
+        avg_parts.append(f"Avg loss {sc['avg_loss_pct']}%")
+    if avg_parts:
+        msg.append("├ " + " | ".join(avg_parts))
     if sc["expectancy_r"] is not None:
         msg.append(f"├ Expectancy: {sc['expectancy_r']}R per closed call")
     er_mix = sc.get("exit_reasons") or {}
@@ -250,6 +862,33 @@ def weekly() -> None:
     }
     STRAT_ICON = {"trade": "⚡", "invest": "🏦", "short": "🔻"}
     bench_by_seg = {b.get("segment"): b for b in sc["benchmarks"]}
+    for w in sc.get("integrity_warnings") or []:
+        msg.append(f"\n🚨 <b>Scorecard integrity:</b> {esc(w)}")
+    ep, rr, at = (sc.get("epoch_stats"), sc.get("rolling_28d"),
+                  sc.get("alltime_stats"))
+    if ep:
+        msg.append(f"\n<b>🎯 Current ruleset ({esc(sc.get('epoch',''))})</b> "
+                   f"<i>— what today's rules actually produce</i>")
+        msg.append(
+            f"├ Closed {ep['closed']}: ✅{ep['wins']}/❌{ep['losses']}"
+            + (f" ({ep['hit_rate_pct']}%)" if ep["hit_rate_pct"] is not None
+               else "")
+            + (f" | expectancy {ep['expectancy_r']}R"
+               if ep["expectancy_r"] is not None else ""))
+        if rr:
+            msg.append(
+                f"├ Closed in last 28 days: {rr['closed']}, "
+                + (f"{rr['hit_rate_pct']}% hit, " if rr["hit_rate_pct"]
+                   is not None else "")
+                + (f"{rr['expectancy_r']}R" if rr["expectancy_r"] is not None
+                   else "n/a"))
+        if at:
+            msg.append(
+                f"└ <i>All-time (incl. retired rules): {at['closed']} closed, "
+                + (f"{at['hit_rate_pct']}% hit, " if at["hit_rate_pct"]
+                   is not None else "")
+                + (f"{at['expectancy_r']}R" if at["expectancy_r"] is not None
+                   else "n/a") + "</i>")
     msg.append("\n<b>📈 Performance by market</b> "
                "<i>(each judged in its own arena)</i>")
     for seg, (icon, label) in SEG_META.items():
@@ -290,8 +929,15 @@ def weekly() -> None:
     )
 
     # plain-language health verdict
-    er = sc.get("expectancy_r")
-    if er is not None and sc["closed"] >= 3:
+    ep_stats = sc.get("epoch_stats") or {}
+    er = ep_stats.get("expectancy_r")
+    closed_n = ep_stats.get("closed", 0)
+    if er is None or closed_n < 3:
+        msg.append(
+            f"\n🩺 <b>Health:</b> too early to judge — only {closed_n} "
+            f"closed call(s) under {esc(sc.get('epoch',''))}. "
+            f"Need ~20 before the verdict means anything.")
+    if er is not None and closed_n >= 3:
         if er >= 0.3:
             verdict = "healthy — edge is positive after risk"
         elif er >= 0:
@@ -337,6 +983,29 @@ def weekly() -> None:
                 if h.get("tax_note"):
                     line += f" 🧾 {esc(h['tax_note'])}"
                 msg.append(line)
+        dd = wa.get("deep_dive")
+        if isinstance(dd, dict) and dd.get("ticker"):
+            V = {"ACCUMULATE": "➕", "HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪"}
+            d = _durability_of(dd["ticker"])
+            msg.append(f"\n🔬 <b>Deep dive: {esc(dd['ticker'])}</b>"
+                       + (f" — durability {esc(d['grade'])} {d['score']}/100"
+                          if d else ""))
+            if dd.get("why_this_one"):
+                msg.append(f"<i>{esc(dd['why_this_one'])}</i>")
+            for label, key in (("Past", "past"), ("Present", "present"),
+                               ("Future", "future")):
+                if dd.get(key):
+                    msg.append(f"\n<b>{label}:</b> {esc(dd[key])}")
+            if dd.get("what_must_go_right"):
+                msg.append(f"\n🎯 <b>Must go right:</b> "
+                           f"{esc(dd['what_must_go_right'])}")
+            if dd.get("sell_condition"):
+                msg.append(f"🚪 <b>Sell if:</b> {esc(dd['sell_condition'])}")
+            msg.append(f"{V.get(dd.get('verdict'), '•')} <b>Verdict: "
+                       f"{esc(dd.get('verdict', '?'))}</b> "
+                       f"(confidence {esc(dd.get('confidence', '?'))})")
+            if dd.get("sources"):
+                msg.append(f"<i>Sources: {esc(dd['sources'])}</i>")
         if wa.get("portfolio_theme"):
             msg.append(f"\n🎯 <b>For money deployed:</b> "
                        f"{esc(wa['portfolio_theme'])}")
@@ -358,19 +1027,62 @@ def weekly() -> None:
         if wa.get("open_positions_note"):
             msg.append(f"\n🧭 {esc(wa['open_positions_note'])}")
 
-    send("\n".join(msg))
-    print("[telegram] weekly sent")
+    if not send("\n".join(msg)):
+        print("[telegram] ❌ WEEKLY REPORT WAS NOT DELIVERED (see API error "
+              "above). Run: python3 scripts/send_telegram.py test")
+        sys.exit(1)
+    print("[telegram] weekly sent ✅")
 
 
 def error(text: str) -> None:
     send(f"⚠️ <b>Market Sentinel error:</b> {esc(text[:1000])}")
 
 
+def test() -> None:
+    """Prove the bot can actually reach you, and diagnose if it can't."""
+    print(f"Token : ...{TOKEN[-6:]}   Chat id: {CHAT}")
+    try:
+        me = requests.get(f"https://api.telegram.org/bot{TOKEN}/getMe",
+                          timeout=20).json()
+        if me.get("ok"):
+            print(f"✅ Bot valid: @{me['result'].get('username')}")
+        else:
+            print(f"❌ Token rejected: {me}")
+            print("   Fix: get a fresh token from @BotFather, update .env")
+            sys.exit(1)
+    except Exception as e:  # noqa: BLE001
+        print(f"❌ Cannot reach api.telegram.org: {e}")
+        sys.exit(1)
+
+    ok = send("🔧 <b>Market Sentinel test</b>\nIf you can read this, "
+              "delivery works.")
+    if ok:
+        print("✅ Test message delivered — check your Telegram.")
+    else:
+        print("❌ Delivery failed. Most likely causes:\n"
+              "   • Wrong TELEGRAM_CHAT_ID in .env (most common)\n"
+              "   • You never pressed Start on the bot\n"
+              "   • You blocked the bot\n"
+              "   Get your chat id: send the bot a message, then open\n"
+              "   https://api.telegram.org/bot<TOKEN>/getUpdates")
+        sys.exit(1)
+
+
+def resend() -> None:
+    """Re-deliver the last generated report without re-running analysis."""
+    daily()
+
+
 if __name__ == "__main__":
+    require_credentials()
     mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
     if mode == "daily":
         daily()
     elif mode == "weekly":
         weekly()
+    elif mode == "test":
+        test()
+    elif mode == "resend":
+        resend()
     else:
         error(sys.argv[2] if len(sys.argv) > 2 else "unknown error")

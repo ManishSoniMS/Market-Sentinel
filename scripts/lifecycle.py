@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""
+Asset lifecycle engine — PAST / PRESENT / FUTURE, computed, not guessed.
+
+The system is investment-oriented as well as trade-oriented, so an idea needs
+more than a chart setup: what the business has actually done (past), what the
+numbers say today (present), and what has to happen next (future).
+
+Division of labour, same as everywhere else in this repo:
+  * Python computes every FACT and FIGURE here (growth rates, margins,
+    drawdowns, valuation vs the asset's own history, debt, coverage).
+  * The analyst LLM reads out/lifecycle.json and supplies JUDGEMENT and
+    qualitative future research (order book, capex, guidance, moat) that no
+    API can produce. It must never invent the numbers below.
+
+Usage:
+  lifecycle.py build            # for shortlist + holdings + open calls
+  lifecycle.py one TICKER       # print one asset's dossier (debug)
+  lifecycle.py show             # summarise out/lifecycle.json
+
+Output: out/lifecycle.json
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+import os
+import statistics
+import sys
+import warnings
+
+warnings.filterwarnings("ignore")
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "out")
+os.makedirs(OUT, exist_ok=True)
+
+CACHE = os.path.join(OUT, "lifecycle_cache.json")
+CACHE_HOURS = 20          # fundamentals move on quarters, not minutes
+
+
+# --------------------------------------------------------------- helpers
+def _num(x):
+    """yfinance returns numpy types, None, and NaN interchangeably."""
+    try:
+        if x is None:
+            return None
+        v = float(x)
+        if math.isnan(v) or math.isinf(v):
+            return None
+        return v
+    except (TypeError, ValueError):
+        return None
+
+
+def _r(x, nd=2):
+    v = _num(x)
+    return None if v is None else round(v, nd)
+
+
+def cagr(first: float | None, last: float | None, years: float) -> float | None:
+    """Compound growth. Returns None when a sign change makes it meaningless."""
+    f, l = _num(first), _num(last)
+    if f is None or l is None or years <= 0:
+        return None
+    if f <= 0 or l <= 0:
+        return None                      # loss-making year: CAGR is nonsense
+    return round(((l / f) ** (1 / years) - 1) * 100, 2)
+
+
+def trend_of(series: list[float | None], tol: float = 0.5) -> str:
+    """'expanding' / 'flat' / 'compressing' from oldest to newest."""
+    vals = [v for v in series if v is not None]
+    if len(vals) < 2:
+        return "unknown"
+    delta = vals[-1] - vals[0]
+    if delta > tol:
+        return "expanding"
+    if delta < -tol:
+        return "compressing"
+    return "flat"
+
+
+def _row(df, *names):
+    """Pull a row from a yfinance statement frame, tolerating label drift."""
+    if df is None or getattr(df, "empty", True):
+        return None
+    idx = {str(i).strip().lower(): i for i in df.index}
+    for n in names:
+        key = n.strip().lower()
+        if key in idx:
+            return df.loc[idx[key]]
+    # fall back to substring match
+    for n in names:
+        key = n.strip().lower()
+        for low, real in idx.items():
+            if key in low:
+                return df.loc[real]
+    return None
+
+
+# ------------------------------------------------------------------ PAST
+def drawdown_profile(close) -> dict:
+    """Worst peak-to-trough fall and how long it took to get the money back.
+
+    This is the number that actually decides whether a retail investor can
+    HOLD an asset through a bad year. A 60% drawdown that took 4 years to
+    recover is a different instrument from a 20% one that recovered in 5
+    months, whatever the CAGR says.
+    """
+    out = {"max_drawdown_pct": None, "recovery_months": None,
+           "currently_down_from_peak_pct": None, "worst_year_pct": None,
+           "price_cagr_5y_pct": None, "positive_years": None,
+           "total_years": None}
+    if close is None or len(close) < 60:
+        return out
+
+    peak = close.cummax()
+        # drawdown series
+    dd = (close / peak - 1.0) * 100
+    trough_i = dd.idxmin()
+    out["max_drawdown_pct"] = _r(dd.min())
+    out["currently_down_from_peak_pct"] = _r(dd.iloc[-1])
+
+    # recovery: first date after the trough where price regains the prior peak
+    try:
+        prior_peak = float(peak.loc[trough_i])
+        after = close.loc[trough_i:]
+        regained = after[after >= prior_peak]
+        if len(regained):
+            days = (regained.index[0] - trough_i).days
+            out["recovery_months"] = round(days / 30.4, 1)
+        else:
+            days = (close.index[-1] - trough_i).days
+            out["recovery_months"] = None
+            out["still_underwater_months"] = round(days / 30.4, 1)
+    except Exception:
+        pass
+
+    # calendar-year returns
+    try:
+        yearly = close.resample("YE").last()
+        rets = (yearly / yearly.shift(1) - 1).dropna() * 100
+        if len(rets):
+            out["worst_year_pct"] = _r(rets.min())
+            out["positive_years"] = int((rets > 0).sum())
+            out["total_years"] = int(len(rets))
+    except Exception:
+        pass
+
+    yrs = (close.index[-1] - close.index[0]).days / 365.25
+    if yrs >= 1.5:
+        out["price_cagr_5y_pct"] = cagr(float(close.iloc[0]),
+                                        float(close.iloc[-1]), yrs)
+    return out
+
+
+def fundamentals_past(tk) -> dict:
+    """Multi-year revenue / profit / margin trajectory from annual statements."""
+    out = {"years": [], "revenue": [], "net_income": [],
+           "op_margin_pct": [], "net_margin_pct": [],
+           "revenue_cagr_pct": None, "profit_cagr_pct": None,
+           "op_margin_trend": "unknown", "loss_years": None,
+           "profit_jump_warning": False, "source": "annual statements"}
+    try:
+        inc = tk.income_stmt
+    except Exception:
+        inc = None
+    if inc is None or getattr(inc, "empty", True):
+        return out
+
+    rev = _row(inc, "Total Revenue", "Operating Revenue", "Revenue")
+    ni = _row(inc, "Net Income", "Net Income Common Stockholders")
+    op = _row(inc, "Operating Income", "EBIT")
+    if rev is None:
+        return out
+
+    cols = list(inc.columns)[:5]
+    cols = sorted(cols)                              # oldest -> newest
+    for c in cols:
+        out["years"].append(str(c)[:10])
+        r = _num(rev.get(c)) if rev is not None else None
+        n = _num(ni.get(c)) if ni is not None else None
+        o = _num(op.get(c)) if op is not None else None
+        out["revenue"].append(r)
+        out["net_income"].append(n)
+        out["op_margin_pct"].append(_r(o / r * 100) if r and o else None)
+        out["net_margin_pct"].append(_r(n / r * 100) if r and n else None)
+
+    yrs = max(len(out["years"]) - 1, 1)
+    out["revenue_cagr_pct"] = cagr(out["revenue"][0], out["revenue"][-1], yrs)
+    out["profit_cagr_pct"] = cagr(out["net_income"][0],
+                                  out["net_income"][-1], yrs)
+    out["op_margin_trend"] = trend_of(out["op_margin_pct"])
+    out["loss_years"] = sum(1 for v in out["net_income"]
+                            if v is not None and v < 0)
+
+    # the IPO-pattern check, applied to listed companies too: profit more
+    # than doubling in the newest year while revenue barely moved is usually
+    # one-off (asset sale, tax writeback), not earning power.
+    ni_s = [v for v in out["net_income"] if v is not None]
+    rv_s = [v for v in out["revenue"] if v is not None]
+    if len(ni_s) >= 2 and len(rv_s) >= 2 and ni_s[-2] > 0:
+        pj = ni_s[-1] / ni_s[-2]
+        rg = rv_s[-1] / rv_s[-2] if rv_s[-2] else 1
+        if pj > 2.0 and rg < 1.25:
+            out["profit_jump_warning"] = True
+    return out
+
+
+# --------------------------------------------------------------- PRESENT
+def valuation_present(tk, info: dict, past: dict, close) -> dict:
+    """Where valuation sits versus the asset's OWN history, not just the sector.
+
+    'PE 28' means nothing on its own. 'PE 28 against its own 5-year median of
+    17' is a decision.
+    """
+    out = {"pe": _r(info.get("trailingPE")),
+           "forward_pe": _r(info.get("forwardPE")),
+           "pb": _r(info.get("priceToBook")),
+           "ps": _r(info.get("priceToSalesTrailing12Months")),
+           "roe_pct": _r((_num(info.get("returnOnEquity")) or 0) * 100)
+           if info.get("returnOnEquity") is not None else None,
+           "dividend_yield_pct": None,
+           "pe_own_median_5y": None,
+           "vs_own_history": "unknown",
+           "pe_percentile_own": None,
+           "peg": None,
+           "earnings_yield_pct": None}
+
+    dy = _num(info.get("dividendYield"))
+    if dy is not None:
+        out["dividend_yield_pct"] = _r(dy * 100 if dy < 1 else dy)
+
+    # PE against its own history, built from annual EPS and the price on the
+    # day each fiscal year closed. Share count drift makes this approximate,
+    # so it is labelled as such and only used as a band, never as a target.
+    try:
+        shares = _num(info.get("sharesOutstanding"))
+        pes = []
+        if shares and close is not None:
+            for y, ni in zip(past["years"], past["net_income"]):
+                if not ni or ni <= 0:
+                    continue
+                eps = ni / shares
+                stamp = close[:y]
+                if len(stamp) == 0:
+                    continue
+                px = float(stamp.iloc[-1])
+                if eps > 0:
+                    pes.append(px / eps)
+        if len(pes) >= 3:
+            med = statistics.median(pes)
+            out["pe_own_median_5y"] = round(med, 1)
+            out["pe_history_note"] = ("approximate: current share count "
+                                      "applied to historic earnings")
+            now = out["pe"]
+            if now and med > 0:
+                ratio = now / med
+                out["pe_percentile_own"] = round(ratio, 2)
+                out["vs_own_history"] = (
+                    "expensive vs own history" if ratio > 1.2 else
+                    "cheap vs own history" if ratio < 0.8 else
+                    "in line with own history")
+    except Exception:
+        pass
+
+    g = past.get("profit_cagr_pct") or past.get("revenue_cagr_pct")
+    if out["pe"] and g and g > 0:
+        out["peg"] = round(out["pe"] / g, 2)
+    if out["pe"] and out["pe"] > 0:
+        out["earnings_yield_pct"] = round(100 / out["pe"], 2)
+    return out
+
+
+def balance_sheet_present(tk, info: dict) -> dict:
+    out = {"debt_to_equity": None, "net_debt": None, "cash": None,
+           "current_ratio": _r(info.get("currentRatio")),
+           "interest_coverage": None, "equity_trend": "unknown",
+           "debt_trend": "unknown"}
+    de = _num(info.get("debtToEquity"))
+    if de is not None:
+        out["debt_to_equity"] = round(de / 100 if de > 5 else de, 2)
+    out["cash"] = _num(info.get("totalCash"))
+    td = _num(info.get("totalDebt"))
+    if td is not None and out["cash"] is not None:
+        out["net_debt"] = td - out["cash"]
+
+    try:
+        bs = tk.balance_sheet
+        cols = sorted(list(bs.columns)[:4])
+        eq = _row(bs, "Stockholders Equity", "Total Equity Gross Minority Interest")
+        dbt = _row(bs, "Total Debt", "Long Term Debt")
+        if eq is not None:
+            out["equity_trend"] = trend_of(
+                [_num(eq.get(c)) for c in cols], tol=0)
+        if dbt is not None:
+            vals = [_num(dbt.get(c)) for c in cols]
+            clean = [v for v in vals if v is not None]
+            if len(clean) >= 2:
+                chg = (clean[-1] - clean[0]) / abs(clean[0]) * 100 \
+                    if clean[0] else 0
+                out["debt_trend"] = ("rising" if chg > 15 else
+                                     "falling" if chg < -15 else "flat")
+                out["debt_change_pct"] = round(chg, 1)
+    except Exception:
+        pass
+
+    try:
+        inc = tk.income_stmt
+        col = sorted(list(inc.columns))[-1]
+        ebit = _row(inc, "Operating Income", "EBIT")
+        intr = _row(inc, "Interest Expense")
+        if ebit is not None and intr is not None:
+            e, i = _num(ebit.get(col)), _num(intr.get(col))
+            if e and i and abs(i) > 0:
+                out["interest_coverage"] = round(e / abs(i), 1)
+    except Exception:
+        pass
+    return out
+
+
+# ---------------------------------------------------------------- FUTURE
+def future_inputs(tk, info: dict) -> dict:
+    """Only the forward FACTS an API can give. Narrative is the analyst's job."""
+    out = {"next_earnings_date": None,
+           "analyst_target_mean": _r(info.get("targetMeanPrice")),
+           "analyst_target_low": _r(info.get("targetLowPrice")),
+           "analyst_target_high": _r(info.get("targetHighPrice")),
+           "analyst_count": info.get("numberOfAnalystOpinions"),
+           "recommendation": info.get("recommendationKey"),
+           "implied_eps_growth_pct": None,
+           "forward_vs_trailing_pe": None,
+           "upside_to_consensus_pct": None}
+    try:
+        cal = tk.calendar
+        if isinstance(cal, dict):
+            d = cal.get("Earnings Date")
+            if isinstance(d, list) and d:
+                out["next_earnings_date"] = str(d[0])[:10]
+            elif d is not None:
+                out["next_earnings_date"] = str(d)[:10]
+    except Exception:
+        pass
+
+    tpe, fpe = _num(info.get("trailingPE")), _num(info.get("forwardPE"))
+    if tpe and fpe and fpe > 0:
+        out["forward_vs_trailing_pe"] = round(fpe / tpe, 2)
+        # forward PE below trailing implies the street expects EPS growth
+        out["implied_eps_growth_pct"] = round((tpe / fpe - 1) * 100, 1)
+
+    px = _num(info.get("currentPrice")) or _num(info.get("regularMarketPrice"))
+    tgt = _num(info.get("targetMeanPrice"))
+    if px and tgt:
+        out["upside_to_consensus_pct"] = round((tgt / px - 1) * 100, 1)
+    return out
+
+
+# ------------------------------------------------------- durability score
+def durability(past: dict, val: dict, bs: dict, dd: dict) -> dict:
+    """A transparent, component-wise score. Not a prediction — a checklist.
+
+    Every component is named and shown so the analyst (and the user) can see
+    exactly why an asset scored what it did, and disagree with any part.
+    """
+    comp = {}
+
+    g = past.get("revenue_cagr_pct")
+    comp["revenue_growth"] = (
+        None if g is None else
+        2 if g >= 12 else 1 if g >= 5 else 0 if g >= 0 else -1)
+
+    comp["margin_trend"] = {"expanding": 2, "flat": 1,
+                            "compressing": -1}.get(past.get("op_margin_trend"))
+
+    ly = past.get("loss_years")
+    comp["profit_consistency"] = None if ly is None else (
+        2 if ly == 0 else 0 if ly == 1 else -2)
+
+    de = bs.get("debt_to_equity")
+    comp["leverage"] = None if de is None else (
+        2 if de <= 0.3 else 1 if de <= 0.8 else 0 if de <= 1.5 else -2)
+
+    ic = bs.get("interest_coverage")
+    if ic is not None:
+        comp["interest_cover"] = 2 if ic >= 8 else 1 if ic >= 3 else -2
+
+    roe = val.get("roe_pct")
+    comp["return_on_equity"] = None if roe is None else (
+        2 if roe >= 18 else 1 if roe >= 12 else 0 if roe >= 6 else -1)
+
+    vh = val.get("vs_own_history")
+    comp["valuation_vs_own"] = {"cheap vs own history": 2,
+                                "in line with own history": 1,
+                                "expensive vs own history": -1}.get(vh)
+
+    mdd = dd.get("max_drawdown_pct")
+    comp["drawdown_behaviour"] = None if mdd is None else (
+        2 if mdd > -30 else 1 if mdd > -50 else 0 if mdd > -65 else -1)
+
+    if past.get("profit_jump_warning"):
+        comp["one_off_profit_flag"] = -2
+
+    scored = {k: v for k, v in comp.items() if v is not None}
+    if not scored:
+        return {"score": None, "grade": "unknown", "components": comp,
+                "coverage": 0}
+    # normalise to 0-100 over the components we could actually compute
+    raw = sum(scored.values())
+    lo, hi = -2 * len(scored), 2 * len(scored)
+    score = round((raw - lo) / (hi - lo) * 100)
+    grade = ("durable" if score >= 70 else
+             "mixed" if score >= 45 else "fragile")
+    return {"score": score, "grade": grade, "components": comp,
+            "coverage": len(scored), "components_possible": len(comp)}
+
+
+def flags_of(past: dict, val: dict, bs: dict, dd: dict, fut: dict) -> list[str]:
+    """Plain-language warnings the analyst must address or reject in writing."""
+    f = []
+    if past.get("op_margin_trend") == "compressing":
+        f.append("operating margin compressing across the statement years")
+    if past.get("loss_years"):
+        f.append(f"{past['loss_years']} loss-making year(s) in the last "
+                 f"{len(past.get('years') or [])}")
+    if past.get("profit_jump_warning"):
+        f.append("latest-year profit more than doubled on flat revenue — "
+                 "check for one-offs before trusting the PE")
+    if bs.get("debt_trend") == "rising":
+        f.append(f"debt rising ({bs.get('debt_change_pct')}% across years)")
+    de = bs.get("debt_to_equity")
+    if de is not None and de > 1.5:
+        f.append(f"leverage high: D/E {de}")
+    ic = bs.get("interest_coverage")
+    if ic is not None and ic < 3:
+        f.append(f"thin interest coverage: {ic}x")
+    if val.get("vs_own_history") == "expensive vs own history":
+        f.append(f"PE {val.get('pe')} vs own median {val.get('pe_own_median_5y')}"
+                 " — paying up versus its own history")
+    mdd = dd.get("max_drawdown_pct")
+    if mdd is not None and mdd < -50:
+        f.append(f"has fallen {abs(mdd):.0f}% peak-to-trough before — size "
+                 "for that, not for the average year")
+    if dd.get("still_underwater_months"):
+        f.append(f"still below its old peak after "
+                 f"{dd['still_underwater_months']} months")
+    up = fut.get("upside_to_consensus_pct")
+    if up is not None and up < 0:
+        f.append(f"trading ABOVE consensus target by {abs(up):.0f}%")
+    return f
+
+
+# ------------------------------------------------------------------ build
+def dossier(ticker: str) -> dict:
+    import yfinance as yf
+    tk = yf.Ticker(ticker)
+    try:
+        info = tk.info or {}
+    except Exception:
+        info = {}
+    try:
+        hist = tk.history(period="10y", interval="1d", auto_adjust=True)
+        close = hist["Close"].dropna() if len(hist) else None
+    except Exception:
+        close = None
+
+    past_f = fundamentals_past(tk)
+    dd = drawdown_profile(close)
+    val = valuation_present(tk, info, past_f, close)
+    bs = balance_sheet_present(tk, info)
+    fut = future_inputs(tk, info)
+
+    px = None
+    if close is not None and len(close):
+        px = round(float(close.iloc[-1]), 2)
+
+    d = {
+        "ticker": ticker,
+        "name": info.get("longName") or info.get("shortName") or ticker,
+        "sector": info.get("sector"),
+        "industry": info.get("industry"),
+        "market_cap": _num(info.get("marketCap")),
+        "price": px,
+        "past": {**past_f, **dd},
+        "present": {**val, **bs,
+                    "pct_from_52w_high": _r(
+                        (px / _num(info.get("fiftyTwoWeekHigh")) - 1) * 100)
+                    if px and _num(info.get("fiftyTwoWeekHigh")) else None},
+        "future_inputs": fut,
+    }
+    d["durability"] = durability(past_f, val, bs, dd)
+    d["flags"] = flags_of(past_f, val, bs, dd, fut)
+    d["data_coverage"] = {
+        "statement_years": len(past_f.get("years") or []),
+        "price_years": round((close.index[-1] - close.index[0]).days / 365.25, 1)
+        if close is not None and len(close) > 1 else 0,
+        "has_valuation": val.get("pe") is not None,
+    }
+    return d
+
+
+def _load(path):
+    try:
+        with open(os.path.join(OUT, path)) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def targets() -> list[str]:
+    """Every asset the analyst will have to form a view on today."""
+    t: list[str] = []
+    sl = _load("shortlist.json") or {}
+    if isinstance(sl, dict):
+        for key in ("local", "global", "commodities", "crypto", "candidates"):
+            for c in sl.get(key) or []:
+                if isinstance(c, dict) and c.get("ticker"):
+                    t.append(c["ticker"])
+    elif isinstance(sl, list):
+        t += [c.get("ticker") for c in sl if isinstance(c, dict)]
+
+    pf = _load("portfolio.json") or {}
+    for p in (pf.get("positions") or []):
+        if p.get("ticker"):
+            t.append(p["ticker"])
+    for c in (_load("open_calls.json") or []):
+        if isinstance(c, dict) and c.get("ticker"):
+            t.append(c["ticker"])
+
+    seen, uniq = set(), []
+    for x in t:
+        if not x or x in seen:
+            continue
+        # crypto and indices have no income statement; skip the fundamentals
+        if x.endswith("-USD") or x.startswith("^"):
+            continue
+        seen.add(x)
+        uniq.append(x)
+    return uniq
+
+
+def build(limit: int = 40) -> dict:
+    tickers = targets()[:limit]
+    cache = {}
+    if os.path.exists(CACHE):
+        age_h = (dt.datetime.now().timestamp()
+                 - os.path.getmtime(CACHE)) / 3600
+        if age_h < CACHE_HOURS:
+            try:
+                with open(CACHE) as f:
+                    cache = json.load(f)
+            except Exception:
+                cache = {}
+
+    assets, fresh, cached, failed = {}, 0, 0, []
+    for tk in tickers:
+        if tk in cache:
+            assets[tk] = cache[tk]
+            cached += 1
+            continue
+        try:
+            assets[tk] = dossier(tk)
+            fresh += 1
+        except Exception as e:                      # one bad ticker never
+            failed.append(f"{tk}: {type(e).__name__}")   # kills the run
+            continue
+
+    # sector PE medians across whatever we could price — context the analyst
+    # would otherwise have to guess at
+    buckets: dict[str, list[float]] = {}
+    for a in assets.values():
+        s, pe = a.get("sector"), (a.get("present") or {}).get("pe")
+        if s and pe and 0 < pe < 200:
+            buckets.setdefault(s, []).append(pe)
+    sector_pe = {s: round(statistics.median(v), 1)
+                 for s, v in buckets.items() if len(v) >= 3}
+    for a in assets.values():
+        s, pe = a.get("sector"), (a.get("present") or {}).get("pe")
+        med = sector_pe.get(s)
+        if med and pe:
+            a["present"]["sector_pe_median"] = med
+            a["present"]["vs_sector"] = (
+                "premium to sector" if pe > med * 1.15 else
+                "discount to sector" if pe < med * 0.85 else "in line")
+
+    doc = {
+        "as_of": dt.datetime.now().isoformat(timespec="seconds"),
+        "asset_count": len(assets),
+        "fresh": fresh, "from_cache": cached, "failed": failed,
+        "sector_pe_median": sector_pe,
+        "assets": assets,
+        "how_to_read": (
+            "PAST = what the business and the price actually did. "
+            "PRESENT = valuation vs its own history and the sector, plus "
+            "balance-sheet health. FUTURE_INPUTS = only the forward facts an "
+            "API can supply; the analyst must research order book, capex, "
+            "guidance and competitive position by search. Durability is a "
+            "component-wise checklist, not a forecast."),
+    }
+    with open(os.path.join(OUT, "lifecycle.json"), "w") as f:
+        json.dump(doc, f, indent=1, default=str)
+    with open(CACHE, "w") as f:
+        json.dump(assets, f, default=str)
+    print(f"[lifecycle] {len(assets)} assets "
+          f"({fresh} fresh, {cached} cached), {len(failed)} failed")
+    if failed:
+        print(f"[lifecycle] failed: {', '.join(failed[:6])}")
+    return doc
+
+
+def show() -> None:
+    doc = _load("lifecycle.json")
+    if not doc:
+        print("no out/lifecycle.json — run: lifecycle.py build")
+        return
+    print(f"as of {doc['as_of']}  ({doc['asset_count']} assets)\n")
+    rows = sorted(doc["assets"].values(),
+                  key=lambda a: (a.get("durability", {}).get("score") or -1),
+                  reverse=True)
+    print(f"{'TICKER':<16}{'GRADE':<10}{'SCR':>4}  {'PE':>7} {'vs OWN':<26}FLAGS")
+    for a in rows:
+        d = a.get("durability", {})
+        p = a.get("present", {})
+        print(f"{a['ticker']:<16}{d.get('grade','?'):<10}"
+              f"{str(d.get('score') or '-'):>4}  {str(p.get('pe') or '-'):>7} "
+              f"{(p.get('vs_own_history') or '-'):<26}"
+              f"{len(a.get('flags') or [])}")
+    print("\nsector PE medians:", doc.get("sector_pe_median") or "n/a")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
+    if cmd == "build":
+        build()
+    elif cmd == "one":
+        print(json.dumps(dossier(sys.argv[2]), indent=1, default=str))
+    elif cmd == "show":
+        show()
+    else:
+        print(__doc__)

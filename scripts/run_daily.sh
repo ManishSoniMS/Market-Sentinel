@@ -23,6 +23,25 @@ fail() {
 
 echo "=== Market Sentinel daily $(date) ===" | tee "$LOG"
 
+# 0-) self-check: a broken script must fail HERE, in two seconds, not after
+#     ten minutes of screening and an LLM call. Money maths is tested too.
+#     CRITICAL failures stop the run. ADVISORY warnings (setup/hygiene) do
+#     NOT — they ride along to your phone instead, because withholding the
+#     briefing to report a side issue is worse than the side issue.
+rm -f out/health_warnings.txt
+mkdir -p out
+TEST_OUT="$(python3 tests/run_tests.py 2>&1)"
+TEST_RC=$?
+echo "$TEST_OUT" >>"$LOG"
+if [ "$TEST_RC" -ne 0 ]; then
+  echo "$TEST_OUT" | tail -n 40
+  fail "self-test failed — the code is broken, so no report was generated. See the failures above."
+fi
+if echo "$TEST_OUT" | grep -q "advisory warning"; then
+  echo "$TEST_OUT" | awk '/^  WARN /{print $2}' > out/health_warnings.txt
+  echo "[selftest] advisory warnings present — flagged in the report" | tee -a "$LOG"
+fi
+
 # 0) market calendar gate: skip entirely on NSE holidays/weekends
 #    (override for testing: bash scripts/run_daily.sh --force)
 if [ "${1:-}" != "--force" ]; then
@@ -46,13 +65,24 @@ fi
 # 0.5) read any Telegram portfolio commands you sent, then export holdings
 python3 scripts/portfolio.py poll   >>"$LOG" 2>&1 || echo "[warn] portfolio poll failed" | tee -a "$LOG"
 python3 scripts/portfolio.py export >>"$LOG" 2>&1 || echo "[warn] portfolio export failed" | tee -a "$LOG"
+python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk analysis failed" | tee -a "$LOG"
+python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || echo "[warn] FA snapshot failed" | tee -a "$LOG"
+rm -f out/ipo_analysis.json out/ipo.json
+python3 scripts/ipo.py calendar     >>"$LOG" 2>&1 || true
+python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl analysis failed" | tee -a "$LOG"
 
 # 1) evaluate yesterday's calls + export open positions for the analyst
+python3 scripts/tracker.py repair   >>"$LOG" 2>&1 || true
 python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
 python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
 
 # 2) quantitative screen + market context (the slow step, ~5–10 min)
 python3 scripts/screener.py >>"$LOG" 2>&1 || fail "screener failed"
+
+# 2.5) past/present dossiers for everything the analyst will judge today.
+#      Cached ~20h, so this is cheap on most days.
+python3 scripts/lifecycle.py build >>"$LOG" 2>&1 || \
+  echo "[warn] lifecycle build failed — analyst will flag data gaps" | tee -a "$LOG"
 
 # 3) Claude deep analysis (headless, on your Pro subscription).
 #    Allowed tools: web search/fetch for news & valuation checks,
@@ -79,6 +109,8 @@ done
 # 3.5) deterministic cost/tax enrichment — adds breakeven & net numbers,
 #      drops ideas whose net edge is dust
 python3 scripts/costs.py enrich >>"$LOG" 2>&1 || fail "cost enrichment failed"
+python3 scripts/ipo.py enrich   >>"$LOG" 2>&1 || echo "[warn] ipo enrich failed" | tee -a "$LOG"
+python3 scripts/plan.py enrich  >>"$LOG" 2>&1 || echo "[warn] deployment math failed" | tee -a "$LOG"
 
 # 4) log today's calls, then send
 python3 scripts/tracker.py log >>"$LOG" 2>&1 || fail "tracker log failed"
@@ -99,5 +131,8 @@ if [ "$NEED_WEEKLY" -eq 1 ]; then
   echo "[catch-up] weekly run overdue — running it now" | tee -a "$LOG"
   bash scripts/run_weekly.sh >>"$LOG" 2>&1 || true
 fi
+
+# state sync: only reached if every step above succeeded
+bash scripts/sync.sh push >>"$LOG" 2>&1 || echo "[warn] state sync failed" | tee -a "$LOG"
 
 echo "=== done $(date) ===" | tee -a "$LOG"

@@ -9,6 +9,13 @@ figures.
 - out/open_calls.json        : positions still open going into the new week
 - out/closed_this_week.json  : every call closed/expired this week
 - out/portfolio.json         : THE USER'S REAL HOLDINGS (actual money)
+- out/risk.json           : factor exposures, risk contribution,
+                            correlations, stress tests (if present)
+- out/lifecycle.json         : computed PAST/PRESENT facts per asset —
+                               multi-year revenue & margin trajectory,
+                               drawdown history, valuation vs the asset's own
+                               history, balance sheet, durability score and
+                               flags. USE these numbers; never recompute them.
 - data/lessons.md            : current lessons file (may not exist yet)
 
 # PRIORITY: the user's REAL holdings and their FUTURE opportunities carry
@@ -22,6 +29,12 @@ This is the deeper, weekly counterpart to the daily check. For EACH holding:
 - WebSearch fresh news, results dates, sector tape for the coming week.
 - Give a verdict: HOLD / ADD / TRIM / EXIT, with a <=30 word reason tied to
   a concrete fact (result date, level break, news, sector rotation).
+- US holdings are reachable through INDmoney with fractional shares, so a
+  TRIM or ADD on a US name is actionable at any rupee size.
+- LONG-TERM LENS: the user is not actively trading; judge holdings on
+  months-long thesis grounds, never on swing levels. Exit only for a broken
+  thesis, structural change, or concentration risk.
+- VERDICT COHERENCE: never say HOLD next to an exit trigger already met.
 - Never suggest averaging down on a losing position.
 - Tax: for purpose="invest" positions in profit with days_to_ltcg <= 60,
   state the days remaining and that waiting cuts tax 20.8% -> 13%. Tax
@@ -30,6 +43,45 @@ This is the deeper, weekly counterpart to the daily check. For EACH holding:
   concentration risk.
 - Name the SINGLE weakest holding and the SINGLE strongest, with reasons.
 Populate "portfolio_review" and "portfolio_theme" in the output.
+
+# TASK 0b — LIFECYCLE DEEP DIVE (one asset per week, rotating)
+The daily run checks past/present/future briefly. Sunday is where it gets
+done properly, on ONE asset, because depth beats breadth for money that is
+meant to be held for years.
+
+Pick the asset by this order of priority:
+  1. The holding with the LARGEST rupee value that has not been deep-dived in
+     the last 4 weeks (check "last_deep_dive" entries in data/lessons.md).
+  2. Otherwise, the holding whose lifecycle.json durability grade is weakest
+     or whose flags are most numerous.
+  3. Only if the portfolio is empty: the strongest invest candidate in the
+     shortlist.
+
+Then research it properly, using lifecycle.json for the figures and WebSearch
+for everything forward-looking:
+
+PAST — the multi-year record: revenue and profit trajectory with actual
+  numbers, margin direction and WHY it moved, the worst drawdown and recovery
+  time, how it behaved in the last broad market fall. Did management do what
+  they said they would do three years ago? That question predicts more than
+  any ratio.
+PRESENT — valuation against its own history and its sector (both numbers),
+  balance sheet and interest coverage, promoter/insider holding changes,
+  pledging, auditor notes, related-party transactions. Where does the
+  earnings power actually come from today?
+FUTURE — order book and capacity, capex and what it earns when it lands,
+  stated guidance with dates, competitive and regulatory threats, and the
+  single thing that must go right. Then: what would make you sell, stated as
+  a condition the user can check in three months without re-reading this.
+
+Write it into "deep_dive" in the output (schema below), and append one line
+to data/lessons.md recording the date and ticker as
+"last_deep_dive [YYYY-MM-DD]: TICKER" so next week rotates to another asset.
+Keep these rotation lines OUT of the 10-lesson cap — they are bookkeeping,
+not lessons.
+
+Be willing to conclude that a holding should be sold. A deep dive that always
+ends in HOLD is a deep dive that is not being done.
 
 # TASK 1 — POST-MORTEM (do this first)
 For each call in closed_this_week.json (winners AND losers), use WebSearch
@@ -73,6 +125,18 @@ text:
      "reason": "<=30 words", "tax_note": "<=15 words or empty"}
   ],
   "portfolio_theme": "<=70 words: the week's key risk/action for money already deployed",
+  "deep_dive": {
+    "ticker": "...",
+    "why_this_one": "<=20 words",
+    "past": "<=120 words: the multi-year record with actual figures, margin direction and why, drawdown and recovery, and whether management delivered what they promised",
+    "present": "<=120 words: valuation vs own history AND sector with both numbers, balance sheet and coverage, holding/pledge changes, where earnings power comes from today",
+    "future": "<=120 words: order book, capex, dated guidance, competitive and regulatory threats, sourced",
+    "what_must_go_right": "<=25 words",
+    "sell_condition": "<=30 words: a condition the user can check in 3 months without re-reading this",
+    "verdict": "ACCUMULATE|HOLD|TRIM|EXIT",
+    "confidence": "HIGH|MEDIUM|LOW",
+    "sources": "<=40 words: where the forward-looking claims came from"
+  },
   "opportunity_theme": "<=70 words: where the week's best NEW setups are likely to appear",
   "calendar": [
     {"day": "Mon Jul 6", "event": "<=15 words",

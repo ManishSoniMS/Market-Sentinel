@@ -59,6 +59,16 @@ else
   bad ".env missing" "cp .env.example .env && nano .env"
 fi
 
+echo "── Telegram delivery ───────────────────────────────────"
+if [ -f .env ]; then
+  TG_OUT="$(python3 scripts/send_telegram.py test 2>&1)"
+  echo "$TG_OUT" | sed 's/^/    /'
+  case "$TG_OUT" in
+    *"delivered"*) ok "Telegram delivery works" ;;
+    *) bad "Telegram delivery FAILED" "See the message above — usually a wrong TELEGRAM_CHAT_ID, or you never pressed Start on the bot." ;;
+  esac
+fi
+
 echo "── Claude Code ─────────────────────────────────────────"
 if command -v claude >/dev/null; then
   ok "claude CLI: $(claude --version 2>/dev/null | head -1)"
@@ -99,6 +109,26 @@ for f in cfg["news_feeds"]:
 sys.exit(0 if total else 1)
 PY
 
+echo "── Self-test (money maths & safety gates) ──────────────"
+if [ -f tests/run_tests.py ]; then
+  TEST_OUT="$(python3 tests/run_tests.py 2>&1)"
+  TEST_RC=$?
+  if [ "$TEST_RC" -eq 0 ]; then
+    ok "self-test: $(echo "$TEST_OUT" | grep -o '[0-9]*/[0-9]* passed')"
+  else
+    bad "self-test FAILED — the code is wrong, not just the setup" \
+        "Run: python3 tests/run_tests.py    and read the failures. Do NOT trust any report until this is green."
+    echo "$TEST_OUT" | grep '  FAIL' | sed 's/^/     /'
+  fi
+  # advisory warnings never block a report, but they are real — show them
+  if echo "$TEST_OUT" | grep -q '  WARN '; then
+    echo "$TEST_OUT" | grep '  WARN ' | sed 's/^/     ⚠️ /'
+    echo "     (advisory: setup/hygiene — today's figures are still valid)"
+  fi
+else
+  bad "tests/run_tests.py missing" "Restore it from the latest package — it is the only thing that checks the tax and fee maths."
+fi
+
 echo "── Portfolio ledger ────────────────────────────────────"
 if [ -f data/portfolio.db ]; then
   N=$(python3 -c "import sqlite3;print(sqlite3.connect('data/portfolio.db').execute('SELECT COUNT(*) FROM txns').fetchone()[0])" 2>/dev/null || echo "?")
@@ -106,6 +136,20 @@ if [ -f data/portfolio.db ]; then
 else
   echo "  ℹ️  No portfolio registered yet — message the bot: /help"
 fi
+
+echo "── State sync ──────────────────────────────────────────"
+if [ -d .git ]; then
+  ok "git repo present (remote: $(git remote get-url origin 2>/dev/null || echo NONE))"
+  ROLE="$(cat data/device_role 2>/dev/null || echo unset)"
+  case "$ROLE" in
+    writer|reader) ok "device role: $ROLE" ;;
+    *) bad "device role not set" "echo writer > data/device_role (phone) or echo reader > data/device_role (laptop)" ;;
+  esac
+  git ls-files | grep -qE "^\.env$" && bad "SECRET LEAK: .env is tracked by git!" "git rm --cached .env && commit immediately, then rotate your bot token" || ok ".env is not tracked by git"
+else
+  echo "  ℹ️  No git repo — state is not backed up. See README 'State sync'."
+fi
+grep -q "^STATE_PASSPHRASE=..*" .env 2>/dev/null && ok "STATE_PASSPHRASE set" || bad "STATE_PASSPHRASE missing" "Add it to .env — the portfolio dump cannot be encrypted without it."
 
 echo "── Scheduler (check from TERMUX side, not Ubuntu) ─────"
 echo "  ℹ️  cron runs in Termux, not in here. In Termux run: crontab -l"

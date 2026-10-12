@@ -1,0 +1,1013 @@
+#!/usr/bin/env python3
+"""
+Market Sentinel regression suite — zero dependencies, runs anywhere.
+
+Why this exists: every bug this system has shipped was a silent one. A
+cumulative counter that decreased, a geometry gate that failed open, an HTML
+tag sliced in half by a message chunker, a surrogate pair that crashed the
+sender at 07:15. None of them raised an exception at the point of damage;
+each was found days later in a report that looked plausible.
+
+So the rule here is: anything that touches MONEY or SAFETY gets a test, and
+every past bug gets a test named after it so it cannot come back.
+
+No pytest, no network, no database of yours is touched — each test that needs
+a database builds a throwaway one in a temp directory.
+
+  python3 tests/run_tests.py            # everything
+  python3 tests/run_tests.py plan       # only tests whose name matches
+  python3 tests/run_tests.py -v         # show every passing test
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import traceback
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+
+TESTS: list[tuple[str, callable]] = []
+ADVISORY: set[str] = set()
+
+
+def test(fn):
+    """A CRITICAL test: if it fails, the system computes wrong numbers or
+    cannot deliver. The run scripts refuse to publish anything."""
+    TESTS.append((fn.__name__, fn))
+    return fn
+
+
+def advisory(fn):
+    """An ADVISORY test: hygiene, setup and environment. A failure here is
+    real and must be shouted about, but it does not make today's figures
+    wrong — so it must never be the reason you get no briefing at all.
+
+    This distinction exists because the first version of this suite blocked a
+    morning report over a gitignore problem. Blocking the useful output to
+    report a side issue is its own kind of bug.
+    """
+    TESTS.append((fn.__name__, fn))
+    ADVISORY.add(fn.__name__)
+    return fn
+
+
+def load(name: str):
+    """Import a script by path — scripts/ is not an installed package."""
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(SCRIPTS, f"{name}.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ------------------------------------------------------------- assertions
+def eq(a, b, msg=""):
+    if a != b:
+        raise AssertionError(f"{msg}\n  expected: {b!r}\n  got:      {a!r}")
+
+
+def close(a, b, tol=0.01, msg=""):
+    if a is None or abs(a - b) > tol:
+        raise AssertionError(f"{msg}\n  expected: {b} (+-{tol})\n  got: {a}")
+
+
+def true(cond, msg=""):
+    if not cond:
+        raise AssertionError(msg or "expected true")
+
+
+def raises(fn, msg=""):
+    try:
+        fn()
+    except Exception:
+        return
+    raise AssertionError(msg or "expected an exception, none raised")
+
+
+# =====================================================================
+#  plan.py — fees, tax, FIFO, wallet.  This is the money.
+# =====================================================================
+_DB_SEQ = [0]
+
+
+def _temp_db(tmp: str):
+    """A throwaway portfolio database, wired into plan.py's globals.
+
+    Each call gets its own file: tests must never see each other's rows, or a
+    failure in one shows up as a wrong tax figure in another.
+    """
+    import sqlite3
+    p = load("plan")
+    _DB_SEQ[0] += 1
+    dbf = os.path.join(tmp, f"portfolio_{_DB_SEQ[0]}.db")
+    conn = sqlite3.connect(dbf)
+    conn.executescript("""
+      CREATE TABLE txns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        txn_date TEXT, ticker TEXT, side TEXT, qty REAL, price REAL,
+        purpose TEXT, currency TEXT, note TEXT, created TEXT, fx_rate REAL);
+      CREATE TABLE cash_txns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        txn_date TEXT, currency TEXT, amount REAL, kind TEXT, note TEXT,
+        created TEXT);
+    """)
+    conn.commit()
+    p.PDB = dbf
+    # never let a test reach the network for an FX quote
+    p.fx_rate = lambda force_live=False: {
+        "usd_inr": 89.0, "source": "test", "as_of": "test"}
+    return p, conn
+
+
+def _buy(conn, date, ticker, qty, price, ccy="INR", fx=None):
+    conn.execute(
+        "INSERT INTO txns (txn_date,ticker,side,qty,price,purpose,currency,"
+        "note,created,fx_rate) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (date, ticker, "BUY", qty, price, "invest", ccy, "", date, fx))
+    conn.commit()
+
+
+def _sell(conn, date, ticker, qty, price, ccy="INR", fx=None):
+    conn.execute(
+        "INSERT INTO txns (txn_date,ticker,side,qty,price,purpose,currency,"
+        "note,created,fx_rate) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (date, ticker, "SELL", qty, price, "invest", ccy, "", date, fx))
+    conn.commit()
+
+
+@test
+def plan_fees_are_positive_and_shrink_with_size():
+    p = load("plan")
+    small = p.india_fees(3000, "BUY")
+    big = p.india_fees(100000, "BUY")
+    true(small["total"] > 0, "fees must never be zero")
+    true(small["total"] / 3000 > big["total"] / 100000,
+         "cost percentage must fall as the ticket grows (brokerage is capped)")
+    # every itemised line is a real charge, so none may be negative
+    for k, v in small.items():
+        true(v >= 0, f"fee line {k} is negative: {v}")
+
+
+@test
+def plan_fee_lines_sum_to_total():
+    p = load("plan")
+    for f in (p.india_fees(50000, "SELL"), p.crypto_fees(50000, "SELL"),
+              p.us_fees(50000, "BUY")):
+        parts = sum(v for k, v in f.items() if k != "total")
+        close(f["total"], round(parts, 2), 0.02,
+              "itemised lines must sum to the stated total")
+
+
+@test
+def plan_buy_deploys_less_than_you_spend():
+    """The whole point of the deployment block: spend != invested."""
+    p, _ = _temp_db(_TMP)
+    b = p.plan_buy("RELIANCE.NS", 10000, price=1420.0)
+    true(b["actually_invested_inr"] < 10000, "fees must reduce the deployment")
+    close(b["actually_invested_inr"] + b["fees"]["total"], 10000, 0.05,
+          "invested + fees must equal what you spend, to the paisa")
+    true(b["breakeven_price"] > 1420.0,
+         "breakeven must sit ABOVE entry — fees are sunk on day one")
+
+
+@test
+def plan_buy_us_converts_before_dividing():
+    """Regression: a $ price divided into rupees gave ~89x too many shares."""
+    p, _ = _temp_db(_TMP)
+    b = p.plan_buy("AAPL", 10000, price=200.0, currency="USD")
+    # Rs 10,000 at Rs 89/$ is about $112 -> about 0.56 shares, not 50
+    true(0.4 < b["quantity"] < 0.7,
+         f"US quantity should be sub-1 share for Rs 10k, got {b['quantity']}")
+    eq(b["fx_rate"], 89.0, "the rate used must be reported")
+
+
+@test
+def plan_112a_allowance_applies_only_to_indian_equity():
+    """The Rs 1.25 lakh exemption is narrow. Over-applying it understates tax."""
+    p = load("plan")
+    t = p.tax_on({"indian_equity_lt": 100000.0})
+    eq(t["total_tax"], 0.0, "Rs 1 lakh of Indian LTCG is inside the allowance")
+    eq(t["allowance_left"], 25000.0)
+
+    t2 = p.tax_on({"foreign_equity_lt": 100000.0})
+    true(t2["total_tax"] > 0,
+         "foreign shares fall under Sec 112 with NO allowance")
+    eq(t2["allowance_used"], 0.0)
+
+    t3 = p.tax_on({"nonequity_etf_lt": 100000.0})
+    true(t3["total_tax"] > 0, "gold/silver ETFs are not equity-oriented")
+
+
+@test
+def plan_112a_boundary_is_exact():
+    p = load("plan")
+    at = p.tax_on({"indian_equity_lt": p.LTCG_112A_ALLOWANCE})
+    eq(at["total_tax"], 0.0, "exactly Rs 1.25L must be fully exempt")
+    over = p.tax_on({"indian_equity_lt": p.LTCG_112A_ALLOWANCE + 10000})
+    close(over["total_tax"], 10000 * p.TAX["ltcg_equity_pct"] / 100, 0.01,
+          "only the excess over Rs 1.25L is taxable")
+    eq(over["allowance_left"], 0.0)
+
+
+@test
+def plan_short_term_loss_offsets_in_statutory_order():
+    """STCL -> STCG first, then LTCG. LTCL -> LTCG only."""
+    p = load("plan")
+    t = p.tax_on({"indian_equity_st": -50000.0, "nonequity_etf_st": 50000.0})
+    eq(t["total_tax"], 0.0, "ST loss must absorb ST gain before anything else")
+
+    # a long-term loss may NOT touch a short-term gain
+    t2 = p.tax_on({"indian_equity_lt": -50000.0, "nonequity_etf_st": 50000.0})
+    true(t2["total_tax"] > 0,
+         "LT loss cannot offset ST gain — that would understate tax")
+    eq(t2["unused_lt_loss_carry"], 50000.0, "the LT loss must be carried")
+
+
+@test
+def plan_crypto_losses_offset_nothing():
+    """Sec 115BBH: no set-off between coins, none against equity, no carry."""
+    p = load("plan")
+    t = p.tax_on({"crypto": 100000.0, "indian_equity_st": -100000.0})
+    close(t["total_tax"], 100000 * p.TAX["crypto_pct"] / 100, 0.01,
+          "an equity loss must not reduce crypto tax")
+    t2 = p.tax_on({"crypto": -50000.0, "indian_equity_st": 50000.0})
+    true(t2["total_tax"] > 0, "a crypto loss must not reduce equity tax")
+
+
+@test
+def plan_fifo_consumes_oldest_lot_first():
+    p, conn = _temp_db(_TMP)
+    _buy(conn, "2024-01-01", "TCS.NS", 10, 100.0)
+    _buy(conn, "2025-06-01", "TCS.NS", 10, 200.0)
+    lots = p.open_lots("TCS.NS")
+    eq(len(lots), 2)
+    eq(lots[0]["date"], "2024-01-01", "oldest lot must come first")
+
+    _sell(conn, "2026-01-01", "TCS.NS", 10, 300.0)
+    lots = p.open_lots("TCS.NS")
+    eq(len(lots), 1, "the first sale must retire exactly one lot")
+    eq(lots[0]["price"], 200.0, "the Rs 100 lot was the one consumed")
+
+
+@test
+def plan_holding_period_thresholds_differ_by_asset():
+    """365 days for Indian equity, 730 for foreign shares and gold ETFs.
+    Getting this wrong misclassifies the gain and the tax rate with it."""
+    p = load("plan")
+    eq(p.long_term_days("indian_equity"), 365)
+    eq(p.long_term_days("foreign_equity"), 730)
+    eq(p.long_term_days("nonequity_etf"), 730)
+    eq(p.asset_class("GOLDBEES.NS"), "nonequity_etf")
+    eq(p.asset_class("AAPL", "USD"), "foreign_equity")
+    eq(p.asset_class("BTC-USD"), "crypto")
+    eq(p.asset_class("RELIANCE.NS"), "indian_equity")
+    true(not p.gets_112a_allowance("foreign_equity"))
+    true(p.gets_112a_allowance("indian_equity"))
+
+
+@test
+def plan_sell_gain_uses_rupees_for_us_positions():
+    """Regression: a $ gain was being written into a rupee tax bucket,
+    understating tax on US holdings by roughly the exchange rate."""
+    p, conn = _temp_db(_TMP)
+    _buy(conn, "2026-01-01", "AAPL", 10, 100.0, ccy="USD", fx=85.0)
+    s = p.plan_sell("AAPL", 10, 120.0, currency="USD")
+    # 10 x ($120 x 89) - 10 x ($100 x 85) = 106,800 - 85,000 = 21,800
+    close(s["gain_inr"], 21800.0, 1.0,
+          "gain must be the RUPEE gain, including currency movement")
+    close(s["gross_proceeds_inr"], 106800.0, 1.0)
+    eq(s["lots_consumed"][0]["fx_at_buy"], 85.0,
+       "the lot's own purchase rate must be used for its cost basis")
+
+
+@test
+def plan_sell_splits_short_and_long_term_correctly():
+    p, conn = _temp_db(_TMP)
+    import datetime as dt
+    old = (dt.date.today() - dt.timedelta(days=500)).isoformat()
+    new = (dt.date.today() - dt.timedelta(days=100)).isoformat()
+    _buy(conn, old, "INFY.NS", 10, 1000.0)
+    _buy(conn, new, "INFY.NS", 10, 1200.0)
+    s = p.plan_sell("INFY.NS", 20, 1500.0)
+    close(s["tax"]["long_term_gain_inr"], 5000.0, 1.0,
+          "the 500-day lot is long-term")
+    close(s["tax"]["short_term_gain_inr"], 3000.0, 1.0,
+          "the 100-day lot is short-term")
+
+
+@test
+def plan_sell_net_never_exceeds_gross():
+    p, conn = _temp_db(_TMP)
+    _buy(conn, "2020-01-01", "ITC.NS", 100, 200.0)
+    s = p.plan_sell("ITC.NS", 100, 500.0)
+    true(s["net_to_wallet_inr"] < s["gross_proceeds_inr"],
+         "fees and tax must always take something")
+    close(s["net_to_wallet_inr"],
+          s["gross_proceeds_inr"] - s["fees"]["total"]
+          - s["tax"]["marginal_tax_inr"], 0.05,
+          "net must equal gross minus fees minus tax, exactly")
+
+
+@test
+def plan_sell_refuses_more_than_held():
+    p, conn = _temp_db(_TMP)
+    _buy(conn, "2026-01-01", "SBIN.NS", 5, 800.0)
+    s = p.plan_sell("SBIN.NS", 50, 900.0)
+    true(not s["enough_held"],
+         "selling more than you hold must be flagged, not silently priced")
+
+
+@test
+def plan_waiting_advice_only_when_it_actually_saves():
+    p, conn = _temp_db(_TMP)
+    import datetime as dt
+    d = (dt.date.today() - dt.timedelta(days=200)).isoformat()
+    _buy(conn, d, "HDFCBANK.NS", 100, 1000.0)
+    # a big gain: the allowance cannot absorb it, so waiting must save tax
+    s = p.plan_sell("HDFCBANK.NS", 100, 4000.0)
+    w = s["waiting_for_long_term"]
+    true(w is not None, "a large short-term gain should trigger the advice")
+    eq(w["days_to_wait"], 165, "365 - 200 days held")
+    true(w["saving_inr"] > 0, "advice must only appear when it saves money")
+
+    # a gain small enough to sit inside the allowance either way: no advice
+    p2, conn2 = _temp_db(_TMP2)
+    _buy(conn2, d, "WIPRO.NS", 1, 100.0)
+    s2 = p2.plan_sell("WIPRO.NS", 1, 101.0)
+    true(s2["waiting_for_long_term"] is None,
+         "never nag about tax on a Rs 1 gain")
+
+
+@test
+def plan_marginal_tax_accounts_for_the_rest_of_the_year():
+    """A flat per-trade rate is wrong once the allowance is partly used."""
+    p, conn = _temp_db(_TMP)
+    import datetime as dt
+    today = dt.date.today()
+    fy_start = dt.date(today.year if today.month >= 4 else today.year - 1, 4, 1)
+    buy = (fy_start - dt.timedelta(days=400)).isoformat()
+    sell = (fy_start + dt.timedelta(days=10)).isoformat()
+    if sell > today.isoformat():
+        return                                   # too early in the FY to test
+    _buy(conn, buy, "LT.NS", 100, 1000.0)
+    _sell(conn, sell, "LT.NS", 100, 2200.0)      # Rs 1.2L LT gain booked
+    r = p.realised_this_fy()
+    close(r["buckets"]["indian_equity_lt"], 120000.0, 1.0)
+    t = p.tax_on(r["buckets"])
+    eq(t["total_tax"], 0.0, "inside the allowance, so no tax yet")
+    eq(t["allowance_left"], 5000.0)
+    # the next Rs 10k of LT gain is now mostly taxable: 5k free, 5k at 13%
+    m = p.marginal_tax({"indian_equity_lt": 10000.0})
+    close(m["marginal_tax"], 5000 * p.TAX["ltcg_equity_pct"] / 100, 0.01,
+          "only the part above the remaining allowance is taxed")
+
+
+@test
+def plan_cash_ledger_is_arithmetic_not_opinion():
+    p, _ = _temp_db(_TMP)
+    p.record_cash(25000, "INR", "DEPOSIT", "test", "2026-01-01")
+    p.record_cash(-10000, "INR", "BUY", "test", "2026-01-02")
+    eq(round(p.cash_balance()["INR"], 2), 15000.0)
+    p.record_cash(-20000, "INR", "BUY", "test", "2026-01-03")
+    true(p.cash_balance()["INR"] < 0,
+         "an overdrawn wallet must show negative, never clamp to zero")
+
+
+# =====================================================================
+#  costs.py — the gates that stopped the 0W/7L run
+# =====================================================================
+def _idea(**kw):
+    base = {"section": "trade", "ticker": "X.NS", "action": "BUY",
+            "entry_zone": [100.0, 101.0], "stop_loss": 96.0,
+            "target_1": 108.0, "target_2": 112.0,
+            "horizon": "2-3 weeks", "validity_days": 5,
+            "alloc_pct": 8, "atr_pct": 2.0, "currency": "INR",
+            "min_amount_inr": 5000}
+    base.update(kw)
+    return base
+
+
+@test
+def costs_geometry_gate_fails_closed_on_unknown_volatility():
+    """Regression: with no ATR the gate used to pass everything through.
+    An unknown-volatility idea is an unmeasured idea — it must be dropped."""
+    c = load("costs")
+    v = c.geometry_verdict(_idea(), 101.0, None)
+    true(v, "no ATR must produce a rejection reason, not silence")
+
+
+@test
+def costs_geometry_gate_rejects_unreachable_targets():
+    """The actual cause of 0W/7L: a 10% target on a 2%-ATR stock in 21 days."""
+    c = load("costs")
+    wish = _idea(target_1=112.0, stop_loss=96.0)     # +11% in 21 days at 2% ATR
+    true(c.geometry_verdict(wish, 101.0, 2.0),
+         "a target beyond 0.85 x ATR x sqrt(days) must be rejected")
+    sane = _idea(target_1=106.0, stop_loss=96.0)
+    eq(c.geometry_verdict(sane, 101.0, 2.0), "",
+       "a reachable target with a wide-enough stop must pass")
+
+
+@test
+def costs_geometry_gate_rejects_stops_inside_daily_noise():
+    c = load("costs")
+    tight = _idea(stop_loss=100.0, target_1=104.0)   # 1% stop on a 2% ATR name
+    true(c.geometry_verdict(tight, 101.0, 2.0),
+         "a stop inside one day's range converts noise into losses")
+
+
+@test
+def costs_classification_gate_catches_label_drift():
+    """Regression: 2-week swings were labelled 'invest' to borrow the longer
+    geometry window and dodge the 21-day time exit."""
+    c = load("costs")
+    drift = _idea(section="invest", horizon="2 weeks", validity_days=14)
+    true(c.classification_verdict(drift),
+         "a 2-week hold cannot be an 'invest' idea")
+    honest = _idea(section="invest", horizon="6-12 months", validity_days=20)
+    eq(c.classification_verdict(honest), "")
+    eq(c.effective_hold_days(_idea()), 21,
+       "a trade is held to the 21-day cap whatever it claims")
+    true(c.effective_hold_days(honest) > 180,
+         "an invest idea gets a months-long window")
+    # the geometry window is capped separately, so an 'invest' label cannot
+    # buy an arbitrarily distant target
+    import yaml as _y
+    cap = _y.safe_load(open(os.path.join(ROOT, "config.yaml")))[
+        "geometry"]["expected_move_window_cap"]
+    eq(cap, 90, "the sqrt window must stay capped at 90 days")
+
+
+@test
+def costs_round_trip_cost_falls_as_ticket_grows():
+    c = load("costs")
+    a = c.india_delivery_cost_pct(3000)
+    b = c.india_delivery_cost_pct(25000)
+    true(a > b, "small tickets must cost proportionally more")
+    true(a > 1.0, "a Rs 3k round trip really does cost over 1%")
+
+
+@test
+def costs_crypto_needs_a_wider_target_than_equity():
+    c = load("costs")
+    eq_tax = c.tax_pct("trade")
+    cr_tax = c.tax_pct("crypto")
+    true(cr_tax > eq_tax,
+         "31.2% crypto vs 20.8% STCG — the gate must know the difference")
+
+
+@test
+def costs_short_idea_net_maths_has_the_right_sign():
+    """A short profits when price FALLS, so a target below entry is positive."""
+    c = load("costs")
+    nn = c.net_numbers("short", "INR", 100.0, 95.0, 103.0, 10000, True, "X.NS")
+    true(nn["net_target_pct"] > 0,
+         "a short to a lower target must show positive net return")
+
+
+# =====================================================================
+#  send_telegram.py — the delivery layer that silently ate messages
+# =====================================================================
+@test
+def telegram_chunker_never_splits_an_html_tag():
+    """Regression: slicing at 4000 chars cut '<b>' in half, Telegram rejected
+    the message, and the sender reported success. Three days of silence."""
+    t = load("send_telegram")
+    chunker = t.chunk_message
+    body = "\n".join(f"<b>line {i}</b> " + "x" * 120 for i in range(200))
+    parts = list(chunker(body))
+    true(len(parts) > 1, "this payload must actually split")
+    for part in parts:
+        eq(part.count("<b>"), part.count("</b>"),
+           "every chunk must contain balanced tags")
+        true(not part.rstrip().endswith("<"), "a chunk must not end mid-tag")
+        true(len(part) <= 4096, f"chunk too long for Telegram: {len(part)}")
+    joined = "".join(parts).replace("\n", "")
+    eq(joined, body.replace("\n", ""),
+       "chunking must not lose or duplicate a single character")
+
+
+@test
+def telegram_escapes_user_text_but_keeps_markup():
+    t = load("send_telegram")
+    esc = getattr(t, "esc", None) or getattr(t, "_esc", None)
+    if esc is None:
+        return
+    eq(esc("P&L < 5"), "P&amp;L &lt; 5",
+       "an unescaped ampersand from a company name breaks the whole message")
+
+
+@test
+def telegram_renders_an_idea_with_every_optional_field_missing():
+    """The sender must survive a degraded report rather than crash at 07:15.
+    A bare-minimum idea card is the realistic failure case: the analyst
+    omitted a field and the 07:15 run has nobody watching."""
+    t = load("send_telegram")
+    bare = {"section": "trade", "ticker": "X.NS", "name": "X Ltd",
+            "action": "BUY", "entry_zone": [100, 101], "stop_loss": 96,
+            "target_1": 105}
+    out = t.fmt_idea(bare, 1)
+    true(isinstance(out, str) and "X.NS" in out,
+         "a minimal idea must still render")
+    # and the same with junk types where numbers were expected
+    t.fmt_idea({"section": "invest", "ticker": "Y.NS", "name": None,
+                "entry_zone": [], "stop_loss": None, "target_1": None}, 2)
+
+
+@test
+def telegram_shows_only_one_profit_figure_per_card():
+    """Two blocks once quoted +Rs 311 and +Rs 355 for the SAME trade. A card
+    that contradicts itself is worse than a card with less on it."""
+    t = load("send_telegram")
+    t._LIFECYCLE_CACHE = {}
+    base = {"section": "invest", "ticker": "R.NS", "name": "R",
+            "entry_zone": [100, 101], "stop_loss": 95, "target_1": 110,
+            "money": {"put_in_inr": 5000, "total_charges_inr": 46,
+                      "at_target_profit_inr": 311, "at_stop_loss_inr": -239},
+            "deployment": {"you_spend_inr": 5000, "entry_fees_inr": 12,
+                           "actually_invested_inr": 4988, "quantity": 3.5,
+                           "breakeven_price": 101.2,
+                           "at_target_gross_inr": 5391, "exit_fees_inr": 36,
+                           "exit_tax_inr": 0, "net_back_inr": 5355,
+                           "net_profit_inr": 355, "net_profit_pct": 7.1}}
+    out = t.fmt_idea(base, 1)
+    true("355" in out, "the exact figure must be shown")
+    true("311" not in out,
+         "the older estimate must be suppressed when the exact one exists")
+    # with no exact block, the estimate is still better than nothing
+    est_only = dict(base)
+    est_only.pop("deployment")
+    true("311" in t.fmt_idea(est_only, 1),
+         "without the exact block, show the estimate")
+    t._LIFECYCLE_CACHE = None
+
+
+@test
+def telegram_renders_the_past_present_future_block():
+    t = load("send_telegram")
+    t._LIFECYCLE_CACHE = {"Z.NS": {"durability": {"score": 72,
+                                                  "grade": "durable"}}}
+    idea = {"section": "invest", "ticker": "Z.NS", "name": "Z Ltd",
+            "entry_zone": [100, 101], "stop_loss": 90, "target_1": 130,
+            "lifecycle": {
+                "past": {"track_record": "12% revenue CAGR",
+                         "drawdown_behaviour": "fell 44% once"},
+                "present": {"valuation_read": "PE 22 vs own median 19",
+                            "durability_agree": "disagree",
+                            "durability_comment": "leverage misread"},
+                "future": {"what_must_go_right": "ARPU holds",
+                           "what_would_break_it": "margins collapse"}}}
+    out = t.fmt_idea(idea, 1)
+    for must in ("Past:", "Now:", "Must go right:", "Breaks if:",
+                 "durable 72/100", "disagree"):
+        true(must in out, f"the card must show {must!r}")
+    # the machine's grade and the analyst's disagreement must BOTH appear:
+    # a system that hides the conflict is a system that hides its doubt
+    true("leverage misread" in out,
+         "when the analyst overrides the score, the reason must be shown")
+    t._LIFECYCLE_CACHE = None
+
+
+@test
+def telegram_survives_a_lifecycle_block_full_of_holes():
+    t = load("send_telegram")
+    t._LIFECYCLE_CACHE = {}
+    for lc in (None, {}, {"past": None, "present": None, "future": None},
+               {"past": {}, "present": {}, "future": {}},
+               {"data_gap": "no statements found"}):
+        out = t.fmt_idea({"section": "trade", "ticker": "Q.NS",
+                          "name": "Q", "entry_zone": [1, 2],
+                          "stop_loss": 0.9, "target_1": 1.2,
+                          "lifecycle": lc}, 1)
+        true("Q.NS" in out, f"card must still render with lifecycle={lc!r}")
+    t._LIFECYCLE_CACHE = None
+
+
+@test
+def prompt_and_renderer_agree_on_the_lifecycle_contract():
+    """The analyst writes these keys and the renderer reads them. If they
+    drift apart, the block silently disappears from the report — which is
+    exactly the kind of quiet failure this project keeps getting bitten by."""
+    prompt = open(os.path.join(SCRIPTS, "analyst_prompt_daily.md"),
+                  encoding="utf-8").read()
+    render = open(os.path.join(SCRIPTS, "send_telegram.py"),
+                  encoding="utf-8").read()
+    for key in ("track_record", "drawdown_behaviour", "valuation_read",
+                "balance_sheet", "durability_agree", "flags_addressed",
+                "drivers", "what_must_go_right", "what_would_break_it",
+                "three_year_view", "data_gap"):
+        true(f'"{key}"' in prompt, f"prompt must define {key}")
+        true(f"'{key}'" in render or f'"{key}"' in render,
+             f"renderer must read {key}")
+    weekly = open(os.path.join(SCRIPTS, "analyst_prompt_weekly.md"),
+                  encoding="utf-8").read()
+    for key in ("deep_dive", "sell_condition", "what_must_go_right"):
+        true(f'"{key}"' in weekly, f"weekly prompt must define {key}")
+        true(key in render, f"renderer must read weekly {key}")
+
+
+@test
+def lifecycle_skips_assets_with_no_fundamentals():
+    """An index or a coin has no income statement. Asking for one wastes the
+    run and invites the analyst to invent figures."""
+    lc = load("lifecycle")
+    import json as _j
+    out_dir = os.path.join(ROOT, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    backup = {}
+    for fn, payload in (
+            ("shortlist.json", {"local": [{"ticker": "A.NS"}],
+                                "crypto": [{"ticker": "BTC-USD"}]}),
+            ("portfolio.json", {"positions": [{"ticker": "^NSEI"},
+                                              {"ticker": "B.NS"}]}),
+            ("open_calls.json", [])):
+        p = os.path.join(out_dir, fn)
+        if os.path.exists(p):
+            backup[p] = open(p).read()
+        _j.dump(payload, open(p, "w"))
+    try:
+        t = lc.targets()
+        true("BTC-USD" not in t, "crypto has no income statement")
+        true("^NSEI" not in t, "an index has no income statement")
+        true("A.NS" in t and "B.NS" in t,
+             "shortlist AND holdings must both be dossiered")
+        eq(len(t), len(set(t)), "no ticker may be fetched twice")
+    finally:
+        for p, text in backup.items():
+            open(p, "w").write(text)
+
+
+@test
+def telegram_output_has_no_lone_surrogates():
+    """Regression: a '\\ud83d' escape in a source string crashed the encoder."""
+    for name in ("send_telegram", "portfolio", "scorecard", "plan"):
+        src = open(os.path.join(SCRIPTS, f"{name}.py"), encoding="utf-8").read()
+        try:
+            src.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise AssertionError(f"{name}.py contains a lone surrogate: {e}")
+
+
+# =====================================================================
+#  lifecycle.py — past / present / future, on synthetic data
+# =====================================================================
+@test
+def lifecycle_cagr_refuses_nonsense():
+    lc = load("lifecycle")
+    close(lc.cagr(100, 121, 2), 10.0, 0.01)
+    eq(lc.cagr(-100, 50, 2), None, "growth from a loss year is meaningless")
+    eq(lc.cagr(100, 0, 2), None)
+    eq(lc.cagr(None, 100, 2), None)
+
+
+@test
+def lifecycle_trend_detection():
+    lc = load("lifecycle")
+    eq(lc.trend_of([10.0, 12.0, 14.0]), "expanding")
+    eq(lc.trend_of([14.0, 12.0, 9.0]), "compressing")
+    eq(lc.trend_of([10.0, 10.2, 10.1]), "flat")
+    eq(lc.trend_of([None, None]), "unknown",
+       "missing data must say unknown, never guess a trend")
+
+
+@test
+def lifecycle_drawdown_profile_is_honest():
+    lc = load("lifecycle")
+    try:
+        import pandas as pd
+    except ImportError:
+        return
+    # rise to 200, halve to 100, recover to 210
+    idx = pd.date_range("2020-01-01", periods=900, freq="D")
+    vals = ([100 + i * 0.2 for i in range(500)]          # 100 -> 200
+            + [200 - i * 0.5 for i in range(200)]        # 200 -> 100
+            + [100 + i * 0.55 for i in range(200)])      # back above 200
+    s = pd.Series(vals[:900], index=idx)
+    d = lc.drawdown_profile(s)
+    close(d["max_drawdown_pct"], -50.0, 2.0,
+          "a halving must be reported as a 50% drawdown")
+    true(d["recovery_months"] and d["recovery_months"] > 0,
+         "recovery time is what decides whether a holder can sit through it")
+
+
+@test
+def lifecycle_durability_score_is_bounded_and_transparent():
+    lc = load("lifecycle")
+    strong = lc.durability(
+        {"revenue_cagr_pct": 20, "op_margin_trend": "expanding",
+         "loss_years": 0, "profit_jump_warning": False},
+        {"roe_pct": 25, "vs_own_history": "cheap vs own history"},
+        {"debt_to_equity": 0.1, "interest_coverage": 20},
+        {"max_drawdown_pct": -20})
+    weak = lc.durability(
+        {"revenue_cagr_pct": -5, "op_margin_trend": "compressing",
+         "loss_years": 3, "profit_jump_warning": True},
+        {"roe_pct": 2, "vs_own_history": "expensive vs own history"},
+        {"debt_to_equity": 3.0, "interest_coverage": 1.0},
+        {"max_drawdown_pct": -70})
+    true(0 <= strong["score"] <= 100 and 0 <= weak["score"] <= 100,
+         "the score must stay inside 0-100")
+    true(strong["score"] > weak["score"], "ordering must be sane")
+    eq(strong["grade"], "durable")
+    eq(weak["grade"], "fragile")
+    true(len(strong["components"]) >= 6,
+         "every component must be shown so the user can disagree with it")
+    # no data at all must not quietly become a passing grade
+    none = lc.durability({}, {}, {}, {})
+    eq(none["score"], None)
+    eq(none["grade"], "unknown")
+
+
+@test
+def lifecycle_flags_the_one_off_profit_pattern():
+    lc = load("lifecycle")
+    f = lc.flags_of({"profit_jump_warning": True, "loss_years": 0,
+                     "op_margin_trend": "flat", "years": ["a", "b"]},
+                    {}, {}, {}, {})
+    true(any("one-off" in x for x in f),
+         "profit doubling on flat revenue must be flagged, not celebrated")
+
+
+# =====================================================================
+#  scorecard / tracker — the measurement honesty layer
+# =====================================================================
+@test
+def scorecard_cumulative_counters_cannot_decrease():
+    """Regression: 'all-time' reused a 7-day filter, so the lifetime trade
+    count fell week over week. The invariant guard must exist and fire."""
+    sc = load("scorecard")
+    guard = sc.check_invariants
+    eq(guard({"alltime_stats": 70}, {"alltime_stats": 80}), [],
+       "a growing lifetime count is normal")
+    true(guard({"alltime_stats": 80}, {"alltime_stats": 70}),
+         "a FALLING lifetime count must raise an alarm")
+    eq(guard({}, {"alltime_stats": 5}), [],
+       "a first run has nothing to compare against")
+    eq(guard({"alltime_stats": 5}, {"alltime_stats": 5}), [],
+       "a quiet week with no closes is not a bug")
+
+
+@test
+def scorecard_stats_window_is_explicit():
+    """Regression: 'all-time' was computed with a hard-wired 7-day filter, so
+    lifetime figures silently meant 'this week'. The window must be a
+    parameter, and the all-time call must pass None."""
+    src = open(os.path.join(SCRIPTS, "scorecard.py"), encoding="utf-8").read()
+    true("def stats_for(calls: list, since: str | None" in src,
+         "stats_for must take an explicit, nullable window")
+    true("since=None" in src,
+         "the all-time figures must be computed with since=None")
+
+
+# =====================================================================
+#  whole-system guards
+# =====================================================================
+@test
+def advisory_failures_never_block_a_report():
+    """The suite's own severity contract. A setup problem must not be the
+    reason you get no briefing — that mistake was made once already.
+
+    Checked at source level because the run scripts decide on the exit code,
+    and the exit code must be driven by CRITICAL failures only.
+    """
+    true(ADVISORY, "at least one test must be classified advisory")
+    src = open(__file__, encoding="utf-8").read()
+    true("return 1 if crit_failed else 0" in src,
+         "the exit code must ignore advisory failures")
+    for s in ("run_daily.sh", "run_weekly.sh"):
+        text = open(os.path.join(SCRIPTS, s)).read()
+        true("health_warnings.txt" in text,
+             f"{s} must carry advisory warnings forward, not swallow them")
+    render = open(os.path.join(SCRIPTS, "send_telegram.py"),
+                  encoding="utf-8").read()
+    true("health_warning_lines" in render,
+         "advisory warnings must reach the phone, not just a log file")
+
+
+@test
+def health_warnings_render_without_a_file():
+    t = load("send_telegram")
+    path = os.path.join(ROOT, "out", "health_warnings.txt")
+    saved = open(path).read() if os.path.exists(path) else None
+    try:
+        if saved is not None:
+            os.remove(path)
+        eq(t.health_warning_lines(), [], "no file means no noise")
+        os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
+        open(path, "w").write("env_file_is_not_tracked_by_git\n")
+        lines = t.health_warning_lines()
+        true(any("BotFather" in x for x in lines),
+             "a known advisory must render its actual fix, not its test name")
+        open(path, "w").write("some_future_check\n")
+        true(any("some_future_check" in x for x in t.health_warning_lines()),
+             "an unknown advisory must still be reported")
+        open(path, "w").write("")
+        eq(t.health_warning_lines(), [], "an empty file means no warnings")
+    finally:
+        if saved is None:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            open(path, "w").write(saved)
+
+
+@test
+def every_script_compiles():
+    """A syntax error at 07:15 is a day with no briefing. Catch it here."""
+    import py_compile
+    bad = []
+    for f in sorted(os.listdir(SCRIPTS)):
+        if not f.endswith(".py"):
+            continue
+        try:
+            py_compile.compile(os.path.join(SCRIPTS, f), doraise=True,
+                               cfile=os.path.join(_TMP, f + "c"))
+        except Exception as e:                       # noqa: BLE001
+            bad.append(f"{f}: {e}")
+    eq(bad, [], "scripts failed to compile")
+
+
+@test
+def config_rates_are_present_and_sane():
+    """A typo'd rate silently corrupts every money figure downstream."""
+    import yaml
+    cfg = yaml.safe_load(open(os.path.join(ROOT, "config.yaml")))
+    tax = cfg["costs"]["tax"]
+    for k in ("stcg_equity_pct", "ltcg_equity_pct", "crypto_pct",
+              "nonequity_etf_short_pct", "nonequity_etf_long_pct"):
+        true(k in tax, f"missing tax rate: {k}")
+        true(0 < tax[k] < 60, f"{k} = {tax[k]} is outside any plausible range")
+    true(tax["crypto_pct"] > tax["ltcg_equity_pct"],
+         "crypto must be taxed harder than equity LTCG — it is")
+    geo = cfg["geometry"]
+    true(0 < geo["target_max_x_expected"] <= 1.0)
+    true(geo["stop_min_x_atr"] >= 1.0,
+         "a stop inside 1 ATR is noise, not risk management")
+    true(cfg["costs"]["fx"]["usd_inr_fallback"] > 50,
+         "an FX fallback near zero would make US tax figures nonsense")
+
+
+@test
+def no_secrets_in_code_files():
+    """A credential pasted into a script or config gets committed and stays in
+    git history forever. `.env` is deliberately NOT scanned — that is where
+    secrets are SUPPOSED to live, and it is gitignored. Whether git is
+    actually ignoring it is checked separately, below."""
+    import re
+    CODE = (".py", ".sh", ".yaml", ".yml", ".txt")
+    ALL = CODE + (".md",)
+    patterns = [
+        # A real token or key has a fixed shape, so it is unmistakable even in
+        # documentation — scan everything for these.
+        (re.compile(r"\d{8,10}:[A-Za-z0-9_-]{30,}"), "Telegram bot token", ALL),
+        (re.compile(r"sk-ant-[A-Za-z0-9-]{20,}"), "Anthropic API key", ALL),
+        # A passphrase has no shape, so only a real assignment in code or
+        # config counts. Documentation must be free to SHOW the variable with
+        # an example value without failing the suite — otherwise the test
+        # teaches you to stop documenting things.
+        (re.compile(r"STATE_PASSPHRASE\s*=\s*(?!['\"]?(<|your|xxx|\.\.\.|\$|\s*$))"
+                    r"['\"]?[A-Za-z0-9!@#%^&*_+-]{8,}"), "state passphrase", CODE),
+    ]
+    offenders = []
+    skip_dirs = {".git", ".venv", "out", "__pycache__", "node_modules"}
+    for dirpath, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fn in files:
+            # .env and .env.example are excluded on purpose: the first holds
+            # your real secrets by design, the second holds placeholders.
+            if fn.startswith(".env") or not fn.endswith(ALL):
+                continue
+            path = os.path.join(dirpath, fn)
+            try:
+                text = open(path, encoding="utf-8", errors="ignore").read()
+            except OSError:
+                continue
+            for rx, what, exts in patterns:
+                if fn.endswith(exts) and rx.search(text):
+                    offenders.append(f"{what} in {os.path.relpath(path, ROOT)}")
+    eq(offenders, [], "credentials found in code or config")
+
+
+@advisory
+def env_file_is_not_tracked_by_git():
+    """`.gitignore` does NOT untrack a file that was already committed. If
+    `.env` went in before the ignore rule, the bot token is in git history —
+    private repo or not — and the only real fix is to rotate the token."""
+    import subprocess
+    if not os.path.isdir(os.path.join(ROOT, ".git")):
+        return                                   # no repo here, nothing to leak
+    gi = os.path.join(ROOT, ".gitignore")
+    true(os.path.exists(gi) and ".env" in open(gi).read(),
+         ".gitignore must list .env")
+    try:
+        r = subprocess.run(["git", "ls-files", "--error-unmatch", ".env"],
+                           cwd=ROOT, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return
+    true(r.returncode != 0,
+         "SECRET LEAK: .env is tracked by git. Run:\n"
+         "       git rm --cached .env && git commit -m 'untrack .env'\n"
+         "     then ROTATE the bot token in @BotFather — it is in history.")
+
+
+@test
+def api_key_is_never_set_by_our_own_code():
+    """Setting ANTHROPIC_API_KEY would bill the API instead of the Pro plan."""
+    offenders = []
+    for dirpath, dirs, files in os.walk(SCRIPTS):
+        for fn in files:
+            if not fn.endswith((".py", ".sh")):
+                continue
+            text = open(os.path.join(dirpath, fn), encoding="utf-8",
+                        errors="ignore").read()
+            for line in text.splitlines():
+                s = line.strip()
+                if s.startswith("#"):
+                    continue
+                if "ANTHROPIC_API_KEY=" in s or 'ANTHROPIC_API_KEY"]' in s:
+                    if "unset" in s or "del " in s:
+                        continue
+                    offenders.append(f"{fn}: {s[:70]}")
+    eq(offenders, [], "code must never set ANTHROPIC_API_KEY")
+
+
+@test
+def run_scripts_activate_their_virtualenv():
+    """Regression: cron does not source .bashrc, so every run failed."""
+    for s in ("run_daily.sh", "run_weekly.sh"):
+        text = open(os.path.join(SCRIPTS, s)).read()
+        true(".venv/bin/activate" in text,
+             f"{s} must activate its venv — cron has no shell profile")
+
+
+@test
+def no_bsd_only_stat_flags():
+    """Regression: `stat -c` is GNU-only and broke on macOS."""
+    for dirpath, dirs, files in os.walk(SCRIPTS):
+        for fn in files:
+            if not fn.endswith(".sh"):
+                continue
+            text = open(os.path.join(dirpath, fn)).read()
+            true("stat -c" not in text,
+                 f"{fn} uses GNU-only `stat -c`; use Python getmtime instead")
+
+
+# ---------------------------------------------------------------- runner
+def main() -> int:
+    global _TMP, _TMP2
+    import tempfile
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    verbose = "-v" in sys.argv
+
+    critical_only = "--critical-only" in sys.argv
+
+    with tempfile.TemporaryDirectory() as t1, tempfile.TemporaryDirectory() as t2:
+        _TMP, _TMP2 = t1, t2
+        selected = [(n, f) for n, f in TESTS
+                    if not args or any(a in n for a in args)]
+        if critical_only:
+            selected = [(n, f) for n, f in selected if n not in ADVISORY]
+        crit_failed, adv_failed = [], []
+        for name, fn in selected:
+            try:
+                fn()
+                if verbose:
+                    print(f"  ok   {name}")
+            except Exception as e:                       # noqa: BLE001
+                rec = (name, e, traceback.format_exc())
+                if name in ADVISORY:
+                    adv_failed.append(rec)
+                    print(f"  WARN {name}  (advisory)")
+                else:
+                    crit_failed.append(rec)
+                    print(f"  FAIL {name}")
+
+        failed = crit_failed + adv_failed
+        print(f"\n{len(selected) - len(failed)}/{len(selected)} passed"
+              + (f", {len(crit_failed)} FAILED" if crit_failed else "")
+              + (f", {len(adv_failed)} advisory warning(s)"
+                 if adv_failed else ""))
+
+        def report(title, rows):
+            print("\n" + "=" * 68)
+            for name, e, tb in rows:
+                print(f"\n{title}: {name}\n{'-' * 68}")
+                print(str(e).strip() or tb)
+            print("=" * 68)
+
+        if crit_failed:
+            report("FAIL", crit_failed)
+        if adv_failed:
+            report("ADVISORY (fix this, but today's numbers are still valid)",
+                   adv_failed)
+        # Only a CRITICAL failure is worth withholding a report over.
+        return 1 if crit_failed else 0
+
+
+_TMP = _TMP2 = ""
+
+if __name__ == "__main__":
+    sys.exit(main())

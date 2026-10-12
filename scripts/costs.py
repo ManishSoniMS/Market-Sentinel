@@ -11,6 +11,7 @@ config edit, not a code change. Rates verified Jul 2026 (FY 2025-26/AY 26-27).
 """
 import json
 import os
+import re
 import sys
 
 import yaml
@@ -67,9 +68,133 @@ def us_cost_pct(ticket_inr: float) -> float:
     return round(uc["fx_conversion_pct"] * 2 + uc["platform_fee_pct"], 3)
 
 
-def tax_pct(section: str) -> float:
+NON_EQUITY_ETFS = set(C.get("non_equity_etfs", []))
+GEO = _CFG.get("geometry", {})
+HOLD = _CFG.get("max_hold_days",
+                {"trade": 21, "invest": 365, "short": 1, "crypto": 30})
+
+
+def _atr_lookup() -> dict:
+    """ATR% per ticker from today's shortlist (the analyst may omit it)."""
+    out = {}
+    try:
+        with open(os.path.join(OUT, "shortlist.json")) as f:
+            sl = json.load(f)
+        for group in ("india", "us"):
+            for r in sl.get(group, []):
+                if r.get("atr_pct"):
+                    out[r["ticker"]] = float(r["atr_pct"])
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+HORIZON_UNITS = {"day": 1, "week": 7, "month": 30, "year": 365}
+
+
+def horizon_days(text: str) -> int | None:
+    """'1-3 weeks' -> 21, '6-12 months' -> 365, 'intraday' -> 1."""
+    t = (text or "").lower()
+    if "intraday" in t or "same day" in t:
+        return 1
+    unit = next((v for k, v in HORIZON_UNITS.items() if k in t), None)
+    if not unit:
+        return None
+    nums = [float(n) for n in re.findall(r"(\d+(?:\.\d+)?)", t)]
+    return int(max(nums) * unit) if nums else None
+
+
+def classification_verdict(idea: dict) -> str:
+    """Catch swing setups wearing an 'invest' label.
+
+    The loophole: geometry is checked over a 90-day window for invest but
+    21 for trade, and max_hold_days is 365 for invest. Labelling a 2-week
+    swing as 'invest' therefore passed a 9% target AND made the time-exit
+    unreachable, which is why 14 of 21 open calls were stranded past their
+    own validity date.
+    """
+    sec = idea["section"]
+    hd = horizon_days(idea.get("horizon", ""))
+    val = idea.get("validity_days")
+    if sec == "invest":
+        if hd is not None and hd < 90:
+            return (f"labelled invest but horizon is {idea.get('horizon')} "
+                    f"(~{hd}d) — publish it as a trade")
+        if val is not None and val < 10:
+            return (f"labelled invest but entry validity is {val}d — an "
+                    f"investment thesis does not expire in a week")
+    if sec == "trade" and hd is not None and hd > 60:
+        return (f"labelled trade but horizon is {idea.get('horizon')} "
+                f"(~{hd}d) — publish it as an investment")
+    return ""
+
+
+def effective_hold_days(idea: dict) -> int:
+    """Hold window actually applied: the stated horizon, capped by section."""
+    hd = horizon_days(idea.get("horizon", ""))
+    cap = HOLD.get(idea["section"], 21)
+    return min(hd, cap) if hd else cap
+
+
+def fetch_atr_pct(ticker: str) -> float | None:
+    """Volatility for a ticker that wasn't in today's shortlist (e.g. one the
+    analyst found through its own research)."""
+    try:
+        import yfinance as yf
+        sym = ticker if not ticker.upper() in ("BTC", "ETH", "SOL") \
+            else ticker.upper() + "-USD"
+        h = yf.download(sym, period="3mo", interval="1d", progress=False,
+                        auto_adjust=True)
+        if hasattr(h.columns, "levels"):
+            h.columns = h.columns.get_level_values(0)
+        h = h.dropna()
+        if len(h) < 20:
+            return None
+        tr = (h["High"] - h["Low"]).combine(
+            (h["High"] - h["Close"].shift()).abs(), max).combine(
+            (h["Low"] - h["Close"].shift()).abs(), max)
+        return round(float(tr.rolling(14).mean().iloc[-1]
+                           / h["Close"].iloc[-1] * 100), 2)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def geometry_verdict(idea: dict, entry: float, atr_pct: float | None) -> str:
+    """'' if the idea is geometrically sound, else the reason to drop it.
+
+    Root cause of the 0W/7L swing record: targets sat 3x further away than
+    stops with no reference to how far the stock actually travels in the
+    hold window, so noise hit the stop long before the target was reachable.
+    """
+    if not atr_pct or atr_pct <= 0:
+        # Fail CLOSED. This used to return "" (pass), so any idea outside the
+        # shortlist skipped the check that exists to verify its levels.
+        return "volatility unknown — levels cannot be verified"
+    section = idea["section"]
+    is_short = section == "short" or idea.get("action") in ("SELL", "SHORT")
+    tgt = abs(idea["target_1"] - entry) / entry * 100
+    stop = abs(entry - idea["stop_loss"]) / entry * 100
+    days = min(effective_hold_days(idea),
+               GEO.get("expected_move_window_cap", 90))
+    expected = atr_pct * (days ** 0.5)
+    max_tgt = expected * GEO.get("target_max_x_expected", 0.85)
+    min_stop = atr_pct * GEO.get("stop_min_x_atr", 1.8)
+    if tgt > max_tgt:
+        return (f"target {tgt:.1f}% unreachable in {days}d "
+                f"(ATR {atr_pct:.1f}% implies max {max_tgt:.1f}%)")
+    if stop < min_stop and not is_short:
+        return (f"stop {stop:.1f}% inside daily noise "
+                f"(ATR {atr_pct:.1f}% needs >= {min_stop:.1f}%)")
+    return ""
+
+
+def tax_pct(section: str, ticker: str = "") -> float:
     """Applicable tax on GAINS by idea type (incl. 4% cess)."""
     t = C["tax"]
+    if ticker.upper() in NON_EQUITY_ETFS:
+        # gold/silver ETFs: not equity-oriented, different regime
+        return (t.get("nonequity_etf_long_pct", 12.5) if section == "invest"
+                else t.get("nonequity_etf_short_pct", 31.2))
     if section == "crypto":
         return t["crypto_pct"]                   # 30% flat + cess, no set-off
     if section == "short":
@@ -91,9 +216,12 @@ def cost_pct(section: str, ticket_inr: float) -> float:
 
 
 def net_numbers(section: str, currency: str, entry: float, target: float,
-                stop: float, ticket_inr: float, is_short: bool) -> dict:
+                stop: float, ticket_inr: float, is_short: bool,
+                ticker: str = "") -> dict:
     sec = "us" if currency == "USD" and section != "crypto" else section
     costs = cost_pct(sec, ticket_inr)
+    if ticker.upper() in NON_EQUITY_ETFS:
+        costs -= C["india"]["stt_delivery_pct"] * 2   # no equity STT
     if is_short:
         gross = (entry - target) / entry * 100
         gross_loss = (stop - entry) / entry * 100
@@ -101,7 +229,7 @@ def net_numbers(section: str, currency: str, entry: float, target: float,
         gross = (target / entry - 1) * 100
         gross_loss = (entry - stop) / entry * 100
     pre_tax = gross - costs
-    tax = tax_pct(section) if pre_tax > 0 else 0.0
+    tax = tax_pct(section, ticker) if pre_tax > 0 else 0.0
     net = pre_tax * (1 - tax / 100) if pre_tax > 0 else pre_tax
     net_loss = gross_loss + costs                # charges hurt both ways
 
@@ -144,6 +272,8 @@ def enrich() -> None:
             open_count = len(json.load(f))
     slots = max(0, MAX_OPEN - open_count)
 
+    ATR_MAP = _atr_lookup()
+    proposed_count = len(rep.get("ideas", []))
     dropped = []
     kept = []
     for i in rep.get("ideas", []):
@@ -153,7 +283,7 @@ def enrich() -> None:
         ticket = max(i.get("min_amount_inr", 0), C["assumed_ticket_inr"])
         nn = net_numbers(i["section"], i.get("currency", "INR"),
                          entry, i["target_1"], i["stop_loss"],
-                         ticket, is_short)
+                         ticket, is_short, i.get("ticker", ""))
         i.update(nn)
         if is_short:
             i["validity_days"] = 0               # intraday only, always
@@ -161,6 +291,23 @@ def enrich() -> None:
         risk = abs(entry - i["stop_loss"]) / entry * 100
         i["net_risk_reward"] = round(nn["net_target_pct"] / risk, 2) \
             if risk > 0 else None
+
+        # classification gate: does the label match the actual horizon?
+        cv = classification_verdict(i)
+        if cv:
+            dropped.append(f"{i['ticker']} (classification: {cv})")
+            continue
+        i["hold_days"] = effective_hold_days(i)
+
+        # geometry gate: is this target reachable, is this stop outside noise?
+        atr = i.get("atr_pct") or ATR_MAP.get(i.get("ticker", ""))
+        if not atr:
+            atr = fetch_atr_pct(i.get("ticker", ""))
+        gv = geometry_verdict(i, entry, atr)
+        if gv:
+            dropped.append(f"{i['ticker']} (geometry: {gv})")
+            continue
+        i["atr_pct"] = atr
 
         # hard stop-distance cap: wide stops are wrong-sized ideas
         cap = STOP_CAPS.get(i["section"], 10.0)
@@ -173,6 +320,11 @@ def enrich() -> None:
             i["alloc_pct"] = round(MAX_RISK_BUDGET / risk, 1)
             i["alloc_note"] = "alloc reduced to fit 1.2% risk budget"
 
+        if (i["net_risk_reward"] is not None
+                and i["net_risk_reward"] < GEO.get("min_net_rr", 1.2)):
+            dropped.append(f"{i['ticker']} (net R:R {i['net_risk_reward']} "
+                           f"< {GEO.get('min_net_rr', 1.2)})")
+            continue
         if nn["net_target_pct"] < C["min_net_target_pct"]:
             dropped.append(f"{i['ticker']} (net {nn['net_target_pct']}% < min)")
         else:
@@ -201,10 +353,107 @@ def enrich() -> None:
         rep.setdefault("cost_filtered_out", []).extend(dropped)
     if not kept:
         rep["no_trade_day"] = True
+
+    rep["funnel"] = build_funnel(rep, proposed_count, dropped, len(kept))
+    save_funnel(rep["funnel"])
+
     with open(path, "w") as f:
         json.dump(rep, f, indent=1)
     print(f"[costs] enriched {len(kept)} ideas; "
           f"cost-filtered: {dropped or 'none'}")
+
+
+GATE_LABELS = {
+    "classification": "label didn't match holding period",
+    "geometry": "target unreachable / stop inside noise",
+    "stop_cap": "stop too far away",
+    "net_rr": "reward too small vs risk after costs",
+    "net_edge": "profit too small after costs & tax",
+    "portfolio_full": "book already full",
+    "other": "other",
+}
+
+
+def gate_of(reason: str) -> str:
+    r = reason.lower()
+    if "classification:" in r:
+        return "classification"
+    if "geometry:" in r:
+        return "geometry"
+    if "> cap" in r:
+        return "stop_cap"
+    if "net r:r" in r:
+        return "net_rr"
+    if "< min" in r:
+        return "net_edge"
+    if "portfolio full" in r:
+        return "portfolio_full"
+    return "other"
+
+
+def build_funnel(rep: dict, proposed: int, dropped: list, published: int) -> dict:
+    """Where did today's ideas die? Separates 'the market offered nothing'
+    from 'my own filters removed everything' — which look identical in a
+    plain 'no setups today' message."""
+    screened = 0
+    try:
+        with open(os.path.join(OUT, "shortlist.json")) as f:
+            sl = json.load(f)
+        screened = len(sl.get("india", [])) + len(sl.get("us", []))
+    except Exception:  # noqa: BLE001
+        pass
+    regime = "UNKNOWN"
+    try:
+        with open(os.path.join(OUT, "market_context.json")) as f:
+            regime = json.load(f).get("regime_mechanical", {}).get(
+                "state", "UNKNOWN")
+    except Exception:  # noqa: BLE001
+        pass
+    by_gate: dict = {}
+    for d in dropped:
+        g = gate_of(d)
+        by_gate[g] = by_gate.get(g, 0) + 1
+    rejected = rep.get("rejected_candidates") or []
+    by_stage: dict = {}
+    for r in rejected:
+        st = (r.get("stage") or "other").lower()
+        by_stage[st] = by_stage.get(st, 0) + 1
+
+    if published > 0:
+        cause = "published"
+    elif proposed > 0:
+        cause = "filter"      # analyst found ideas, code removed them all
+    elif rejected:
+        cause = "judgment"    # analyst considered candidates, rejected all
+    else:
+        cause = "empty"       # nothing even reached consideration
+    return {
+        "date": rep.get("date"),
+        "regime": regime,
+        "screened": screened,
+        "considered": proposed + len(rejected),
+        "rejected_by_analyst": len(rejected),
+        "rejected_by_stage": by_stage,
+        "proposed": proposed,
+        "dropped_by_gate": by_gate,
+        "published": published,
+        "cause": cause,
+    }
+
+
+def save_funnel(f: dict) -> None:
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "funnel.json"), "w") as fh:
+        json.dump(f, fh, indent=1)
+    hist = os.path.join(ROOT, "data", "funnel.jsonl")
+    os.makedirs(os.path.dirname(hist), exist_ok=True)
+    lines = []
+    if os.path.exists(hist):
+        lines = [l for l in open(hist) if l.strip()
+                 and json.loads(l).get("date") != f.get("date")]
+    lines.append(json.dumps(f) + "\n")
+    with open(hist, "w") as fh:
+        fh.writelines(lines[-120:])      # keep ~6 months of trading days
 
 
 def table() -> None:

@@ -27,7 +27,11 @@ import yfinance as yf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 with open(os.path.join(ROOT, "config.yaml")) as _f:
-    MAX_HOLD_DAYS = yaml.safe_load(_f).get(
+    _C = yaml.safe_load(_f)
+EPOCH = _C.get("ruleset_version", "v1")
+MAX_OPEN = _C.get("max_open_positions", 10)
+RUNAWAY_PCT = 4.0          # cancel a PENDING call if price runs this far away
+MAX_HOLD_DAYS = _C.get(
         "max_hold_days", {"trade": 21, "invest": 365, "short": 1, "crypto": 30})
 OUT = os.path.join(ROOT, "out")
 DB = os.path.join(ROOT, "data", "calls.db")
@@ -43,7 +47,9 @@ CREATE TABLE IF NOT EXISTS calls (
   trigger_date TEXT, entry_fill REAL,
   close_date TEXT, close_price REAL,
   pct_return REAL, r_multiple REAL,
-  last_price REAL, updated TEXT, exit_reason TEXT
+  last_price REAL, updated TEXT, exit_reason TEXT,
+  ruleset_version TEXT, tracked INTEGER DEFAULT 1,
+  hold_days INTEGER
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
@@ -55,9 +61,13 @@ def db() -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     # migrate older databases in place
     cols = [c[1] for c in conn.execute("PRAGMA table_info(calls)")]
-    if "exit_reason" not in cols:
-        conn.execute("ALTER TABLE calls ADD COLUMN exit_reason TEXT")
-        conn.commit()
+    for col, ddl in (("exit_reason", "TEXT"),
+                     ("ruleset_version", "TEXT"),
+                     ("tracked", "INTEGER DEFAULT 1"),
+                     ("hold_days", "INTEGER")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {ddl}")
+    conn.commit()
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -81,8 +91,17 @@ def log_report() -> None:
         conn.execute(
             "INSERT INTO meta VALUES ('inception', ?)", (rep["date"],)
         )
+    # Only as many calls as a real 10-position book can hold get tracked in
+    # the model portfolio; the rest are logged as advisory (tracked=0) so
+    # performance is never reported on leverage you could not deploy.
+    open_tracked = conn.execute(
+        "SELECT COUNT(*) c FROM calls WHERE status IN ('PENDING','TRIGGERED')"
+        " AND COALESCE(tracked,1)=1").fetchone()["c"]
+    slots = max(0, MAX_OPEN - open_tracked)
+    ideas = sorted(rep.get("ideas", []),
+                   key=lambda x: (x.get("net_risk_reward") or 0), reverse=True)
     n = 0
-    for i in rep.get("ideas", []):
+    for rank, i in enumerate(ideas):
         dup = conn.execute(
             "SELECT 1 FROM calls WHERE ticker=? AND status IN "
             "('PENDING','TRIGGERED')",
@@ -93,8 +112,9 @@ def log_report() -> None:
         conn.execute(
             """INSERT INTO calls (pub_date, section, ticker, name, action,
                currency, entry_lo, entry_hi, stop_loss, target_1, target_2,
-               validity_days, alloc_pct, risk_tier, conviction, updated)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               validity_days, alloc_pct, risk_tier, conviction, updated,
+               ruleset_version, tracked, hold_days)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 rep["date"], i["section"], i["ticker"], i.get("name", ""),
                 i.get("action", "BUY"), i.get("currency", "INR"),
@@ -102,6 +122,7 @@ def log_report() -> None:
                 i["target_1"], i.get("target_2"), i.get("validity_days", 5),
                 i.get("alloc_pct", 5), i.get("risk_tier", "MEDIUM"),
                 i.get("conviction", "MEDIUM"), rep["date"],
+                EPOCH, 1 if rank < slots else 0, i.get("hold_days"),
             ),
         )
         n += 1
@@ -214,7 +235,9 @@ def evaluate() -> None:
                 if not close_price and trigger_date:
                     held = (day.date()
                             - dt.date.fromisoformat(trigger_date)).days
-                    if held > MAX_HOLD_DAYS.get(r["section"], 30):
+                    limit = (r["hold_days"]
+                             or MAX_HOLD_DAYS.get(r["section"], 30))
+                    if held > limit:
                         close_price = float(row["Close"])
                         won = (close_price < entry_fill if is_short
                                else close_price > entry_fill)
@@ -224,10 +247,15 @@ def evaluate() -> None:
                     close_date = day.date().isoformat()
                     break
 
-        if status == "PENDING" and (
-            today - dt.date.fromisoformat(r["pub_date"])
-        ).days > r["validity_days"]:
-            status = "EXPIRED"
+        if status == "PENDING":
+            # price ran away from the entry zone -> the setup no longer exists
+            away = ((last - r["entry_hi"]) / r["entry_hi"] * 100 if not is_short
+                    else (r["entry_lo"] - last) / r["entry_lo"] * 100)
+            if away > RUNAWAY_PCT:
+                status, exit_reason = "EXPIRED", "RANAWAY"
+            elif (today - dt.date.fromisoformat(r["pub_date"])
+                  ).days > r["validity_days"]:
+                status = "EXPIRED"
 
         if close_price and entry_fill:
             if is_short:
@@ -255,6 +283,35 @@ def evaluate() -> None:
     if stale:
         msg += f" | STALE (no price data, stops NOT checked): {', '.join(stale)}"
     print(msg)
+
+
+def repair() -> None:
+    """Backfill hold_days for legacy calls mislabelled as 'invest'.
+
+    Calls published before the classification gate could carry section
+    'invest' (365-day hold) while actually being 1-3 week swings with a
+    5-7 day entry validity. They can never time-exit, so the book cannot
+    drain. Heuristic: an 'invest' call with validity_days < 10 was a swing.
+    """
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM calls WHERE hold_days IS NULL AND status IN "
+        "('PENDING','TRIGGERED')").fetchall()
+    fixed = 0
+    for r in rows:
+        if r["section"] == "invest" and (r["validity_days"] or 15) < 10:
+            hd = MAX_HOLD_DAYS.get("trade", 21)
+            reason = "swing mislabelled as invest"
+        else:
+            hd = MAX_HOLD_DAYS.get(r["section"], 30)
+            reason = "section default"
+        conn.execute("UPDATE calls SET hold_days=? WHERE id=?", (hd, r["id"]))
+        if reason.startswith("swing"):
+            fixed += 1
+            print(f"[repair] {r['ticker']}: invest->{hd}d hold ({reason})")
+    conn.commit()
+    print(f"[repair] {len(rows)} calls given a hold window, "
+          f"{fixed} reclassified. Run 'evaluate' next to close stale ones.")
 
 
 # ---------------------------------------------------------------- export
@@ -288,4 +345,4 @@ def export_closed() -> None:
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "evaluate"
     {"log": log_report, "evaluate": evaluate, "export": export_open,
-     "export_closed": export_closed}[cmd]()
+     "export_closed": export_closed, "repair": repair}[cmd]()

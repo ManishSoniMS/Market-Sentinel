@@ -14,7 +14,7 @@ model: "claude-fable-5"   # LATEST model — full ID (the short alias
 model_fallbacks: "opus sonnet"
 
 # How many ideas per daily report (system may return fewer on weak days)
-max_ideas: 5
+max_ideas: 3            # cut: 5/day was 25/wk for a 4-position book
 min_ideas: 0            # 0 = honest no-trade days allowed
 max_crypto_ideas: 1     # hard cap, per your rule
 max_short_ideas: 2      # intraday shorts, only in bearish regimes
@@ -26,6 +26,84 @@ max_hold_days:
   invest: 365
   short: 1
   crypto: 30
+
+# Ruleset epoch. Bump this whenever rules change materially — the scorecard
+# then reports THIS epoch separately, while all-time history is preserved.
+ruleset_version: "v2.5"
+
+# Trade geometry, code-enforced (the 0W/7L fix). A target must be reachable
+# within the hold window given the stock's own volatility, and a stop must
+# sit outside daily noise.
+geometry:
+  target_max_x_expected: 0.85   # target <= 0.85 x (ATR% x sqrt(hold days))
+  stop_min_x_atr: 1.8           # stop  >= 1.8 x ATR%
+  expected_move_window_cap: 90  # cap the sqrt window (days) for invest ideas
+  min_net_rr: 1.2               # after costs and tax
+
+# ------------------------------------------------------------------
+# IPO analysis
+# ------------------------------------------------------------------
+ipo:
+  enabled: true
+  max_position_pct: 25          # one lot may not exceed this % of capital
+  assumed_capital_inr: 25000    # fallback if portfolio.json is missing
+  min_days_before_close: 1      # ignore issues closing today (no time to act)
+  analyse_sme: false            # SME lots are ~Rs 1.2L — far out of range
+  # GMP (grey market premium) is UNOFFICIAL and UNREGULATED. It is treated
+  # as one weak sentiment input, never as a price target. See the analyst
+  # prompt for the rules that govern how it may be used.
+  use_gmp_as_sentiment_only: true
+
+# ------------------------------------------------------------------
+# International diversification
+# Rates verified Oct 2026 — recheck after each Union Budget.
+# ------------------------------------------------------------------
+intl:
+  enabled: true
+  planned_allocation_pct: 15      # % of capital you'd put abroad
+  assumed_capital_inr: 25000
+  min_test_amount: 2000
+  max_acceptable_premium_pct: 2.0 # above this, an ETF is overpriced vs NAV
+  # Your LRS broker. INDmoney enrolled 2026-10-11.
+  # VERIFY these three numbers in the app's own fee schedule — competitor
+  # blogs disagree on brokerage, and the FX markup is where the real cost is.
+  broker:
+    name: "INDmoney"
+    fractional_shares: true          # removes the old effective minimum
+    min_investment_inr: 100          # fractional, so ~$1 works
+    fx_markup_pct: 1.0               # ~0.8-1.5% reported; the dominant cost
+    wire_fee_inr: 0                  # no platform remittance fee
+    brokerage_pct: 0.25              # DISPUTED: some sources say 0; verify
+    brokerage_cap_usd: 35
+    withdrawal_fee_usd: 0            # custodian wire fee may still apply
+  rates:
+    etf_expense_ratio_pct: 0.6
+    observed_etf_premium_pct: 18.0   # typical while the SEBI cap is full
+    fof_expense_ratio_pct: 1.0
+    fof_min_sip_inr: 100
+    fx_markup_pct: 0.75
+    swift_fee_inr: 1000              # legacy bank-wire path, not INDmoney
+    tcs_pct: 2.0                     # Budget 2026: flat 2% (was 20%)
+    tcs_threshold_inr: 1000000       # Rs 10 lakh/year, creditable in ITR
+    us_etf_expense_ratio_pct: 0.05
+    lrs_sensible_min_inr: 50000      # legacy wire path only
+    gift_min_inr: 430000             # ~USD 5,000
+    gift_expense_pct: 0.5
+  # Foreign-asset disclosure. Holding ANY foreign stock makes Schedule FA
+  # mandatory in your ITR; non-disclosure carries Black Money Act penalties.
+  compliance:
+    schedule_fa_required: true
+    itr_due_date: "2027-07-31"       # for FY 2026-27
+    remind_from_date: "2027-04-01"
+    lrs_annual_limit_usd: 250000
+  # ETFs to premium-check daily. nav_name must appear in AMFI's NAVAll.txt.
+  etf_watchlist:
+    - {ticker: "MON100.NS", name: "Motilal Oswal Nasdaq 100 ETF",
+       nav_name: "motilal oswal nasdaq 100 etf"}
+    - {ticker: "MAFANG.NS", name: "Mirae Asset NYSE FANG+ ETF",
+       nav_name: "mirae asset nyse fang+ etf"}
+    - {ticker: "MASPTOP50.NS", name: "Mirae Asset S&P 500 Top 50 ETF",
+       nav_name: "mirae asset s&p 500 top 50 etf"}
 
 governor_mode: "advise" # "advise": full idea cards always, with swap
                         #   suggestions when book is full (recommended)
@@ -96,9 +174,31 @@ costs:
   us:
     fx_conversion_pct: 0.75       # per conversion leg (verify your rate)
     platform_fee_pct: 0.2         # misc platform/withdrawal amortized
+  fx:
+    # Used ONLY when a live USDINR=X quote cannot be fetched. A US price is a
+    # DOLLAR price; every rupee figure (cost basis, gain, tax, wallet) depends
+    # on this, so keep it roughly current.
+    usd_inr_fallback: 89.0
+    # Indian law values foreign-share transactions at the SBI TTBR of the last
+    # day of the preceding month. The system stores the rate used on each
+    # transaction so your ITR can be reconciled; set this true once you start
+    # entering TTBR rates manually with /fx on a trade.
+    use_stored_rate: true
+  # NSE ETFs that are NOT equity-oriented (gold/silver/commodity). These
+  # attract no equity STT and are taxed differently. VERIFY current rules
+  # with your CA — commodity-fund taxation changed in recent budgets.
+  non_equity_etfs:
+    - GOLDBEES.NS
+    - SILVERBEES.NS
+    - HDFCGOLD.NS
+    - SILVERIETF.NS
+    - GOLDIETF.NS
+    - TATAGOLD.NS
   tax:                            # on GAINS, incl 4% cess
     stcg_equity_pct: 20.8         # <12m, Sec 111A
     ltcg_equity_pct: 13.0         # >12m, Sec 112A (₹1.25L/yr exempt — bonus)
     crypto_pct: 31.2              # flat 30% + cess, NO loss set-off
+    nonequity_etf_short_pct: 31.2 # <12m: taxed at YOUR slab (set to yours)
+    nonequity_etf_long_pct: 12.5  # >12m: 12.5%, no 1.25L equity exemption
     intraday_slab_pct: 31.2       # shorts = speculative income at YOUR slab
                                   # (set to your actual slab: 20.8 / 31.2)
