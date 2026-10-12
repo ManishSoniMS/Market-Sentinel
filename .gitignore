@@ -3,3 +3,6 @@
 /data
 /out
 .env
+.DS_Store
+.idea/
+__pycache__/
