@@ -79,6 +79,11 @@ def true(cond, msg=""):
         raise AssertionError(msg or "expected true")
 
 
+def dt_date(iso: str):
+    import datetime as d
+    return d.date.fromisoformat(iso)
+
+
 def raises(fn, msg=""):
     try:
         fn()
@@ -451,6 +456,54 @@ def costs_round_trip_cost_falls_as_ticket_grows():
 
 
 @test
+def costs_tax_knows_the_holding_period_differs_by_asset():
+    """Regression: a 9-month US 'invest' idea was taxed at 13% as if it were
+    Indian equity. US shares need 730 days, so the real rate is the slab —
+    about eighteen points of the gain, the difference between a publishable
+    edge and a loss."""
+    c = load("costs")
+    eq(c.long_term_threshold("RELIANCE.NS", "INR"), 365)
+    eq(c.long_term_threshold("MSFT", "USD"), 730)
+    eq(c.long_term_threshold("GOLDBEES.NS", "INR"), 730,
+       "gold ETFs are not equity-oriented: 730 days")
+
+    t = c.C["tax"]
+    eq(c.tax_pct("invest", "RELIANCE.NS", "INR", 540), t["ltcg_equity_pct"])
+    eq(c.tax_pct("invest", "RELIANCE.NS", "INR", 90), t["stcg_equity_pct"],
+       "a 3-month hold is short-term whatever the section says")
+    eq(c.tax_pct("invest", "MSFT", "USD", 270), t["intraday_slab_pct"],
+       "9 months does NOT reach long-term for a US share")
+    eq(c.tax_pct("invest", "MSFT", "USD", 900),
+       t["nonequity_etf_long_pct"], "30 months does, under Sec 112")
+    eq(c.tax_pct("invest", "GOLDBEES.NS", "INR", 365),
+       t["nonequity_etf_short_pct"], "a gold ETF at 12 months is short-term")
+    eq(c.tax_pct("trade", "RELIANCE.NS", "INR", 900), t["stcg_equity_pct"],
+       "a trade is never long-term, whatever its horizon")
+
+    # and the two engines must agree on the thresholds
+    p = load("plan")
+    eq(c.EQUITY_LT_DAYS, p.EQUITY_LT_DAYS, "costs and plan must not drift")
+    eq(c.OTHER_LT_DAYS, p.OTHER_LT_DAYS, "costs and plan must not drift")
+
+
+@test
+def costs_us_idea_is_taxed_harder_than_the_same_indian_idea():
+    """A sanity check in the direction that matters: identical geometry on a
+    US name must net LESS than on an Indian one, because of FX plus the
+    730-day rule. If this ever inverts, the US section will flood."""
+    c = load("costs")
+    ind = c.net_numbers("invest", "INR", 100.0, 112.0, 92.0, 10000, False,
+                        "RELIANCE.NS", hold_days=400)
+    us = c.net_numbers("invest", "USD", 100.0, 112.0, 92.0, 10000, False,
+                       "MSFT", hold_days=400)
+    true(us["net_target_pct"] < ind["net_target_pct"],
+         f"US net {us['net_target_pct']}% must be below India's "
+         f"{ind['net_target_pct']}% at the same geometry")
+    eq(us["long_term_threshold_days"], 730)
+    eq(ind["long_term_threshold_days"], 365)
+
+
+@test
 def costs_crypto_needs_a_wider_target_than_equity():
     c = load("costs")
     eq_tax = c.tax_pct("trade")
@@ -619,11 +672,16 @@ def lifecycle_skips_assets_with_no_fundamentals():
     os.makedirs(out_dir, exist_ok=True)
     backup = {}
     for fn, payload in (
-            ("shortlist.json", {"local": [{"ticker": "A.NS"}],
-                                "crypto": [{"ticker": "BTC-USD"}]}),
+            # These are the REAL keys screener.py writes. The first version of
+            # this test used invented names, so it passed while the code it
+            # guarded was broken — a test that asserts your own assumption
+            # instead of the actual contract is worse than no test.
+            ("shortlist.json", {"date": "2026-10-12",
+                                "india": [{"ticker": "A.NS"}],
+                                "us": [{"ticker": "MSFT"}]}),
             ("portfolio.json", {"positions": [{"ticker": "^NSEI"},
                                               {"ticker": "B.NS"}]}),
-            ("open_calls.json", [])):
+            ("open_calls.json", [{"ticker": "BTC-USD"}])):
         p = os.path.join(out_dir, fn)
         if os.path.exists(p):
             backup[p] = open(p).read()
@@ -634,10 +692,31 @@ def lifecycle_skips_assets_with_no_fundamentals():
         true("^NSEI" not in t, "an index has no income statement")
         true("A.NS" in t and "B.NS" in t,
              "shortlist AND holdings must both be dossiered")
+        true("MSFT" in t,
+             "US candidates must be dossiered too — they were silently "
+             "skipped, which is why US ideas kept being rejected for "
+             "'no lifecycle data'")
         eq(len(t), len(set(t)), "no ticker may be fetched twice")
     finally:
         for p, text in backup.items():
             open(p, "w").write(text)
+
+
+@test
+def lifecycle_reads_the_screener_real_output_keys():
+    """Guard the contract itself: if screener.py renames its sections, this
+    fails here rather than in a month of thin US research."""
+    src = open(os.path.join(SCRIPTS, "screener.py"), encoding="utf-8").read()
+    true('"india": screen(' in src and '"us": screen(' in src,
+         "screener must still write the india/us sections this expects")
+    lc = load("lifecycle")
+    # whatever the section is called, a nested ticker must be found
+    found = lc._tickers_anywhere(
+        {"date": "x", "india": [{"ticker": "A.NS"}],
+         "us": [{"ticker": "MSFT"}],
+         "someday_new_section": [{"ticker": "C.NS"}]})
+    for want in ("A.NS", "MSFT", "C.NS"):
+        true(want in found, f"{want} must be discovered regardless of key")
 
 
 @test
@@ -777,7 +856,7 @@ def advisory_failures_never_block_a_report():
     src = open(__file__, encoding="utf-8").read()
     true("return 1 if crit_failed else 0" in src,
          "the exit code must ignore advisory failures")
-    for s in ("run_daily.sh", "run_weekly.sh"):
+    for s in ("run_daily.sh", "run_weekly.sh", "run_us.sh"):
         text = open(os.path.join(SCRIPTS, s)).read()
         true("health_warnings.txt" in text,
              f"{s} must carry advisory warnings forward, not swallow them")
@@ -785,6 +864,49 @@ def advisory_failures_never_block_a_report():
                   encoding="utf-8").read()
     true("health_warning_lines" in render,
          "advisory warnings must reach the phone, not just a log file")
+
+
+@test
+def critical_tests_depend_only_on_code():
+    """The rule that stops this suite blocking reports for the wrong reason.
+
+    A CRITICAL test may read code and config — scripts/, config.yaml, the
+    suite itself — because if those are wrong the numbers are wrong. It may
+    NOT depend on a data file, on git state, on the network, or on anything
+    else about the environment: those can be missing, stale or mid-upgrade
+    without making today's arithmetic incorrect, and blocking the briefing
+    over them is a worse failure than the thing being reported.
+
+    This is enforced mechanically because I got it wrong twice: once on a
+    gitignore check, once on a holiday CSV. A rule in a comment does not
+    survive the third time.
+    """
+    import inspect
+    FORBIDDEN = (
+        ('join(ROOT, "data"', "reads a data file"),
+        ("load_holidays(", "reads a holiday CSV"),
+        ("subprocess", "shells out — git, network or environment"),
+        ("requests.", "touches the network"),
+        ("urllib", "touches the network"),
+    )
+    offenders = []
+    for name, fn in TESTS:
+        if name in ADVISORY or name == "critical_tests_depend_only_on_code":
+            continue      # advisory tests may do all of this; so may this one
+        try:
+            src = inspect.getsource(fn)
+        except OSError:
+            continue
+        # a test is allowed to NEUTRALISE a data dependency, which is what
+        # mocking load_holidays to return nothing does
+        if "mc.load_holidays = lambda" in src:
+            src = src.replace("load_holidays(", "")
+        for needle, why in FORBIDDEN:
+            if needle in src:
+                offenders.append(f"{name}: {why} ({needle})")
+    eq(offenders, [],
+       "these CRITICAL tests depend on the environment and must be marked "
+       "@advisory instead")
 
 
 @test
@@ -812,6 +934,223 @@ def health_warnings_render_without_a_file():
                 os.remove(path)
         else:
             open(path, "w").write(saved)
+
+
+# =====================================================================
+#  market_calendar.py — the US session in IST, across DST
+# =====================================================================
+@test
+def us_open_in_ist_shifts_with_american_daylight_saving():
+    """India has no DST and the US does, so the US open MOVES in IST:
+    19:00 in summer, 20:00 in winter. A fixed cron line is wrong for about
+    five months of the year."""
+    mc = load("market_calendar")
+    summer = mc.us_open_ist(dt_date("2026-10-12"))        # EDT
+    winter = mc.us_open_ist(dt_date("2026-11-02"))        # EST
+    eq(summer.strftime("%H:%M"), "19:00", "EDT open in IST")
+    eq(winter.strftime("%H:%M"), "20:00", "EST open in IST")
+    # close lands after midnight IST, i.e. the NEXT calendar day
+    close = mc.us_close_ist(dt_date("2026-10-12"))
+    eq(close.strftime("%H:%M"), "01:30")
+    true(close.date() > dt_date("2026-10-12"),
+         "the US close falls on the next IST day")
+
+
+@test
+def us_dst_rule_matches_the_tz_database():
+    """The fallback rule exists because proot images sometimes ship without
+    tzdata. If the two ever disagree, the schedule silently slips an hour."""
+    mc = load("market_calendar")
+    if mc.ny_tz() is None:
+        return                                   # nothing to compare against
+    import datetime as d
+    day = dt_date("2026-01-01")
+    checked = 0
+    while day < dt_date("2027-12-31"):
+        offset = d.datetime.combine(day, d.time(12), mc.ny_tz()).utcoffset()
+        tz_says_dst = offset == d.timedelta(hours=-4)
+        eq(mc._us_is_dst(day), tz_says_dst, f"DST mismatch on {day}")
+        checked += 1
+        day += d.timedelta(days=11)
+    true(checked > 50, "the comparison must actually cover the period")
+
+
+@test
+def us_gate_lets_exactly_one_cron_slot_through():
+    """Cron fires 17:30 and 18:30 IST; only the slot that is really ~90 min
+    before the open may proceed, so the schedule self-corrects on the DST
+    changeover with no edit."""
+    mc = load("market_calendar")
+    import datetime as d
+
+    def at(day, hhmm):
+        return d.datetime.combine(dt_date(day), d.time.fromisoformat(hhmm),
+                                  mc.IST)
+
+    # a summer trading day: the 17:30 slot runs, the 18:30 slot stands down
+    ok_a, _ = mc.us_gate_decision(at("2026-10-12", "17:30"))
+    ok_b, _ = mc.us_gate_decision(at("2026-10-12", "18:30"))
+    true(ok_a and not ok_b, "summer: only the 17:30 slot may run")
+
+    # a winter trading day: the other way round
+    ok_a, _ = mc.us_gate_decision(at("2026-11-02", "17:30"))
+    ok_b, _ = mc.us_gate_decision(at("2026-11-02", "18:30"))
+    true(ok_b and not ok_a, "winter: only the 18:30 slot may run")
+
+    # never two runs on the same day, whichever season
+    for day in ("2026-10-12", "2026-11-02", "2027-03-15", "2027-01-05"):
+        fired = sum(1 for t in ("17:30", "18:30")
+                    if mc.us_gate_decision(at(day, t))[0])
+        eq(fired, 1, f"exactly one slot must fire on {day}")
+
+
+@test
+def us_gate_respects_weekends_and_us_holidays():
+    mc = load("market_calendar")
+    import datetime as d
+
+    def at(day, hhmm="18:30"):
+        return d.datetime.combine(dt_date(day), d.time.fromisoformat(hhmm),
+                                  mc.IST)
+    for closed, why in (("2026-10-10", "Saturday"), ("2026-10-11", "Sunday"),
+                        ("2026-11-26", "Thanksgiving"),
+                        ("2026-12-25", "Christmas")):
+        ok, reason = mc.us_gate_decision(at(closed))
+        true(not ok, f"must not run on {why}")
+        true("closed" in reason.lower(), f"reason must say why ({why})")
+    # an early close is still a trading day — the pre-open run applies.
+    # Computed from the rule, so this holds with no data files present.
+    s = mc.us_session(dt_date("2026-11-27"))
+    true(s["trading_day"], "day after Thanksgiving is a trading day")
+    true(s["early_close"], "...but a 13:00 ET short session")
+
+
+@test
+def us_calendar_is_computed_not_looked_up():
+    """The NYSE calendar follows rules, so it is derived in code. A missing,
+    stale or un-upgraded CSV must never change whether a run happens — that
+    exact dependency blocked a report once already."""
+    mc = load("market_calendar")
+    real = mc.load_holidays
+    try:
+        mc.load_holidays = lambda name: set()        # pretend no data files
+        h26 = mc.nyse_holidays(2026)
+        eq(len(h26), 10, "NYSE closes ten full days a year")
+        for iso, name in (("2026-01-01", "New Year's Day"),
+                          ("2026-04-03", "Good Friday"),
+                          ("2026-11-26", "Thanksgiving"),
+                          ("2026-12-25", "Christmas")):
+            true(dt_date(iso) in h26, f"{name} must be computed")
+        # weekend shifting: Jul 4 2026 is a Saturday -> observed Friday Jul 3
+        true(dt_date("2026-07-03") in h26,
+             "a Saturday holiday moves to the Friday")
+        # and the gate still refuses to run, with no CSV anywhere
+        import datetime as d
+        ok, why = mc.us_gate_decision(
+            d.datetime.combine(dt_date("2026-11-26"), d.time(18, 30), mc.IST))
+        true(not ok and "closed" in why.lower(),
+             "Thanksgiving must be caught by the computed calendar alone")
+        s = mc.us_session(dt_date("2026-11-27"))
+        true(s["early_close"], "early closes are computed too")
+    finally:
+        mc.load_holidays = real
+
+
+@advisory
+def holiday_csv_overrides_look_sane_if_present():
+    """The CSVs are now an optional ADDITION for unscheduled closures only.
+    Advisory, because the computed calendar is what the run depends on."""
+    mc = load("market_calendar")
+    nse = mc.load_holidays("nse_holidays.csv")
+    true(len(nse) >= 10,
+         f"NSE holidays cannot be computed from rules and must be "
+         f"maintained — found only {len(nse)}. Verify against the NSE "
+         f"circular each January.")
+    hol = mc.load_holidays("us_holidays.csv")
+    if hol:
+        computed = {d.isoformat() for d in mc.nyse_holidays(2026)}
+        extra = {x for x in hol if x.startswith("2026")} - computed
+        true(not extra,
+             f"us_holidays.csv adds dates the rules do not predict: "
+             f"{sorted(extra)} — correct if these are unscheduled closures, "
+             f"otherwise remove them")
+
+
+@test
+def india_and_us_have_separate_regimes():
+    """The bug this fixes: ONE regime computed from NIFTY gated every market,
+    so a falling Indian index silently blocked every US idea — destroying
+    the diversification the LRS account exists to provide."""
+    src = open(os.path.join(SCRIPTS, "screener.py"), encoding="utf-8").read()
+    true('"regimes": regimes' in src,
+         "market_context must carry a per-market regimes block")
+    true('"^GSPC": ("us"' in src,
+         "the US regime must be derived from the S&P 500, not NIFTY")
+    true('"^NSEI": ("india"' in src, "the India regime comes from NIFTY")
+    true('"regime_mechanical": regime' in src,
+         "the old single regime stays for backward compatibility")
+    prompt = open(os.path.join(SCRIPTS, "analyst_prompt_daily.md"),
+                  encoding="utf-8").read()
+    true("regimes.india" in prompt and "regimes.us" in prompt,
+         "the daily prompt must gate each market on its own regime")
+    true("NEVER block a US idea because India is bearish" in prompt,
+         "the cross-market rule must be stated explicitly")
+
+
+@test
+def us_run_is_wired_end_to_end():
+    """A second scheduled run has many moving parts; check they all exist."""
+    true(os.path.exists(os.path.join(SCRIPTS, "analyst_prompt_us.md")),
+         "the US prompt must exist")
+    sh = open(os.path.join(SCRIPTS, "run_us.sh")).read()
+    for must, why in (
+            ("market_calendar.py us_gate", "the slot gate must run first"),
+            ("analyst_prompt_us.md", "it must use the US prompt"),
+            ("report_us.json", "it must write a separate report file"),
+            ("screener.py --force", "it must rescan: morning US rows are stale"),
+            ("send_telegram.py us", "it must send through the US renderer"),
+            (".venv/bin/activate", "cron has no shell profile")):
+        true(must in sh, f"run_us.sh: {why}")
+    # the US report must never be overwritten by the India run, or vice versa
+    daily_sh = open(os.path.join(SCRIPTS, "run_daily.sh")).read()
+    true("report_us.json" not in daily_sh,
+         "the India run must not touch the US report")
+    prompt = open(os.path.join(SCRIPTS, "analyst_prompt_us.md"),
+                  encoding="utf-8").read()
+    true("out/report_us.json" in prompt,
+         "the US prompt must name its own output file")
+    for must in ("730", "Schedule FA", "long-only", "regimes.us"):
+        true(must in prompt, f"the US prompt must cover {must}")
+    t = load("send_telegram")
+    true(hasattr(t, "us_daily"), "the US renderer must exist")
+    true('"us", "us_daily"' in open(
+        os.path.join(SCRIPTS, "send_telegram.py"), encoding="utf-8").read(),
+        "the 'us' CLI mode must be dispatched")
+
+
+@test
+def enrichers_accept_an_alternate_report_file():
+    """The US run reuses the same cost/tax/tracker code on a different file.
+    If --report is ignored, it would silently enrich the morning report
+    instead — and publish the India numbers in the US message."""
+    for mod in ("costs", "plan", "tracker"):
+        m = load(mod)
+        true(hasattr(m, "report_path"), f"{mod} must support --report")
+        saved = list(sys.argv)
+        try:
+            sys.argv = [mod, "enrich", "--report", "report_us.json"]
+            true(m.report_path().endswith("report_us.json"),
+                 f"{mod} must honour --report")
+            sys.argv = [mod, "enrich"]
+            true(m.report_path().endswith("report.json"),
+                 f"{mod} must default to report.json")
+            # a path must never escape the out/ directory
+            sys.argv = [mod, "enrich", "--report", "../../etc/passwd"]
+            true("etc" not in m.report_path() or
+                 m.report_path().startswith(m.OUT),
+                 f"{mod} must not follow a path outside out/")
+        finally:
+            sys.argv = saved
 
 
 @test
@@ -935,9 +1274,22 @@ def api_key_is_never_set_by_our_own_code():
 
 
 @test
+def cron_installs_both_us_slots():
+    """Both DST slots must be installed, because the gate — not cron — picks
+    which one runs. Installing only one breaks for five months a year."""
+    sh = open(os.path.join(ROOT, "cron", "setup_cron.sh")).read()
+    true("30 17 * * 1-5" in sh and "30 18 * * 1-5" in sh,
+         "both 17:30 and 18:30 IST slots must be scheduled")
+    true(sh.count("run_us.sh") >= 2, "both slots must call run_us.sh")
+    true("15 7  * * 1-5" in sh or "15 7 * * 1-5" in sh,
+         "the India 07:15 run must still be scheduled")
+    true("run_weekly.sh" in sh, "the Sunday review must still be scheduled")
+
+
+@test
 def run_scripts_activate_their_virtualenv():
     """Regression: cron does not source .bashrc, so every run failed."""
-    for s in ("run_daily.sh", "run_weekly.sh"):
+    for s in ("run_daily.sh", "run_weekly.sh", "run_us.sh"):
         text = open(os.path.join(SCRIPTS, s)).read()
         true(".venv/bin/activate" in text,
              f"{s} must activate its venv — cron has no shell profile")

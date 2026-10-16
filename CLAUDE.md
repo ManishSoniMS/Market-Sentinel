@@ -3,8 +3,12 @@
 You are invoked headlessly by cron inside this repo. Your entire job per
 invocation is defined by ONE prompt file:
 
-- Daily run  -> scripts/analyst_prompt_daily.md  -> write out/report.json
-  (plus out/ipo_analysis.json when a mainboard IPO is live)
+- India run  -> scripts/analyst_prompt_daily.md  -> write out/report.json
+  (plus out/ipo_analysis.json when a mainboard IPO is live). Fires 07:15 IST.
+- US run     -> scripts/analyst_prompt_us.md     -> write out/report_us.json
+  Fires ~90 min before the NYSE bell (17:30 IST in summer, 18:30 in winter;
+  the calendar gate picks the slot). US AND US-LISTED ONLY — no Indian
+  equities, no crypto; the India run owns those.
 - Sunday run -> scripts/analyst_prompt_weekly.md -> write out/week_ahead.json
   and update data/lessons.md (post-mortem lessons, max 10 active)
 
@@ -28,6 +32,12 @@ Rules that always apply:
 - US positions make Schedule FA disclosure mandatory in the user's ITR.
   Never imply a foreign holding is invisible to tax authorities.
 - When conviction is absent, a no-trade day is the correct output.
+- REGIME GATES ARE PER MARKET. market_context.json carries `regimes` with a
+  separate state for india (NIFTY) and us (S&P 500). Gate an idea on ITS OWN
+  market. Never block a US idea because India is bearish — that destroys the
+  diversification the LRS account exists to provide.
+- Holding periods differ: Indian listed equity 365 days, foreign shares and
+  non-equity (gold/silver) ETFs 730 days. A 9-month US hold is SHORT-term.
 - Verify claims with WebSearch; label rumours as rumours; prefer primary
   sources (exchange filings, company releases) over aggregator chatter.
 - IPO grey market premium (GMP) is unofficial and often manipulated: report

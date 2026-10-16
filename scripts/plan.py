@@ -713,11 +713,27 @@ def show_taxbook(fy: str | None = None) -> None:
     print("=" * 64)
 
 
+def report_path(default: str = "report.json") -> str:
+    """Which report file to operate on.
+
+    The India pre-open run writes out/report.json; the US pre-open run writes
+    out/report_us.json. Everything downstream is identical, so the filename
+    is a CLI argument rather than a second copy of the code.
+    """
+    argv = sys.argv
+    if "--report" in argv:
+        i = argv.index("--report")
+        if i + 1 < len(argv):
+            name = os.path.basename(argv[i + 1])
+            return os.path.join(OUT, name)
+    return os.path.join(OUT, default)
+
+
 def enrich_report() -> None:
     """Attach a rupee-exact deployment block to every idea in today's report."""
-    path = os.path.join(OUT, "report.json")
+    path = report_path()
     if not os.path.exists(path):
-        print("[plan] no report.json")
+        print(f"[plan] no {os.path.basename(path)}")
         return
     with open(path) as f:
         rep = json.load(f)

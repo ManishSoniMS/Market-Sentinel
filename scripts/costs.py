@@ -188,21 +188,56 @@ def geometry_verdict(idea: dict, entry: float, atr_pct: float | None) -> str:
     return ""
 
 
-def tax_pct(section: str, ticker: str = "") -> float:
-    """Applicable tax on GAINS by idea type (incl. 4% cess)."""
-    t = C["tax"]
+EQUITY_LT_DAYS = 365        # Indian listed equity, Sec 112A
+OTHER_LT_DAYS = 730         # foreign shares and non-equity ETFs, Sec 112
+
+
+def long_term_threshold(ticker: str = "", currency: str = "INR") -> int:
+    """Days to long-term status. NOT the same for every asset."""
     if ticker.upper() in NON_EQUITY_ETFS:
-        # gold/silver ETFs: not equity-oriented, different regime
-        return (t.get("nonequity_etf_long_pct", 12.5) if section == "invest"
-                else t.get("nonequity_etf_short_pct", 31.2))
+        return OTHER_LT_DAYS
+    if (currency or "INR").upper() == "USD":
+        return OTHER_LT_DAYS
+    return EQUITY_LT_DAYS
+
+
+def tax_pct(section: str, ticker: str = "", currency: str = "INR",
+            hold_days: int | None = None) -> float:
+    """Applicable tax on GAINS by idea type (incl. 4% cess).
+
+    The holding period that earns the long-term rate is NOT 12 months for
+    everything: foreign shares and non-equity ETFs need 730 days, Indian
+    listed equity needs 365. Treating a 9-month US "invest" idea as
+    long-term understated its tax by roughly eighteen points of the gain,
+    which is the difference between a publishable edge and a loss.
+    """
+    t = C["tax"]
+    threshold = long_term_threshold(ticker, currency)
     if section == "crypto":
         return t["crypto_pct"]                   # 30% flat + cess, no set-off
     if section == "short":
         return t["intraday_slab_pct"]            # speculative income @ slab
-    if section == "trade":
-        return t["stcg_equity_pct"]              # <12m: 20% + cess
-    return t["ltcg_equity_pct"]                  # invest >12m: 12.5% + cess
-    # (LTCG ₹1.25L annual exemption not modeled per-trade — conservative)
+
+    # Does the stated horizon actually reach long-term for THIS asset?
+    if section == "invest":
+        if hold_days is None:
+            is_long = threshold <= EQUITY_LT_DAYS   # unknown: assume 12m+
+        else:
+            is_long = hold_days >= threshold
+    else:
+        is_long = False                           # a trade never is
+
+    if ticker.upper() in NON_EQUITY_ETFS:
+        return (t.get("nonequity_etf_long_pct", 12.5) if is_long
+                else t.get("nonequity_etf_short_pct", 31.2))
+    if (currency or "INR").upper() == "USD":
+        # Foreign shares: Sec 112 long-term (no Sec 112A allowance), or the
+        # user's slab when short-term.
+        return (t.get("nonequity_etf_long_pct", 12.5) if is_long
+                else t.get("intraday_slab_pct", 31.2))
+    return (t["ltcg_equity_pct"] if is_long else t["stcg_equity_pct"])
+    # (the ₹1.25L Sec 112A allowance is applied by plan.py against the real
+    #  realised book — it cannot be modelled honestly per-idea)
 
 
 def cost_pct(section: str, ticket_inr: float) -> float:
@@ -217,7 +252,7 @@ def cost_pct(section: str, ticket_inr: float) -> float:
 
 def net_numbers(section: str, currency: str, entry: float, target: float,
                 stop: float, ticket_inr: float, is_short: bool,
-                ticker: str = "") -> dict:
+                ticker: str = "", hold_days: int | None = None) -> dict:
     sec = "us" if currency == "USD" and section != "crypto" else section
     costs = cost_pct(sec, ticket_inr)
     if ticker.upper() in NON_EQUITY_ETFS:
@@ -229,7 +264,8 @@ def net_numbers(section: str, currency: str, entry: float, target: float,
         gross = (target / entry - 1) * 100
         gross_loss = (entry - stop) / entry * 100
     pre_tax = gross - costs
-    tax = tax_pct(section, ticker) if pre_tax > 0 else 0.0
+    tax = (tax_pct(section, ticker, currency, hold_days)
+           if pre_tax > 0 else 0.0)
     net = pre_tax * (1 - tax / 100) if pre_tax > 0 else pre_tax
     net_loss = gross_loss + costs                # charges hurt both ways
 
@@ -244,6 +280,7 @@ def net_numbers(section: str, currency: str, entry: float, target: float,
         "net_target_pct": round(net, 2),
         "net_loss_at_stop_pct": round(-net_loss, 2),
         "tax_rate_applied_pct": tax,
+        "long_term_threshold_days": long_term_threshold(ticker, currency),
         "money": {
             "put_in_inr": round(ticket_inr),
             "total_charges_inr": round(charges_inr),
@@ -254,13 +291,29 @@ def net_numbers(section: str, currency: str, entry: float, target: float,
     }
 
 
+def report_path(default: str = "report.json") -> str:
+    """Which report file to operate on.
+
+    The India pre-open run writes out/report.json; the US pre-open run writes
+    out/report_us.json. Everything downstream is identical, so the filename
+    is a CLI argument rather than a second copy of the code.
+    """
+    argv = sys.argv
+    if "--report" in argv:
+        i = argv.index("--report")
+        if i + 1 < len(argv):
+            name = os.path.basename(argv[i + 1])
+            return os.path.join(OUT, name)
+    return os.path.join(OUT, default)
+
+
 # ----------------------------------------------------------------- enrich
 STOP_CAPS = {"trade": 8.0, "invest": 12.0, "short": 3.0, "crypto": 10.0}
 MAX_RISK_BUDGET = 120.0        # alloc_pct x stop_dist_pct ceiling (~1.2%)
 
 
 def enrich() -> None:
-    path = os.path.join(OUT, "report.json")
+    path = report_path()
     with open(path) as f:
         rep = json.load(f)
 
@@ -281,9 +334,11 @@ def enrich() -> None:
         # conservative fill: worst end of the zone for the direction
         entry = i["entry_zone"][0] if is_short else i["entry_zone"][1]
         ticket = max(i.get("min_amount_inr", 0), C["assumed_ticket_inr"])
+        stated_days = horizon_days(i.get("horizon", ""))
         nn = net_numbers(i["section"], i.get("currency", "INR"),
                          entry, i["target_1"], i["stop_loss"],
-                         ticket, is_short, i.get("ticker", ""))
+                         ticket, is_short, i.get("ticker", ""),
+                         hold_days=stated_days)
         i.update(nn)
         if is_short:
             i["validity_days"] = 0               # intraday only, always

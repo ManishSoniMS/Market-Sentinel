@@ -190,6 +190,12 @@ def indices_snapshot() -> list[dict]:
     }
     out = []
     regime = {"state": "UNKNOWN", "detail": ""}
+    # One regime per market. A falling NIFTY says nothing about whether to
+    # buy a US stock, and using it to block US ideas defeats the entire
+    # purpose of diversifying away from India — which is why the India bear
+    # tape was silently suppressing every US candidate.
+    regimes = {}
+    REGIME_OF = {"^NSEI": ("india", "NIFTY"), "^GSPC": ("us", "S&P 500")}
     try:
         data = yf.download(
             list(symbols), period="6mo", interval="1d",
@@ -206,24 +212,35 @@ def indices_snapshot() -> list[dict]:
                         "chg_1w_pct": round(float(c.iloc[-1] / c.iloc[-6] - 1) * 100, 2),
                     }
                 )
-                if s == "^NSEI" and len(c) > 55:
+                if s in REGIME_OF and len(c) > 55:
+                    market, name = REGIME_OF[s]
                     sma50 = c.rolling(50).mean()
                     above = float(c.iloc[-1]) > float(sma50.iloc[-1])
                     rising = float(sma50.iloc[-1]) > float(sma50.iloc[-6])
                     if above and rising:
-                        regime = {"state": "BULLISH",
-                                  "detail": "NIFTY above rising 50DMA"}
+                        r = {"state": "BULLISH",
+                             "detail": f"{name} above rising 50DMA"}
                     elif not above and not rising:
-                        regime = {"state": "BEARISH",
-                                  "detail": "NIFTY below falling 50DMA"}
+                        r = {"state": "BEARISH",
+                             "detail": f"{name} below falling 50DMA"}
                     else:
-                        regime = {"state": "NEUTRAL",
-                                  "detail": "NIFTY/50DMA mixed"}
+                        r = {"state": "NEUTRAL",
+                             "detail": f"{name}/50DMA mixed"}
+                    r["index"] = name
+                    r["pct_from_50dma"] = round(
+                        (float(c.iloc[-1]) / float(sma50.iloc[-1]) - 1) * 100, 2)
+                    regimes[market] = r
+                    if market == "india":
+                        regime = dict(r)      # back-compat: the India regime
             except Exception:  # noqa: BLE001
                 continue
     except Exception as e:  # noqa: BLE001
         print(f"[context] indices failed: {e}")
-    return out, regime
+    for m in ("india", "us"):
+        regimes.setdefault(m, {"state": "UNKNOWN", "detail": "no data"})
+    regimes["crypto"] = {"state": "UNKNOWN",
+                         "detail": "crypto regime is judged on BTC in context"}
+    return out, regime, regimes
 
 
 def commodities_snapshot() -> list[dict]:
@@ -348,7 +365,7 @@ if __name__ == "__main__":
                   f"— skipping rescan (use --force to rescan)")
             sys.exit(0)
 
-    indices, regime = indices_snapshot()
+    indices, regime, regimes = indices_snapshot()
     heads = news_headlines()
     context = {
         "date": today,
@@ -356,7 +373,8 @@ if __name__ == "__main__":
             "headline_count": len(heads),
             "news_blind": len(heads) == 0,
         },
-        "regime_mechanical": regime,
+        "regime_mechanical": regime,        # India — kept for back-compat
+        "regimes": regimes,                 # per market: india / us / crypto
         "indices": indices,
         "commodities": commodities_snapshot(),
         "crypto": crypto_snapshot(),
@@ -366,6 +384,8 @@ if __name__ == "__main__":
         json.dump(context, f, indent=1)
     print(f"[context] indices={len(context['indices'])} "
           f"crypto={len(context['crypto'])} headlines={len(context['headlines'])}")
+    print(f"[context] regimes: " + " | ".join(
+        f"{m}={r.get('state')}" for m, r in regimes.items()))
 
     shortlist = {
         "date": today,

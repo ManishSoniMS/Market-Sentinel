@@ -511,6 +511,97 @@ def daily() -> None:
 
 
 
+def us_daily() -> None:
+    """The US pre-open briefing, ~90 minutes before the NYSE bell.
+
+    Kept separate from daily() because the two runs answer different
+    questions at different times of day, and mixing them is how US names
+    ended up judged on an eleven-hour-old Indian morning tape.
+    """
+    path = os.path.join(OUT, "report_us.json")
+    if not os.path.exists(path):
+        print("[telegram] no report_us.json — nothing to send")
+        sys.exit(1)
+    with open(path) as f:
+        rep = json.load(f)
+
+    sess = {}
+    try:
+        with open(os.path.join(OUT, "market_status.json")) as f:
+            sess = (json.load(f).get("us_session") or {})
+    except Exception:  # noqa: BLE001
+        pass
+
+    when = ""
+    if sess.get("open_ist"):
+        mins = sess.get("minutes_to_open")
+        when = f" — opens {sess['open_ist']} IST"
+        if isinstance(mins, int) and 0 < mins < 600:
+            when += f", in {mins} min"
+    head = [f"🗽 <b>US PRE-OPEN — {esc(rep.get('date', ''))}</b>{esc(when)}"]
+    if sess.get("early_close"):
+        head.append("⏱ <i>Early close today (13:00 ET) — short session, "
+                    "thinner afternoon liquidity.</i>")
+    head += health_warning_lines()
+    head.append(f"\n🌐 <b>US tape:</b> {esc(rep.get('us_regime', ''))}")
+    if rep.get("macro_today"):
+        head.append(f"📅 <b>Today:</b> {esc(rep['macro_today'])}")
+    if rep.get("india_regime_note"):
+        head.append(f"🇮🇳 <i>{esc(rep['india_regime_note'])}</i>")
+
+    for a in rep.get("exit_alerts", []):
+        head.append(f"\n🚨 <b>EXIT ALERT — {esc(a['ticker'])}</b>: "
+                    f"{esc(a.get('reason', ''))}")
+
+    hr = rep.get("holdings_review") or []
+    if hr:
+        V = {"HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪"}
+        head.append("\n💼 <b>YOUR US HOLDINGS</b>")
+        for h in hr:
+            line = (f"{V.get(h.get('verdict'), '•')} <b>{esc(h['ticker'])}</b> "
+                    f"{esc(h.get('verdict', ''))} — {esc(h.get('reason', ''))}")
+            if h.get("tax_note"):
+                line += f" 🧾 {esc(h['tax_note'])}"
+            head.append(line)
+            if h.get("thesis_still_intact"):
+                head.append(f"│ <i>{esc(h['thesis_still_intact'])}</i>")
+
+    ideas = rep.get("ideas") or []
+    if not ideas:
+        STAGE = {"regime": "US trend", "lesson": "learned lesson",
+                 "sector_cap": "sector full", "catalyst": "waiting on event",
+                 "valuation": "too expensive", "geometry": "no sane levels",
+                 "news": "news risk", "fx_cost": "edge too thin after FX",
+                 "other": "other"}
+        head.append("\n🔍 <b>WHY NO US IDEAS TONIGHT</b>")
+        for r in (rep.get("rejected_candidates") or [])[:5]:
+            head.append(
+                f"├ ✋ {esc(r.get('ticker', ''))} — "
+                f"{STAGE.get((r.get('stage') or '').lower(), r.get('stage', ''))}"
+                f": {esc(r.get('reason', ''))}")
+        head.append("\n🧘 <b>No US setup worth the FX round trip tonight.</b> "
+                    "A 2% cost floor means staying out is often correct.")
+
+    body = [fmt_idea(i, n + 1) for n, i in enumerate(ideas)]
+    tail = fmt_intl_block()
+    tail += fmt_compliance_block()
+    if rep.get("watchlist"):
+        tail.append("\n👀 <b>US watchlist:</b>")
+        tail += [f" • {esc(w['ticker'])} — {esc(w.get('note', ''))}"
+                 for w in rep["watchlist"][:5]]
+    tail.append("\n<i>US orders execute on INDmoney (LRS). Foreign holdings "
+                "require Schedule FA disclosure in your ITR. Long-term needs "
+                "730 days, and the ₹1.25L equity allowance does not apply.</i>")
+    tail.append("<i>Research automation, not SEBI-registered advice. "
+                "Final decision &amp; execution are yours.</i>")
+
+    if not send("\n".join(head + body + tail)):
+        print("[telegram] ❌ US REPORT WAS NOT DELIVERED (see API error "
+              "above). Run: python3 scripts/send_telegram.py test")
+        sys.exit(1)
+    print("[telegram] US pre-open sent ✅")
+
+
 def fmt_intl_block() -> list:
     """Global diversification section for the weekly review."""
     path = os.path.join(OUT, "intl.json")
@@ -1078,6 +1169,8 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
     if mode == "daily":
         daily()
+    elif mode in ("us", "us_daily"):
+        us_daily()
     elif mode == "weekly":
         weekly()
     elif mode == "test":

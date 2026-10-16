@@ -79,10 +79,26 @@ def yahoo_symbol(ticker: str, section: str) -> str:
 
 
 # ------------------------------------------------------------------ log
+def report_path(default: str = "report.json") -> str:
+    """Which report file to operate on.
+
+    The India pre-open run writes out/report.json; the US pre-open run writes
+    out/report_us.json. Everything downstream is identical, so the filename
+    is a CLI argument rather than a second copy of the code.
+    """
+    argv = sys.argv
+    if "--report" in argv:
+        i = argv.index("--report")
+        if i + 1 < len(argv):
+            name = os.path.basename(argv[i + 1])
+            return os.path.join(OUT, name)
+    return os.path.join(OUT, default)
+
+
 def log_report() -> None:
-    path = os.path.join(OUT, "report.json")
+    path = report_path()
     if not os.path.exists(path):
-        print("[tracker] no report.json; nothing to log")
+        print(f"[tracker] no {os.path.basename(path)}; nothing to log")
         return
     with open(path) as f:
         rep = json.load(f)

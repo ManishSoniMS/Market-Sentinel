@@ -508,25 +508,39 @@ def _load(path):
         return None
 
 
+def _tickers_anywhere(obj, depth: int = 0) -> list[str]:
+    """Pull every ticker out of a JSON document, whatever it is shaped like.
+
+    This is deliberately structure-agnostic. The first version of this file
+    looked for hard-coded section names ("local", "global") that the screener
+    does not use — it writes "india" and "us" — so the dossier silently
+    covered NOTHING from the shortlist, and the analyst kept reporting "no
+    lifecycle data" for exactly the candidates it was built to research.
+    A key name is a contract between two files, and this one broke quietly.
+    """
+    found: list[str] = []
+    if depth > 4:
+        return found
+    if isinstance(obj, dict):
+        tk = obj.get("ticker") or obj.get("symbol")
+        if isinstance(tk, str) and tk.strip():
+            found.append(tk.strip())
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                found += _tickers_anywhere(v, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            found += _tickers_anywhere(v, depth + 1)
+    return found
+
+
 def targets() -> list[str]:
     """Every asset the analyst will have to form a view on today."""
     t: list[str] = []
-    sl = _load("shortlist.json") or {}
-    if isinstance(sl, dict):
-        for key in ("local", "global", "commodities", "crypto", "candidates"):
-            for c in sl.get(key) or []:
-                if isinstance(c, dict) and c.get("ticker"):
-                    t.append(c["ticker"])
-    elif isinstance(sl, list):
-        t += [c.get("ticker") for c in sl if isinstance(c, dict)]
-
-    pf = _load("portfolio.json") or {}
-    for p in (pf.get("positions") or []):
-        if p.get("ticker"):
-            t.append(p["ticker"])
-    for c in (_load("open_calls.json") or []):
-        if isinstance(c, dict) and c.get("ticker"):
-            t.append(c["ticker"])
+    for fn in ("shortlist.json", "portfolio.json", "open_calls.json"):
+        doc = _load(fn)
+        if doc is not None:
+            t += _tickers_anywhere(doc)
 
     seen, uniq = set(), []
     for x in t:

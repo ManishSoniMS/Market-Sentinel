@@ -1,0 +1,240 @@
+[← Back to README](../README.md)
+
+# Indian market run
+
+The 07:15 IST job. NSE opens at 09:15, so the briefing lands roughly 75
+minutes before the bell.
+
+```bash
+bash scripts/run_daily.sh            # the scheduled behaviour
+bash scripts/run_daily.sh --force    # ignore the market calendar (testing)
+```
+
+---
+
+## Test run, step by step
+
+Run it with `--force` the first time so a weekend or holiday does not stop
+it. Expect 10–20 minutes on phone hardware, 3–5 on a laptop.
+
+```bash
+cd ~/market-sentinel
+bash scripts/run_daily.sh --force
+```
+
+### What you should see, in order
+
+**1. The calendar check**
+
+```
+[calendar] {'date': '2026-10-14', 'nse_open_today': True, ...}
+```
+
+Without `--force`, a weekend or NSE holiday exits cleanly here with
+`NSE closed today — skipping run.` That is success, not failure.
+
+**2. The self-test (~2 seconds)**
+
+```
+63/63 passed
+```
+
+If a **critical** test fails the run stops and nothing is published — the
+arithmetic is wrong, so a report would be worse than no report. If an
+**advisory** test warns, the run continues and the warning is carried into
+your Telegram message under 🔧 SYSTEM HEALTH.
+
+**3. The Claude preflight**
+
+A one-token call that proves the CLI is installed and logged in. If this
+fails you are almost certainly not logged in on this machine: run `claude`
+and choose "Log in with Claude account".
+
+**4. Portfolio intake and context**
+
+```
+[portfolio] polled 0 new messages
+[risk] analysed 5 positions
+[intl] 4 routes compared
+[calendar] IPO feed: 2 live
+```
+
+**5. Tracker evaluation** — yesterday's open calls judged against real
+prices, before any new ideas are generated:
+
+```
+[tracker] evaluate: 8 open, 1 target hit, 0 stopped, 2 time-exited
+[tracker] exported 8 open calls
+```
+
+**6. The screen (the slow part)**
+
+```
+[news] "NSE OR Nifty stocks when:1d" - Google N: http 200, 15 entries -> 15 used
+[context] indices=6 crypto=6 headlines=60
+[context] regimes: india=BEARISH | us=NEUTRAL | crypto=UNKNOWN
+[screen:IN] scanned=444 shortlisted=30
+[screen:US] scanned=460 shortlisted=20
+```
+
+Two things to check here. **`headlines=0` means the sentiment layer is
+blind** — the report will say so and drop conviction a notch, but it is worth
+investigating. And the per-market regimes are listed separately on purpose:
+India is judged on NIFTY, the US on the S&P 500.
+
+Yahoo will complain about a few delisted tickers (`BAGMANE.NS`,
+`DUMMYHEG.NS`). Harmless noise from a stale universe file; see
+[Operations](operations.md#noisy-but-harmless).
+
+**7. The lifecycle dossiers**
+
+```
+[lifecycle] 42 assets (18 fresh, 24 cached), 2 failed
+```
+
+Cached for about 20 hours, since fundamentals move on quarters.
+
+**8. Claude's research** — several minutes, silent. Then:
+
+```
+[claude] trying model: ...
+[claude] success with model: ...
+```
+
+**9. The gates**
+
+```
+[costs] enriched 2 ideas; cost-filtered: ['TATASTEEL.NS (geometry: target 11.2% > reachable 7.9%)']
+[plan] deployment math added to 2 idea(s); wallet INR 25,790.05
+[tracker] logged 2 calls
+```
+
+Ideas dying here is the system working. The report explains each drop.
+
+**10. Delivery**
+
+```
+[telegram] daily sent ✅
+```
+
+Anything else — including silence — means the message did not arrive. See
+[Operations → Telegram](operations.md#the-run-says-done-but-no-message-arrived).
+
+---
+
+## What the India run actually does
+
+Everything in the pipeline except the US-specific prompt. Specifically:
+
+| Stage | Script | Output |
+|---|---|---|
+| Calendar gate | `market_calendar.py gate` | exits 3 if NSE is closed |
+| Self-test | `tests/run_tests.py` | blocks on critical failure |
+| Command intake | `portfolio.py poll` | reads your `/buy`, `/sell`, `/wallet` messages |
+| Holdings export | `portfolio.py export` | `out/portfolio.json` |
+| Risk X-ray | `risk.py analyse` | `out/risk.json` |
+| FA snapshot | `compliance.py snapshot` | daily peak-value record |
+| IPO calendar | `ipo.py calendar` | `out/ipo_raw.json` |
+| Route costs | `intl.py analyse` | `out/intl.json` |
+| Call evaluation | `tracker.py evaluate` | grades yesterday's calls |
+| Quant screen | `screener.py` | `out/shortlist.json`, `out/market_context.json` |
+| Fundamentals | `lifecycle.py build` | `out/lifecycle.json` |
+| Research | `claude -p` + `analyst_prompt_daily.md` | `out/report.json` |
+| Gates + net figures | `costs.py enrich` | drops unsound ideas |
+| Deployment maths | `plan.py enrich` | the 💸 block |
+| Record | `tracker.py log` | so it can be graded later |
+| Send | `send_telegram.py daily` | your phone |
+| Backup | `sync.sh push` | only if everything above succeeded |
+
+---
+
+## What the India run may recommend
+
+- **Indian equities**, NSE/BSE listed only, executed on Groww.
+- **Gold and silver exposure** via NSE-listed ETFs (GOLDBEES, SILVERBEES,
+  TATAGOLD and similar). These are *not* equity-oriented, so they need 730
+  days for long-term and get no ₹1.25 lakh allowance.
+- **One crypto major** at most (BTC/ETH/SOL class), flagged `off_groww`
+  because you execute it on a separate exchange.
+- **Intraday shorts**, at most two, and only in a confirmed bearish Indian
+  regime. Retail cash-market shorts in India must be squared off the same
+  day, so these always carry the 15:20 IST deadline and `risk_tier: HIGH`.
+- **IPO analysis** whenever a mainboard issue is open or opens within three
+  days.
+
+Hard exclusions, enforced in the prompt: no F&O, no leverage, no penny stocks
+(under ₹50), no MCX instruments, no multi-day equity shorts.
+
+Commodities in the context file — crude, gas, copper, gold, silver — are
+treated as **macro drivers** to justify equity ideas (crude down → OMC and
+aviation margin tailwind), never as directly tradeable instruments.
+
+---
+
+## Daily operation
+
+Once scheduled there is nothing to do. The message arrives around 08:00 IST.
+
+Three things worth doing when it lands:
+
+1. **Read the funnel on no-trade days.** It is the most informative part of a
+   quiet report: 50 screened → 5 considered → 0 published, with a named reason
+   for each rejection. That distinguishes a quiet market from an
+   over-restrictive ruleset.
+2. **Register anything you actually execute**, same day, over Telegram:
+   `/buy RELIANCE 12 1418 invest`. Without this the scorecard grades its own
+   calls while your real P&L diverges silently.
+3. **Act on exit alerts first.** Pruning is cheaper than adding.
+
+Full reading guide: **[Reading the reports](reports.md)**.
+
+---
+
+## Weekend and holiday behaviour
+
+Without `--force`, the run checks the NSE calendar and exits cleanly on
+weekends and holidays. No message is sent, which is correct — a trade
+recommendation on a closed market is noise.
+
+Holiday list: `data/nse_holidays.csv`, one `YYYY-MM-DD` per line. **Verify it
+each January** against the official NSE circular — Indian holidays follow no
+derivable rule, so this file genuinely has to be maintained. The self-test
+warns (advisory) if the list looks too short.
+
+(US holidays are different: those *are* rule-based, so they are computed in
+code. See [US market run](run-us.md#the-nyse-calendar-computes-itself).)
+
+---
+
+## The weekly review
+
+```bash
+bash scripts/run_weekly.sh
+```
+
+Safe on **any** day at **any** time — it always covers the trailing seven
+days. And if a Sunday is ever missed (phone off, you forgot), the next daily
+run detects it via `data/.last_weekly` and runs the weekly automatically.
+
+The Sunday job adds: the scorecard against NIFTY 50 / S&P 500 / BTC, a
+post-mortem that rewrites `data/lessons.md`, the week-ahead calendar, the
+attribution analysis, and one rotating **deep dive** on a single holding.
+
+---
+
+## Troubleshooting this run
+
+| Symptom | Cause and fix |
+|---|---|
+| Stops at the self-test | A critical test failed. Run `python3 tests/run_tests.py` and read it. The arithmetic is wrong; do not trust any report until green. |
+| `claude CLI cannot run at all` | Not logged in on this machine. Run `claude`, choose "Log in with Claude account". |
+| `headlines=0` | RSS feeds blocked or offline. Report will say `news_blind`. Check connectivity; feeds are listed in `config.yaml`. |
+| `claude analysis failed on all models` | Usage limit, or the model wrote invalid JSON. Check `out/run_<date>.log` for the raw output. |
+| Run says done, no message | `python3 scripts/send_telegram.py test`, then `resend`. See [Operations](operations.md#the-run-says-done-but-no-message-arrived). |
+| Works on Mac, fails on phone | Almost always raw Termux instead of Ubuntu. `proot-distro login ubuntu` first. |
+
+Everything else: **[Operations and troubleshooting](operations.md)**.
+
+---
+
+[← Back to README](../README.md) · [US market run →](run-us.md)

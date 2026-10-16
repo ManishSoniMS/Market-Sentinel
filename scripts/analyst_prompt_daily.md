@@ -309,9 +309,24 @@ If no mainboard IPO is live or opening within 3 days, write {"ipos": []}.
     than an equity trade for the same net result — demand wider targets.
   * Swing targets under ~3% gross are usually cost-fodder; don't publish them.
 - QUALITY RULES (born from how signal systems fail):
-  * REGIME GATE: if regime_mechanical.state == "BEARISH", publish NO new
-    swing longs — only invest-section accumulation (wider zones, smaller
-    alloc), defensive ETF rotations, intraday shorts, and exit alerts.
+  * REGIME GATE — PER MARKET, NOT GLOBAL. market_context.json carries
+    `regimes` with a separate state for `india` (from NIFTY) and `us` (from
+    the S&P 500). Apply the gate of the market the IDEA belongs to:
+      - An Indian equity or NSE ETF idea is gated by regimes.india.
+      - A US equity or ETF idea is gated by regimes.us.
+      - A crypto idea is gated by the BTC picture in market_context, not by
+        either index.
+    If that market's state == "BEARISH", publish no new swing longs IN THAT
+    MARKET — only invest-section accumulation (wider zones, smaller alloc),
+    defensive rotations, and exit alerts.
+    NEVER block a US idea because India is bearish, or an Indian idea
+    because the US is bearish. The whole point of holding both is that they
+    do not fall together; a cross-market block destroys the diversification
+    it is supposed to protect. If `regimes` is missing (older context file),
+    fall back to regime_mechanical for Indian ideas and treat the US as
+    NEUTRAL unless the S&P data in `indices` clearly says otherwise.
+    State each market's regime explicitly in the "regime" summary, e.g.
+    "India BEARISH (NIFTY −4% below 50DMA); US NEUTRAL (S&P +1% above)".
   * ATR STOPS: stop distance from entry must be >= 1.5x the candidate's
     atr_pct (in shortlist.json). Tighter stops convert noise into losses.
     Copy the candidate's atr_pct into the idea's "atr_pct" field.
