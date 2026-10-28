@@ -5,15 +5,15 @@
 About 90 minutes end to end, done once. Work through the parts in order —
 each one assumes the previous worked.
 
-| Part | What | Time |
-|---|---|---|
-| [1](#part-1--prepare-the-phone) | Prepare the Android phone | 30 min |
+| Part                                             | What                          | Time      |
+|--------------------------------------------------|-------------------------------|-----------|
+| [1](#part-1--prepare-the-phone)                  | Prepare the Android phone     | 30 min    |
 | [2](#part-2--linux-environment-with-claude-code) | Linux container + Claude Code | 30–45 min |
-| [3](#part-3--install-the-pipeline) | Install the pipeline | 10 min |
-| [4](#part-4--telegram-bot) | Telegram bot | 10 min |
-| [5](#part-5--first-test-run) | First test run | 15 min |
-| [6](#part-6--schedule-it) | Schedule it | 10 min |
-| [7](#part-7--encrypted-state-backup) | Encrypted state backup | 10 min |
+| [3](#part-3--install-the-pipeline)               | Install the pipeline          | 10 min    |
+| [4](#part-4--telegram-bot)                       | Telegram bot                  | 10 min    |
+| [5](#part-5--first-test-run)                     | First test run                | 15 min    |
+| [6](#part-6--schedule-it)                        | Schedule it                   | 10 min    |
+| [7](#part-7--encrypted-state-backup)             | Encrypted state backup        | 10 min    |
 
 Running on a Mac or Linux laptop instead? Skip Parts 1 and 6, and read
 [Operations](operations.md#running-on-a-laptop-as-a-reader-device) for the
@@ -169,7 +169,7 @@ This names the exact fault if it fails, rather than failing silently.
 Run these in order and read the output of each.
 
 ```bash
-python3 tests/run_tests.py     # 1. ~2 seconds. Expect "63/63 passed".
+python3 tests/run_tests.py     # 1. ~2 seconds. Expect "83/83 passed".
 bash scripts/doctor.sh         # 2. every requirement, with exact fixes
 python3 scripts/screener.py    # 3. ~5–10 min on the phone
 python3 scripts/tracker.py export

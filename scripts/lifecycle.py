@@ -534,16 +534,9 @@ def _tickers_anywhere(obj, depth: int = 0) -> list[str]:
     return found
 
 
-def targets() -> list[str]:
-    """Every asset the analyst will have to form a view on today."""
-    t: list[str] = []
-    for fn in ("shortlist.json", "portfolio.json", "open_calls.json"):
-        doc = _load(fn)
-        if doc is not None:
-            t += _tickers_anywhere(doc)
-
+def _clean(tickers: list[str]) -> list[str]:
     seen, uniq = set(), []
-    for x in t:
+    for x in tickers:
         if not x or x in seen:
             continue
         # crypto and indices have no income statement; skip the fundamentals
@@ -554,8 +547,47 @@ def targets() -> list[str]:
     return uniq
 
 
-def build(limit: int = 40) -> dict:
-    tickers = targets()[:limit]
+def holdings() -> list[str]:
+    """Tickers the owner actually holds, from portfolio.json positions."""
+    doc = _load("portfolio.json") or {}
+    return [p.get("ticker") for p in (doc.get("positions") or [])
+            if isinstance(p, dict) and p.get("ticker")]
+
+
+def must_have() -> list[str]:
+    """Real money first: holdings, then calls already published."""
+    t: list[str] = []
+    for fn in ("portfolio.json", "open_calls.json"):
+        doc = _load(fn)
+        if doc is not None:
+            t += _tickers_anywhere(doc)
+    return _clean(t)
+
+
+def targets() -> list[str]:
+    """Every asset the analyst will have to form a view on today.
+
+    Order is priority: holdings, open calls, then screener candidates. This
+    used to scan shortlist.json FIRST; it holds ~50 names, so `build(limit)`
+    truncated every holding away and the Sunday review of a 28.6% position
+    had no dossier and no valuation against its own history.
+    """
+    t = list(must_have())
+    doc = _load("shortlist.json")
+    if doc is not None:
+        t += _tickers_anywhere(doc)
+    return _clean(t)
+
+
+def select(limit: int) -> list[str]:
+    """Never truncate the money: `limit` only budgets the shortlist names."""
+    musts = must_have()
+    rest = [x for x in targets() if x not in set(musts)]
+    return musts + rest[:max(0, limit - len(musts))]
+
+
+def build(limit: int = 60) -> dict:
+    tickers = select(limit)
     cache = {}
     if os.path.exists(CACHE):
         age_h = (dt.datetime.now().timestamp()
@@ -592,15 +624,41 @@ def build(limit: int = 40) -> dict:
     for a in assets.values():
         s, pe = a.get("sector"), (a.get("present") or {}).get("pe")
         med = sector_pe.get(s)
+        if not med and a.get("present") is not None:
+            # say WHY, so "not available" never arrives unexplained
+            a["present"]["sector_pe_median"] = None
+            a["present"]["sector_pe_note"] = (
+                f"only {len(buckets.get(s, []))} priced names in {s} "
+                f"— median needs 3" if s else "sector unknown")
         if med and pe:
             a["present"]["sector_pe_median"] = med
             a["present"]["vs_sector"] = (
                 "premium to sector" if pe > med * 1.15 else
                 "discount to sector" if pe < med * 0.85 else "in line")
 
+    # Coverage gap, loud: a holding with no dossier is the one the owner
+    # most needs the analyst to see properly.
+    skipped = {x for x in holdings() if x.endswith("-USD") or x.startswith("^")}
+    failed_why = {f.split(":")[0]: f for f in failed}
+    uncovered = {}
+    for tk in dict.fromkeys(holdings()):
+        if tk in assets:
+            continue
+        if tk in skipped:
+            why = "classified as having no fundamentals (crypto/index)"
+        elif tk in failed_why:
+            why = f"fetch failed ({failed_why[tk].split(': ', 1)[-1]})"
+        elif tk not in tickers:
+            why = "truncated by limit"
+        else:
+            why = "no dossier produced"
+        uncovered[tk] = why
+        print(f"[lifecycle] WARN: no dossier for holding {tk} ({why})")
+
     doc = {
         "as_of": dt.datetime.now().isoformat(timespec="seconds"),
         "asset_count": len(assets),
+        "uncovered_holdings": uncovered,
         "fresh": fresh, "from_cache": cached, "failed": failed,
         "sector_pe_median": sector_pe,
         "assets": assets,

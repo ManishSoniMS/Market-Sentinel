@@ -170,36 +170,25 @@ money on a correct thesis.
 
 ---
 
+## 5. Entry timing — **DONE (v3.8)**, measurement pending
+
+**Baseline (ruleset v2.5, 88 calls):** 69.3% closed red on day one (chance
+~50%), average MAE -11.66%, 75% came within 75% of their stop.
+
+Implemented option 1 (patient entries) with the 0.5 x ATR placement of
+option 3: a long's entry zone top must sit at least `0.5 x atr_pct` below
+price (`geometry.patient_entry_*` in config, `patient_entry_verdict` in
+`costs.py`), shorts mirror. Ruleset bumped to **v2.6**. Judge it by
+`entry_timing.by_epoch` in `out/attribution.json` / the weekly 🔬 block:
+v2.6 day-one redness vs the v2.5 figures above, once v2.6 has 20+ measured
+calls. The expected cost is more PENDING -> EXPIRED calls (visible as
+"Expired untriggered"); `validity_days` and `RUNAWAY_PCT` were deliberately
+not touched. Option 2 (confirmation bar) is left unimplemented so the result
+stays attributable; it is the next lever if v2.6 does not move the number.
+
+---
+
 # Still open — ranked
-
-## 5. Entry timing (the biggest remaining money leak)
-
-Diagnosed, not fixed, because it changes what the system recommends and that
-is your call:
-
-> **69.3% of calls closed red on day one** across 88 calls (chance ≈ 50%).
-> Average worst drawdown −11.66%. **75% came within 75% of their stop.**
-
-This is not thesis quality. A coin flip would do better on day one. It says
-entries are triggering into the wrong part of the move — buying strength that
-immediately mean-reverts.
-
-Three candidate fixes, cheapest first:
-
-1. **Patient entries.** Require the entry zone to sit *below* the current
-   price for longs (buy the pullback, not the print). Mechanical, testable,
-   and the 69.3% figure predicts it helps. Costs you some ideas that never
-   fill — which the funnel will show honestly.
-2. **Confirmation bar.** No entry on day one of a signal; require the second
-   day to hold the level. Halves the whipsaw rate in most published research
-   on retail momentum, at the cost of a slightly worse average price.
-3. **Volatility-timed entries.** Use the ATR to place the zone at
-   `price − 0.5 × ATR` and let it fill or expire.
-
-My recommendation: **(1) plus (3)**, then measure for four weeks against the
-MAE statistic already being tracked. Say the word and I will implement it
-behind a config flag with a ruleset epoch bump, so the before/after is
-measurable rather than a matter of opinion.
 
 ## 6. State integrity — the split-brain risk
 

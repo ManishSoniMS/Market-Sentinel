@@ -13,7 +13,11 @@ quantitative shortlist, and market context are provided in the input files.
 - out/open_calls.json     : currently open/pending calls from previous days
 - out/market_status.json  : which markets are open today
 - out/ipo_raw.json        : best-effort IPO feed (often empty — use WebSearch)
-- out/intl.json           : global-exposure route costs + live ETF premiums
+- out/intl.json           : global-exposure route costs + live ETF premiums.
+                            If a ticker's premium is UNKNOWN, treat that
+                            ticker as UNAVAILABLE today (code drops it) and
+                            list it in "rejected_candidates" with stage
+                            "other". Never recommend one above the cap.
 - out/portfolio.json      : THE USER'S REAL HOLDINGS (may be empty). These
                             are actual rupees at risk — they outrank your
                             new ideas in importance.
@@ -24,6 +28,13 @@ quantitative shortlist, and market context are provided in the input files.
                             history, valuation vs the asset's OWN history,
                             balance-sheet health, durability score and flags.
                             USE THESE NUMBERS. Do not recompute or guess them.
+                            `uncovered_holdings` lists holdings with NO
+                            dossier and why: "fetch failed" or "truncated"
+                            means we failed to get the data (say so in
+                            `data_gap`); "no fundamentals" means the asset
+                            has none (index/commodity ETF, crypto). Never
+                            confuse the two. `sector_pe_note` explains a
+                            null `sector_pe_median`.
 - data/lessons.md         : lessons learned from past wins/losses (if it
                             exists, READ IT and obey every active lesson)
 
@@ -106,6 +117,15 @@ Rules:
   Name the dominant factor and the worst stress scenario.
 - Flag concentration: any single position >25% of portfolio value, or one
   sector dominating, is a risk to state plainly.
+- LISTING-DAY DECISION: a position with purpose "ipo" and
+  ipo_listing_window=true (within 10 trading days of the buy) is NOT a
+  concentration breach. The owner chose to size it from a separate IPO
+  budget. Give a listing-day decision instead: SELL ON LISTING / HOLD /
+  PARTIAL, with the reason, the net-of-tax figure copied from
+  ipo_if_sold_now.net_to_wallet_inr (STCG rate in stcg_rate_pct; never
+  compute it yourself), and the concentration fact (weight_pct) stated once.
+  After ipo_listing_window turns false it is an ordinary holding and the
+  normal 25% cap rules apply.
 - If a holding's thesis is broken (fresh negative news, breakdown below
   support), say EXIT clearly with the reason — do not soften it.
 - Compare against your own open calls: if the user holds something you have
@@ -228,10 +248,13 @@ VERDICT — choose one, and justify it on fundamentals and valuation FIRST:
    AVOID               - overpriced, weak business, or structural red flags
 Then state the ONE fact that would change your verdict.
 
-Python computes the affordability, allotment-probability, tax and
-expected-value maths afterwards, so do NOT estimate those yourself. Report
-lot_size and the price band accurately; everything downstream depends on
-them being right.
+Affordability is decided by Python against the owner's separate IPO budget
+(ipo.max_application_inr in config), not by a percentage of the trading
+portfolio, and Python also computes allotment probability, tax and expected
+value. Do NOT estimate any of those yourself, and do not tell the owner an
+issue must fit within 25% of capital. Report lot_size and the price band
+accurately, because the lot cost, the verdict and the amount blocked all
+come from them.
 
 Write your IPO findings to out/ipo_analysis.json (Write tool) in this shape:
 {
@@ -330,6 +353,16 @@ If no mainboard IPO is live or opening within 3 days, write {"ipos": []}.
   * ATR STOPS: stop distance from entry must be >= 1.5x the candidate's
     atr_pct (in shortlist.json). Tighter stops convert noise into losses.
     Copy the candidate's atr_pct into the idea's "atr_pct" field.
+  * PATIENT ENTRY (code enforces this): for a BUY, the TOP of entry_zone must
+    sit at least 0.5 x atr_pct BELOW current_price (on a 2% ATR name, a 1%
+    pullback). Why: 69.3% of past calls closed red on day one (chance is
+    ~50%) because zones sat at or above the price and filled into strength
+    that mean-reverted, so buying the current print has been systematically
+    wrong. An idea that never fills is an ACCEPTABLE outcome: never widen the
+    zone upward to guarantee a fill, expiring unfilled is cheaper than filling
+    badly. delta_to_entry_pct will therefore normally be NEGATIVE for longs;
+    a positive value means the zone is wrong. Shorts mirror it: the BOTTOM of
+    the zone must sit at least 0.5 x atr_pct ABOVE current_price.
   * EARNINGS BLACKOUT: no new trade entries within 3 days of that stock's
     earnings date unless the thesis IS the earnings event (say so in the
     thesis and set risk_tier HIGH).

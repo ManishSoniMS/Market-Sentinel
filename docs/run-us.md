@@ -14,10 +14,10 @@ bash scripts/run_us.sh --force    # run now, ignoring the clock and calendar
 
 ## When it runs
 
-| US season | NYSE open (IST) | NYSE close (IST) | Slot that runs |
-|---|---|---|---|
-| **EDT** — mid-Mar to end Oct | 19:00 | 01:30 next day | **17:30 IST** |
-| **EST** — Nov to mid-Mar | 20:00 | 02:30 next day | **18:30 IST** |
+| US season                    | NYSE open (IST) | NYSE close (IST) | Slot that runs |
+|------------------------------|-----------------|------------------|----------------|
+| **EDT** — mid-Mar to end Oct | 19:00           | 01:30 next day   | **17:30 IST**  |
+| **EST** — Nov to mid-Mar     | 20:00           | 02:30 next day   | **18:30 IST**  |
 
 Next changeovers: **1 Nov 2026** and **14 Mar 2027**. You do not have to do
 anything on those dates.
@@ -164,16 +164,16 @@ the bell, so it is never confused with the morning briefing.
 
 It is deliberately stricter, because the costs are higher.
 
-| | India | US |
-|---|---|---|
-| Max ideas | 3 | **2** |
-| Minimum net gross target | 3% | **~5%** |
-| Direction | long + intraday shorts | **long only** |
-| Round-trip cost floor | ~0.5–1.3% | **~2% on FX alone** |
-| Long-term after | 365 days | **730 days** |
-| ₹1.25 lakh allowance | yes | **no** (Sec 112, not 112A) |
-| Annual ITR disclosure | normal | **Schedule FA mandatory** |
-| Lot size | whole shares | fractional, any rupee amount |
+|                          | India                  | US                           |
+|--------------------------|------------------------|------------------------------|
+| Max ideas                | 3                      | **2**                        |
+| Minimum net gross target | 3%                     | **~5%**                      |
+| Direction                | long + intraday shorts | **long only**                |
+| Round-trip cost floor    | ~0.5–1.3%              | **~2% on FX alone**          |
+| Long-term after          | 365 days               | **730 days**                 |
+| ₹1.25 lakh allowance     | yes                    | **no** (Sec 112, not 112A)   |
+| Annual ITR disclosure    | normal                 | **Schedule FA mandatory**    |
+| Lot size                 | whole shares           | fractional, any rupee amount |
 
 **Long only** because INDmoney US is a cash account: no shorts, no options,
 no leveraged or inverse ETFs (SQQQ, TQQQ and similar are blocked by name).
@@ -255,14 +255,14 @@ Worth ten minutes in the app.
 
 ## Troubleshooting
 
-| Symptom | Cause and fix |
-|---|---|
-| Exits immediately, no message | Normal. The gate said wrong slot, weekend, or US holiday. `python3 scripts/market_calendar.py us_gate` prints the reason. |
-| `tzdata present: false` | The timezone database is missing. The built-in DST rule is used, tested and correct — but install it: `apt install -y tzdata`. |
-| Ran at the wrong hour | Check both cron slots are installed. `crontab -l | grep run_us` should show two lines, 17:30 and 18:30. |
-| No US ideas, ever | Likely correct — see above. Check the `WHY NO US IDEAS TONIGHT` block for the named reason per candidate. |
-| US ideas rejected for "no lifecycle data" | `lifecycle.py build` failed or was skipped. Run `python3 scripts/lifecycle.py show` to see coverage. |
-| Report overwrote the India one | Should be impossible: separate report files and a test asserting the India run never touches `report_us.json`. File a bug. |
+| Symptom                                   | Cause and fix                                                                                                                  |
+|-------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------|
+| Exits immediately, no message             | Normal. The gate said wrong slot, weekend, or US holiday. `python3 scripts/market_calendar.py us_gate` prints the reason.      |
+| `tzdata present: false`                   | The timezone database is missing. The built-in DST rule is used, tested and correct — but install it: `apt install -y tzdata`. |
+| Ran at the wrong hour                     | Check both cron slots are installed. `crontab -l                                                                               | grep run_us` should show two lines, 17:30 and 18:30. |
+| No US ideas, ever                         | Likely correct — see above. Check the `WHY NO US IDEAS TONIGHT` block for the named reason per candidate.                      |
+| US ideas rejected for "no lifecycle data" | `lifecycle.py build` failed or was skipped. Run `python3 scripts/lifecycle.py show` to see coverage.                           |
+| Report overwrote the India one            | Should be impossible: separate report files and a test asserting the India run never touches `report_us.json`. File a bug.     |
 
 ---
 

@@ -26,11 +26,11 @@ both the daily and weekly jobs and writes `out/intl.json`.
 
 **The answer changes with the amount**, because some routes carry flat costs:
 
-| Amount | Fund of funds | India-listed ETF | Direct US (LRS) |
-|---|---|---|---|
-| ₹3,900 | 1.0% | 18.7% | 26.4% |
-| ₹50,000 | 1.0% | 18.7% | 2.8% |
-| ₹5,00,000 | 1.0% | 18.6% | 1.0% |
+| Amount    | Fund of funds | India-listed ETF | Direct US (LRS) |
+|-----------|---------------|------------------|-----------------|
+| ₹3,900    | 1.0%          | 18.7%            | 26.4%           |
+| ₹50,000   | 1.0%          | 18.7%            | 2.8%            |
+| ₹5,00,000 | 1.0%          | 18.6%            | 1.0%            |
 
 A ₹1,000 wire fee is 26% of ₹3,900 and 0.2% of ₹5,00,000. GIFT City funds
 need about ₹4.3 lakh (USD 5,000) minimum, so below that they are not an
@@ -68,8 +68,13 @@ So the module:
 
 - fetches official NAVs from **AMFI's daily file**
 - compares them against live market prices
-- **forbids the analyst** from recommending any India-listed international
-  ETF trading above the configured premium cap
+- **enforces the cap in code** (`intl_etf_premium_verdict` in `costs.py`,
+  v3.9): an idea on a watchlist ETF is dropped when its premium is above
+  `max_acceptable_premium_pct` **or cannot be measured**. Unknown fails
+  closed (`intl.block_unknown_premium: true`), so an unmatched NAV can never
+  again let a 15-60% premium through. The funnel names it as
+  `ETF premium unverified or above cap`. Each row in `out/intl.json` carries
+  `nav_source`: `amfi`, `fetch_failed` or `name_unmatched`.
 - flags a **buy window** in the daily report when a premium does normalise:
 
 ```
@@ -85,14 +90,14 @@ or direct US, not to pay the premium.
 
 Verified October 2026. **Recheck after each Budget.**
 
-| | International fund (FoF) | Direct foreign shares |
-|---|---|---|
-| Long-term after | 24 months | 24 months |
-| Long-term rate | 12.5% | 12.5% (Sec 112) |
-| Short-term rate | Your slab | Your slab |
-| ₹1.25L allowance | No | No |
-| Schedule FA disclosure | **Not required** | **Required every year** |
-| US estate tax exposure | No | **Above $60,000 of US assets** |
+|                        | International fund (FoF) | Direct foreign shares          |
+|------------------------|--------------------------|--------------------------------|
+| Long-term after        | 24 months                | 24 months                      |
+| Long-term rate         | 12.5%                    | 12.5% (Sec 112)                |
+| Short-term rate        | Your slab                | Your slab                      |
+| ₹1.25L allowance       | No                       | No                             |
+| Schedule FA disclosure | **Not required**         | **Required every year**        |
+| US estate tax exposure | No                       | **Above $60,000 of US assets** |
 
 Two things to take from this table.
 

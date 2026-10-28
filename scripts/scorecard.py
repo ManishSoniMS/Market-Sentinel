@@ -235,7 +235,7 @@ def main() -> None:
                             (p.get("market_value") or p["invested"])
                             - p["invested"]
                             for p in sp if p.get("purpose") == pur), 2)
-                        for pur in ("trade", "invest", "crypto")
+                        for pur in ("trade", "invest", "crypto", "ipo")
                         if any(p.get("purpose") == pur for p in sp)
                     },
                 }

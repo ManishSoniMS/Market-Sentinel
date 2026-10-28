@@ -27,7 +27,16 @@ in the morning report.
                             valuation vs the asset's OWN median, balance
                             sheet, durability score and flags). USE these
                             numbers; never recompute or estimate them.
-- out/intl.json           : route costs and India-listed ETF premiums
+                            `uncovered_holdings` lists holdings with NO
+                            dossier and why: "fetch failed"/"truncated" =
+                            we failed to get the data (say so in `data_gap`);
+                            "no fundamentals" = the asset has none. Never
+                            confuse the two. `sector_pe_note` explains a
+                            null `sector_pe_median`.
+- out/intl.json           : route costs and India-listed ETF premiums. If a
+                            ticker's premium is UNKNOWN, treat that ticker as
+                            UNAVAILABLE today (code drops it) and list it in
+                            "rejected_candidates" with stage "other".
 - out/portfolio.json      : THE USER'S REAL HOLDINGS — actual rupees at risk
 - out/risk.json           : factor exposures, correlations, stress tests
 - data/lessons.md         : active lessons — obey every one
@@ -124,6 +133,16 @@ conviction one notch, and do not invent fundamentals.
   noise. US stops get gapped overnight far more often than Indian ones — if
   the name routinely gaps through a sane stop, that is a reason to drop it,
   not to widen the stop past the cap.
+- PATIENT ENTRY (code enforces this): for a BUY, the TOP of `entry_zone` must
+  sit at least `0.5 x atr_pct` BELOW `current_price`. 69.3% of past calls
+  closed red on day one (chance is ~50%) because zones sat at or above the
+  price and filled into strength that mean-reverted, so buying the current
+  print has been systematically wrong. An unfilled idea is an ACCEPTABLE
+  outcome: never widen the zone upward to guarantee a fill. Expiring unfilled
+  is cheaper than filling badly. `delta_to_entry_pct` will therefore normally
+  be NEGATIVE for longs; a positive value means the zone is wrong. Shorts
+  mirror it: the BOTTOM of the zone must sit at least `0.5 x atr_pct` ABOVE
+  `current_price`.
 - Stop distance caps: trade <= 8% from entry, invest <= 12%.
 - `alloc_pct x stop_distance_pct <= 120` (max ~1.2% of capital at risk).
 - Allocation caps: trades <= 10% each, investments <= 15% each.

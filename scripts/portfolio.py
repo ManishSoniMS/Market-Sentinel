@@ -16,15 +16,18 @@ Design notes
 
 Telegram commands
 -----------------
-  /buy  TICKER QTY PRICE [trade|invest|crypto] [YYYY-MM-DD]
+  /buy  TICKER QTY PRICE [trade|invest|crypto|ipo] [YYYY-MM-DD]
   /sell TICKER QTY PRICE [YYYY-MM-DD]
   /holdings                  current positions + P&L
   /list [n]                  recent transactions with IDs
-  /delete ID                 remove a transaction (fix a mistake)
-  /undo                      remove the most recent transaction
+  /delete ID [confirm]       void an entry (soft delete, two steps)
+  /undo                      void the most recent trade and its cash row
+  /restore ID                un-void; IDs are T12 trade, C5 cash, I3 IPO
+  /ipo [applied NAME AMT | released NAME | allotted NAME QTY PRICE]
   /help
 """
 import datetime as dt
+import html
 import json
 import os
 import re
@@ -78,10 +81,32 @@ def _plan():
     return _PLAN_MOD
 
 
+_IPO_MOD = None
+
+
+def _ipo():
+    """Load scripts/ipo.py once per process (open-application bookkeeping)."""
+    global _IPO_MOD
+    if _IPO_MOD is None:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "ipo", os.path.join(ROOT, "scripts", "ipo.py"))
+        mod = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _IPO_MOD = mod
+    return _IPO_MOD
+
+
 MIGRATIONS = [
     # (table, column, definition) — additive only, so an existing database
     # upgrades in place without touching a single stored row.
     ("txns", "fx_rate", "REAL"),
+    # Soft delete + trade<->cash link. cash_txns is created by plan.py, so a
+    # column is only added once its table exists (plan.ensure_columns covers
+    # the other order).
+    ("txns", "voided_at", "TEXT"),
+    ("cash_txns", "voided_at", "TEXT"),
+    ("cash_txns", "txn_id", "INTEGER"),
 ]
 
 
@@ -91,7 +116,7 @@ def db() -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     for table, col, decl in MIGRATIONS:
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-        if col not in have:
+        if have and col not in have:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
             conn.commit()
     conn.row_factory = sqlite3.Row
@@ -194,29 +219,204 @@ def set_meta(key: str, value: str) -> None:
     conn.commit()
 
 
-HELP = (
-    "<b>Portfolio commands</b>\n"
-    "<code>/buy TICKER QTY PRICE [trade|invest|crypto] [YYYY-MM-DD]</code>\n"
-    "  e.g. <code>/buy RELIANCE 12 1418 invest</code>\n"
-    "<code>/sell TICKER QTY PRICE [YYYY-MM-DD]</code>\n"
-    "  e.g. <code>/sell RELIANCE 12 1495</code>\n"
-    "<code>/holdings</code> — positions, P&amp;L, tax timing\n"
-    "<code>/list [n]</code> — recent transactions with IDs\n"
-    "<code>/wallet</code> — cash balance + tax position this FY\n"
-    "<code>/deposit 25000</code> · <code>/withdraw 5000</code> — set cash\n"
-    "<code>/alias TICKER YAHOOSYM</code> — fix a broken price feed\n"
-    "<code>/price TICKER VALUE</code> — manual price if no feed exists\n"
-    "<code>/fx</code> · <code>/fx 88.50</code> — USD/INR used for US trades\n"
-    "<code>/delete ID</code> — remove a transaction\n"
-    "<code>/undo</code> — remove the last transaction\n\n"
-    "Back-dating works: add the date to register older buys.\n"
-    "Purpose defaults to <i>trade</i>; use <i>invest</i> for long-term."
-)
+# ---------------------------------------------------------------- registry
+# ONE list drives /help, /help <command>, the Telegram "/" menu and the
+# drift test. HELP used to be a hand-written string and had already fallen
+# behind the real command set; a command that is not here fails a test.
+GROUPS = ["Trades", "Cash & wallet", "IPO", "Prices", "Corrections", "Help"]
+
+COMMANDS = [
+    dict(command="buy", group="Trades",
+         args="TICKER QTY PRICE [trade|invest|crypto|ipo] [YYYY-MM-DD]",
+         summary="Register a purchase",
+         detail="Books the trade and mirrors the cash (fees included) into "
+                "the wallet. Purpose defaults to trade; invest changes the "
+                "hold window and tax timing; add a date to back-date.",
+         example="/buy RELIANCE 12 1418 invest"),
+    dict(command="sell", group="Trades",
+         args="TICKER QTY PRICE [YYYY-MM-DD]",
+         summary="Register a sale (FIFO matched)",
+         detail="Matches the oldest lots first, shows realised P&L and the "
+                "short/long-term split, and credits the wallet net of fees.",
+         example="/sell RELIANCE 12 1495"),
+    dict(command="holdings", aliases=["portfolio"], group="Trades",
+         args="", summary="Positions, P&L, tax timing",
+         detail="Derived from the ledger with FIFO lots. Voided trades are "
+                "excluded.",
+         example="/holdings"),
+    dict(command="wallet", aliases=["cash"], group="Cash & wallet",
+         args="", summary="Cash balance and this FY's tax position",
+         detail="Balances per currency plus the estimated tax so far and the "
+                "Sec 112A allowance left.",
+         example="/wallet"),
+    dict(command="deposit", group="Cash & wallet", args="AMOUNT [usd]",
+         summary="Add cash to the wallet",
+         detail="Sets or tops up the balance the affordability checks use. "
+                "A mistaken deposit is fixed with /delete C<id>.",
+         example="/deposit 25000"),
+    dict(command="withdraw", group="Cash & wallet", args="AMOUNT [usd]",
+         summary="Record a withdrawal",
+         detail="Reduces the wallet. Reverse a mistake with /delete C<id>.",
+         example="/withdraw 5000"),
+    dict(command="fx", group="Cash & wallet", args="[RATE|off]",
+         summary="USD/INR rate used for US trades",
+         detail="Without an argument shows the rate and source. A rate "
+                "stamps every US trade you register next (SBI TTBR of the "
+                "last day of the preceding month); off returns to live spot.",
+         example="/fx 88.50"),
+    dict(command="ipo", group="IPO",
+         args="[applied NAME AMT | released NAME | allotted NAME QTY PRICE]",
+         summary="IPO applications and the budget they hold",
+         detail="/ipo lists open applications. applied records one and "
+                "blocks the budget; released frees it; allotted closes it "
+                "and books the shares with purpose ipo. A mistaken "
+                "application is removed with /delete I<id>.",
+         example="/ipo allotted TESTCO 55 271"),
+    dict(command="alias", group="Prices", args="TICKER YAHOOSYM",
+         summary="Fix a broken price feed",
+         detail="Maps your ticker to the symbol Yahoo actually serves.",
+         example="/alias TATASIL.NS TATASILV.NS"),
+    dict(command="price", group="Prices", args="TICKER VALUE",
+         summary="Manual price when no feed exists",
+         detail="Used only if every live source fails. Keep it fresh; stale "
+                "prices make P&L and risk wrong.",
+         example="/price TATASIL.NS 118.40"),
+    dict(command="list", group="Corrections",
+         args="[N|trades|cash|ipo|voided]",
+         summary="Recent entries across all ledgers",
+         detail="Newest first, with prefixed IDs: T = trade, C = cash, "
+                "I = IPO application. Filters: trades (t), cash (c), "
+                "ipo (i), voided (v) to review deletions. Default 10.",
+         example="/list cash"),
+    dict(command="delete", group="Corrections", args="ID [confirm]",
+         summary="Void an entry (two steps, reversible)",
+         detail="/delete T12 previews the entry; /delete T12 confirm voids "
+                "it, and a trade's linked cash row with it. A bare number "
+                "means a trade. Nothing is erased from disk. A BUY with "
+                "later sales is refused until those sales are voided.",
+         example="/delete T12 confirm"),
+    dict(command="restore", group="Corrections", args="ID",
+         summary="Un-void an entry",
+         detail="Reverses /delete or /undo, including the trade's cash row.",
+         example="/restore T12"),
+    dict(command="undo", group="Corrections", args="",
+         summary="Void the last trade and its cash",
+         detail="No confirm step: it shows what it removed and /restore "
+                "reverses it. Refused if later sales depend on the trade.",
+         example="/undo"),
+    dict(command="help", aliases=["start"], group="Help",
+         args="[command|cli]", summary="This list, or detail for one command",
+         detail="/help lists every command by group; /help delete shows one; "
+                "/help cli lists the terminal commands.",
+         example="/help delete"),
+]
+
+# changes: "" read-only | "data" writes the ledger/out | "sends" messages you
+CLI_COMMANDS = [
+    dict(cmd="bash scripts/run_daily.sh [--force]", changes="data",
+         summary="Full India run (07:15 IST)"),
+    dict(cmd="bash scripts/run_us.sh [--force]", changes="data",
+         summary="US run, gated by the NYSE clock"),
+    dict(cmd="bash scripts/run_weekly.sh", changes="data",
+         summary="Sunday review"),
+    dict(cmd="python3 tests/run_tests.py [-v] [name]", changes="",
+         summary="Self-tests"),
+    dict(cmd="bash scripts/doctor.sh", changes="",
+         summary="Environment, delivery and self-test"),
+    dict(cmd="python3 scripts/market_calendar.py us", changes="",
+         summary="Next US sessions in IST"),
+    dict(cmd="python3 scripts/plan.py buy TICKER AMOUNT [PRICE usd]",
+         changes="", summary="Fee and tax plan for a buy"),
+    dict(cmd="python3 scripts/plan.py sell TICKER QTY PRICE", changes="",
+         summary="Net proceeds after fees and tax"),
+    dict(cmd="python3 scripts/plan.py taxbook [FY]", changes="",
+         summary="Realised gains and tax this FY"),
+    dict(cmd="python3 scripts/portfolio.py list [n|trades|cash|ipo|voided]",
+         changes="", summary="Entries across all ledgers"),
+    dict(cmd="python3 scripts/portfolio.py delete ID [--yes]", changes="data",
+         summary="Preview, or void with --yes (writer device only)"),
+    dict(cmd="python3 scripts/portfolio.py restore ID", changes="data",
+         summary="Un-void (writer device only)"),
+    dict(cmd="python3 scripts/portfolio.py check", changes="",
+         summary="Ledger and price-resolution diagnostic"),
+    dict(cmd="python3 scripts/portfolio.py set-menu", changes="sends",
+         summary="Push the command menu to Telegram (re-run when commands change)"),
+    dict(cmd="python3 scripts/lifecycle.py show", changes="",
+         summary="Ranked durability table"),
+    dict(cmd="python3 scripts/send_telegram.py test|resend", changes="sends",
+         summary="Delivery test / re-send the last report"),
+]
+
+
+def command_names() -> set:
+    names = set()
+    for c in COMMANDS:
+        names.add(c["command"])
+        names.update(c.get("aliases", []))
+    return names
+
+
+def render_help() -> str:
+    out = ["<b>Commands</b> — <code>/help NAME</code> for detail, "
+           "<code>/help cli</code> for the terminal"]
+    for g in GROUPS:
+        rows = [c for c in COMMANDS if c["group"] == g]
+        if not rows:
+            continue
+        out.append(f"\n<b>{g}</b>")
+        for c in rows:
+            out.append(f"/{c['command']} — {c['summary']}")
+    out.append("\nIDs: <code>T</code> trade, <code>C</code> cash, "
+               "<code>I</code> IPO application; a bare number is a trade.")
+    return "\n".join(out)
+
+
+def render_help_for(name: str) -> str:
+    import difflib
+    key = name.strip().lstrip("/").lower()
+    if key == "cli":
+        return render_cli_help()
+    for c in COMMANDS:
+        if key == c["command"] or key in c.get("aliases", []):
+            return (f"<b>/{c['command']}</b> {html.escape(c['args'])}\n"
+                    f"{html.escape(c['detail'])}\n"
+                    f"e.g. <code>{html.escape(c['example'])}</code>")
+    close = difflib.get_close_matches(key, sorted(command_names()), n=4,
+                                      cutoff=0.5)
+    return (f"No command named <code>{html.escape(key)}</code>."
+            + (" Closest: " + ", ".join(f"/{c}" for c in close) if close
+               else " See /help."))
+
+
+def render_cli_help() -> str:
+    out = ["<b>Terminal commands</b> (✏️ changes data, 📤 sends to Telegram)"]
+    for c in CLI_COMMANDS:
+        mark = {"data": "✏️ ", "sends": "📤 "}.get(c["changes"], "")
+        out.append(f"{mark}<code>{html.escape(c['cmd'])}</code>\n"
+                   f"   {html.escape(c['summary'])}")
+    return "\n".join(out)
+
+
+def menu_payload() -> dict:
+    """Bot API setMyCommands body: one entry per command (not alias)."""
+    return {"commands": [
+        {"command": c["command"].lower(),
+         "description": c["summary"][:256]} for c in COMMANDS]}
+
+
+def set_menu() -> str:
+    payload = menu_payload()
+    try:
+        r = requests.post(f"{API}/setMyCommands", json=payload, timeout=30)
+        return r.text
+    except Exception as e:  # noqa: BLE001
+        return f"setMyCommands failed: {e}"
+
 
 NUM = r"([0-9]+(?:\.[0-9]+)?)"
 RE_TRADE = re.compile(
     r"^/?(buy|sell)\s+([A-Za-z0-9َ.\-&]+)\s+" + NUM + r"\s*(?:@|at)?\s*" + NUM
-    + r"(?:\s+(trade|invest|crypto))?(?:\s+(\d{4}-\d{2}-\d{2}))?\s*$",
+    + r"(?:\s+(trade|invest|crypto|ipo))?(?:\s+(\d{4}-\d{2}-\d{2}))?\s*$",
     re.IGNORECASE,
 )
 
@@ -225,49 +425,36 @@ def handle(text: str) -> str:
     text = (text or "").strip()
     low = text.lower()
 
-    if low.startswith("/help") or low in ("help", "/start"):
-        return HELP
+    first = low.split()[0].split("@")[0] if low.split() else ""
+    if first == "/help":
+        rest = text.split(None, 1)
+        return render_help_for(rest[1]) if len(rest) > 1 else render_help()
+    if low in ("help", "/start"):
+        return render_help()
 
     if low.startswith("/holdings") or low.startswith("/portfolio"):
         return holdings_message()
 
-    if low.startswith("/list"):
-        n = 10
-        m = re.search(r"(\d+)", low)
-        if m:
-            n = min(int(m.group(1)), 30)
-        conn = db()
-        rows = conn.execute(
-            "SELECT * FROM txns ORDER BY txn_date DESC, id DESC LIMIT ?", (n,)
-        ).fetchall()
-        if not rows:
-            return "No transactions registered yet. Try /help"
-        out = ["<b>Recent transactions</b>"]
-        for r in rows:
-            out.append(
-                f"#{r['id']} {r['txn_date']} <b>{r['side']}</b> "
-                f"{r['ticker']} {r['qty']:g} @ {r['price']:g} "
-                f"[{r['purpose']}]"
-            )
-        return "\n".join(out)
+    if first == "/list":
+        rest = text.split(None, 1)
+        return list_entries(rest[1].strip() if len(rest) > 1 else "")
 
-    if low.startswith("/delete") or low.startswith("/undo"):
-        conn = db()
-        if low.startswith("/undo"):
-            row = conn.execute(
-                "SELECT * FROM txns ORDER BY id DESC LIMIT 1").fetchone()
-        else:
-            m = re.search(r"(\d+)", low)
-            if not m:
-                return "Usage: /delete ID  (see /list for IDs)"
-            row = conn.execute(
-                "SELECT * FROM txns WHERE id=?", (int(m.group(1)),)).fetchone()
-        if not row:
-            return "No matching transaction found."
-        conn.execute("DELETE FROM txns WHERE id=?", (row["id"],))
-        conn.commit()
-        return (f"🗑 Removed #{row['id']}: {row['side']} {row['ticker']} "
-                f"{row['qty']:g} @ {row['price']:g}")
+    if first == "/delete":
+        parts = text.split()
+        if len(parts) < 2:
+            return "Usage: <code>/delete T12</code> (see /list for IDs)"
+        return delete_entry(parts[1],
+                            confirm=len(parts) > 2
+                            and parts[2].lower() == "confirm")
+
+    if first == "/restore":
+        parts = text.split()
+        if len(parts) < 2:
+            return "Usage: <code>/restore T12</code> (see /list voided)"
+        return restore_entry(parts[1])
+
+    if first == "/undo":
+        return undo_last()
 
     if low.startswith("/alias"):
         parts = text.split()
@@ -369,6 +556,9 @@ def handle(text: str) -> str:
                 f"{ccy}\nBalance: "
                 + " | ".join(f"{c} {v:,.2f}" for c, v in bal.items()))
 
+    if low == "/ipo" or low.startswith("/ipo "):
+        return handle_ipo(text)
+
     m = RE_TRADE.match(text)
     if m:
         side, raw_tkr, qty, price, purpose, date = m.groups()
@@ -418,12 +608,12 @@ def handle(text: str) -> str:
             f = _pl.fees_for(klass, gross, side)
             if side == "BUY":
                 _pl.record_cash(-(gross + f["total"]), "INR", "BUY",
-                                f"{ticker} x{qty:g}", date)
+                                f"{ticker} x{qty:g}", date, txn_id=tid)
                 cash_line = (f"\n👛 Cash out ₹{gross + f['total']:,.2f} "
                              f"(incl. ₹{f['total']:,.2f} fees)")
             else:
                 _pl.record_cash(gross - f["total"], "INR", "SELL",
-                                f"{ticker} x{qty:g}", date)
+                                f"{ticker} x{qty:g}", date, txn_id=tid)
                 cash_line = (f"\n👛 Cash in ₹{gross - f['total']:,.2f} "
                              f"(after ₹{f['total']:,.2f} fees)")
             b = _pl.cash_balance().get("INR")
@@ -462,10 +652,418 @@ def handle(text: str) -> str:
 
     if low.startswith(("/buy", "/sell", "buy ", "sell ")):
         return ("❌ Could not parse that.\n"
-                "Format: <code>/buy TICKER QTY PRICE [trade|invest] "
+                "Format: <code>/buy TICKER QTY PRICE [trade|invest|crypto|ipo] "
                 "[YYYY-MM-DD]</code>\n"
                 "Example: <code>/buy TATAMOTORS 15 682.5 trade</code>")
     return ""      # not a portfolio command → stay silent
+
+
+# ------------------------------------------- one ID scheme, three ledgers
+# T12 trade (txns), C5 cash entry (cash_txns), I3 IPO application (JSON).
+# A bare number means a trade, so /delete 12 still does what it always did.
+# Deleting is SOFT: voided_at is stamped, nothing leaves the disk, and every
+# reader skips voided rows. A deleted trade used to leave its cash mirror
+# behind (nothing linked them), so the wallet stayed debited for a purchase
+# that no longer existed; cash_txns.txn_id now carries the link.
+ID_RE = re.compile(r"^([TCItci])?(\d+)$")
+UNLINKED_WARNING = ("Cash entry for this trade was recorded before linking "
+                    "existed. Check /list cash and delete it separately if "
+                    "needed.")
+READER_MSG = ("This device is a reader. The phone is the writer; a change "
+              "made here would be overwritten on the next sync.")
+
+
+def parse_id(tok: str) -> tuple | None:
+    m = ID_RE.match((tok or "").strip())
+    if not m:
+        return None
+    return (m.group(1) or "T").upper(), int(m.group(2))
+
+
+def _now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _ledger():
+    """Connection with both ledgers present and fully migrated."""
+    conn = db()
+    conn.executescript(_plan().CASH_SCHEMA)
+    _plan().ensure_columns(conn)
+    return conn
+
+
+def _sym(ccy: str) -> str:
+    return "₹" if (ccy or "INR") == "INR" else "$"
+
+
+def get_entry(conn, kind: str, n: int) -> dict | None:
+    if kind == "T":
+        r = conn.execute("SELECT * FROM txns WHERE id=?", (n,)).fetchone()
+    elif kind == "C":
+        r = conn.execute("SELECT * FROM cash_txns WHERE id=?", (n,)).fetchone()
+    else:
+        r = next((a for a in _ipo()._read_apps() if a.get("id") == n), None)
+        return ({"kind": "I", "id": n, "row": r,
+                 "voided_at": r.get("voided_at")} if r else None)
+    if r is None:
+        return None
+    row = dict(r)
+    return {"kind": kind, "id": n, "row": row, "voided_at": row["voided_at"]}
+
+
+def _cash_link(conn, trade_id: int) -> int | None:
+    r = conn.execute("SELECT id FROM cash_txns WHERE txn_id=? ORDER BY id "
+                     "LIMIT 1", (trade_id,)).fetchone()
+    return r["id"] if r else None
+
+
+def entry_line(conn, e: dict) -> str:
+    r, k, tag = e["row"], e["kind"], f"{e['kind']}{e['id']}"
+    void = f" 🗑{e['voided_at'][:10]}" if e["voided_at"] else ""
+    if k == "T":
+        link = _cash_link(conn, e["id"])
+        return (f"<code>{tag}</code> {r['txn_date']} {r['side']} "
+                f"{html.escape(r['ticker'])} {r['qty']:g}@{r['price']:g} "
+                f"[{r['purpose']}] {_sym(r['currency'])}"
+                f"{r['qty'] * r['price']:,.0f}"
+                + (f" →C{link}" if link else "") + void)
+    if k == "C":
+        note = f" {html.escape(r['note'])}" if r["note"] else ""
+        return (f"<code>{tag}</code> {r['txn_date']} {r['kind']}{note} "
+                f"{_sym(r['currency'])}{r['amount']:+,.2f}"
+                + (f" ←T{r['txn_id']}" if r["txn_id"] else "") + void)
+    return (f"<code>{tag}</code> {r['applied_on']} IPO "
+            f"{html.escape(str(r['name']))} ₹{r['amount_blocked']:,.0f} "
+            f"until {r['release_by']} [{r.get('status', 'open')}]" + void)
+
+
+def list_entries(arg: str = "") -> str:
+    a = (arg or "").strip().lower()
+    n, kinds, only_voided = 10, {"T", "C", "I"}, False
+    if a.isdigit():
+        n = max(1, min(int(a), 50))
+    elif a in ("trades", "trade", "t"):
+        kinds = {"T"}
+    elif a in ("cash", "c"):
+        kinds = {"C"}
+    elif a in ("ipo", "i"):
+        kinds = {"I"}
+    elif a in ("voided", "v"):
+        only_voided = True
+    elif a:
+        return ("Usage: <code>/list [N|trades|cash|ipo|voided]</code>")
+    conn = _ledger()
+    flt = "IS NOT NULL" if only_voided else "IS NULL"
+    items = []
+    if "T" in kinds:
+        for r in conn.execute(
+                f"SELECT * FROM txns WHERE voided_at {flt} "
+                "ORDER BY txn_date DESC, id DESC LIMIT ?", (n,)):
+            items.append(((r["txn_date"], r["created"] or "", r["id"]),
+                          {"kind": "T", "id": r["id"], "row": dict(r),
+                           "voided_at": r["voided_at"]}))
+    if "C" in kinds:
+        for r in conn.execute(
+                f"SELECT * FROM cash_txns WHERE voided_at {flt} "
+                "ORDER BY txn_date DESC, id DESC LIMIT ?", (n,)):
+            items.append(((r["txn_date"], r["created"] or "", r["id"]),
+                          {"kind": "C", "id": r["id"], "row": dict(r),
+                           "voided_at": r["voided_at"]}))
+    if "I" in kinds:
+        for r in _ipo()._read_apps():
+            if bool(r.get("voided_at")) == only_voided:
+                items.append(((r["applied_on"], "", r["id"]),
+                              {"kind": "I", "id": r["id"], "row": r,
+                               "voided_at": r.get("voided_at")}))
+    if not items:
+        return ("Nothing voided." if only_voided
+                else "No entries yet. Try /help")
+    items.sort(key=lambda x: x[0], reverse=True)
+    title = "Voided entries" if only_voided else "Recent entries"
+    return "\n".join([f"<b>{title}</b>"]
+                     + [entry_line(conn, e) for _k, e in items[:n]])
+
+
+def _unmatched(rows: list) -> dict:
+    """Replay FIFO over date-ordered rows; {sell_id: qty with no lot}."""
+    lots, short = [], {}
+    for r in rows:
+        if r["side"] == "BUY":
+            lots.append(r["qty"])
+            continue
+        rem = r["qty"]
+        while rem > 1e-9 and lots:
+            take = min(rem, lots[0])
+            lots[0] -= take
+            rem -= take
+            if lots[0] <= 1e-9:
+                lots.pop(0)
+        if rem > 1e-9:
+            short[r["id"]] = rem
+    return short
+
+
+def _live_rows(conn, ticker: str) -> list:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM txns WHERE ticker=? AND voided_at IS NULL "
+        "ORDER BY txn_date, id", (ticker,))]
+
+
+def _fifo_block(conn, row: dict, voiding: bool) -> str | None:
+    """Refuse a change that would leave a sale with nothing to match."""
+    rows = _live_rows(conn, row["ticker"])
+    base = _unmatched(rows)
+    if voiding:
+        if row["side"] != "BUY":
+            return None
+        after = _unmatched([r for r in rows if r["id"] != row["id"]])
+    else:
+        if row["side"] != "SELL":
+            return None
+        after = _unmatched(sorted(rows + [row],
+                                  key=lambda r: (r["txn_date"], r["id"])))
+    broke = {i: q for i, q in after.items() if q > base.get(i, 0) + 1e-9}
+    if not broke:
+        return None
+    if voiding:
+        sold = {r["id"]: r["qty"] for r in rows}
+        deps = ", ".join(f"T{i} sold {sold[i]:g}" for i in sorted(broke))
+        return (f"T{row['id']} bought {row['qty']:g} {row['ticker']}; "
+                f"{deps} of them. Delete "
+                + " and ".join(f"T{i}" for i in sorted(broke)) + " first.")
+    return (f"Restoring T{row['id']} would sell more {row['ticker']} than "
+            f"you hold. Restore the BUY it relies on first.")
+
+
+def _void_trade(conn, tid: int) -> list:
+    """Void a trade and its linked cash rows in ONE database transaction."""
+    ts = _now()
+    cash_ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM cash_txns WHERE txn_id=? AND voided_at IS NULL",
+        (tid,))]
+    with conn:
+        conn.execute("UPDATE txns SET voided_at=? WHERE id=? AND "
+                     "voided_at IS NULL", (ts, tid))
+        conn.execute("UPDATE cash_txns SET voided_at=? WHERE txn_id=? AND "
+                     "voided_at IS NULL", (ts, tid))
+    return cash_ids
+
+
+def _balance_line() -> str:
+    bal = _plan().cash_balance()
+    if not bal:
+        return "Wallet: empty"
+    txt = " | ".join(f"{c} {_sym(c)}{v:,.2f}" for c, v in bal.items())
+    neg = any(v < 0 for v in bal.values())
+    return f"Wallet: {txt}" + (" ⚠️ negative" if neg else "")
+
+
+def _trade_void_reply(conn, e: dict, verb: str) -> str:
+    r = e["row"]
+    cash_ids = _void_trade(conn, e["id"])
+    linked = _cash_link(conn, e["id"])
+    msg = [f"🗑 {verb} <b>T{e['id']}</b>: {r['side']} {html.escape(r['ticker'])} "
+           f"{r['qty']:g} @ {r['price']:g}"]
+    if cash_ids:
+        msg.append("Cash mirror voided: "
+                   + ", ".join(f"C{i}" for i in cash_ids))
+    elif not linked:
+        msg.append("⚠️ " + UNLINKED_WARNING)
+    msg.append(_balance_line())
+    msg.append(f"Reverse with <code>/restore T{e['id']}</code>")
+    return "\n".join(msg)
+
+
+def delete_entry(tok: str, confirm: bool = False) -> str:
+    pid = parse_id(tok)
+    if not pid:
+        return ("Usage: <code>/delete T12</code> · IDs start with T, C or I "
+                "(see /list)")
+    kind, n = pid
+    conn = _ledger()
+    e = get_entry(conn, kind, n)
+    tag = f"{kind}{n}"
+    if not e:
+        return f"No entry {tag}. See /list."
+    if e["voided_at"]:
+        return (f"{tag} is already voided ({e['voided_at'][:16]}). "
+                f"<code>/restore {tag}</code> brings it back.")
+    if kind == "T":
+        block = _fifo_block(conn, e["row"], voiding=True)
+        if block:
+            return "⛔ " + block
+    if not confirm:
+        lines = [f"<b>Delete {tag}?</b>", entry_line(conn, e)]
+        if kind == "T":
+            link = _cash_link(conn, n)
+            lines.append(f"Its cash row C{link} is voided with it." if link
+                         else "⚠️ " + UNLINKED_WARNING)
+        elif kind == "C" and e["row"].get("txn_id"):
+            lines.append(f"Linked to T{e['row']['txn_id']}; the trade stays.")
+        lines.append(f"Confirm: <code>/delete {tag} confirm</code>")
+        lines.append("Nothing is erased; /restore undoes it.")
+        return "\n".join(lines)
+    if kind == "T":
+        return _trade_void_reply(conn, e, "Voided")
+    if kind == "C":
+        with conn:
+            conn.execute("UPDATE cash_txns SET voided_at=? WHERE id=?",
+                         (_now(), n))
+        return (f"🗑 Voided <b>{tag}</b> ({e['row']['kind']} "
+                f"{_sym(e['row']['currency'])}{e['row']['amount']:+,.2f})\n"
+                f"{_balance_line()}\nReverse with <code>/restore {tag}</code>")
+    _ipo().set_application_voided(n, True)
+    return (f"🗑 Voided <b>{tag}</b> (IPO {html.escape(str(e['row']['name']))}"
+            f"); it no longer holds the IPO budget.\n"
+            f"Reverse with <code>/restore {tag}</code>")
+
+
+def restore_entry(tok: str) -> str:
+    pid = parse_id(tok)
+    if not pid:
+        return "Usage: <code>/restore T12</code> (see /list voided)"
+    kind, n = pid
+    conn = _ledger()
+    e = get_entry(conn, kind, n)
+    tag = f"{kind}{n}"
+    if not e:
+        return f"No entry {tag}. See /list voided."
+    if not e["voided_at"]:
+        return f"{tag} is not voided."
+    if kind == "T":
+        block = _fifo_block(conn, e["row"], voiding=False)
+        if block:
+            return "⛔ " + block
+        with conn:
+            conn.execute("UPDATE txns SET voided_at=NULL WHERE id=?", (n,))
+            # only the cash rows voided WITH the trade, not ones deleted alone
+            conn.execute("UPDATE cash_txns SET voided_at=NULL WHERE "
+                         "txn_id=? AND voided_at=?", (n, e["voided_at"]))
+    elif kind == "C":
+        with conn:
+            conn.execute("UPDATE cash_txns SET voided_at=NULL WHERE id=?",
+                         (n,))
+    else:
+        _ipo().set_application_voided(n, False)
+    return f"♻️ Restored <b>{tag}</b>.\n" + (
+        _balance_line() if kind != "I" else "It holds the IPO budget again.")
+
+
+def undo_last() -> str:
+    conn = _ledger()
+    r = conn.execute("SELECT * FROM txns WHERE voided_at IS NULL "
+                     "ORDER BY id DESC LIMIT 1").fetchone()
+    if not r:
+        return "Nothing to undo."
+    e = {"kind": "T", "id": r["id"], "row": dict(r), "voided_at": None}
+    block = _fifo_block(conn, e["row"], voiding=True)
+    if block:
+        return "⛔ " + block
+    return _trade_void_reply(conn, e, "Undid")
+
+
+# ------------------------------------------------------ terminal wrappers
+def device_role() -> str:
+    """writer on the phone, reader on a laptop; missing means reader, the
+    same safe default state.py uses."""
+    if os.path.exists(ROLE_FILE):
+        return open(ROLE_FILE).read().strip().lower() or "reader"
+    return os.environ.get("DEVICE_ROLE", "reader").lower()
+
+
+ROLE_FILE = os.path.join(ROOT, "data", "device_role")
+
+
+def plain(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
+def cli_delete(tok: str, yes: bool) -> str:
+    if yes and device_role() != "writer":
+        return READER_MSG
+    return plain(delete_entry(tok, confirm=yes)
+                 + ("" if yes else "\n(terminal: re-run with --yes to void)"))
+
+
+def cli_restore(tok: str) -> str:
+    if device_role() != "writer":
+        return READER_MSG
+    return plain(restore_entry(tok))
+
+
+def handle_ipo(text: str) -> str:
+    """/ipo [applied NAME AMT | released NAME | allotted NAME QTY PRICE]
+
+    Open applications are a budget lock (ASBA holds the cash for days), kept
+    in data/ipo_applications.json. Only /ipo allotted touches the ledger, and
+    it does so through the ordinary buy path so FIFO lots, fees, tax and the
+    wallet cannot drift from a hand-rolled copy."""
+    ipo = _ipo()
+    parts = text.split()
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    budget = float(ipo.IPO_CFG.get("max_application_inr", 20000))
+
+    if sub == "":
+        apps = ipo.open_applications()
+        if not apps:
+            return (f"🏛 No open IPO applications. Budget ₹{budget:,.0f} is "
+                    f"free.\n<code>/ipo applied NAME AMOUNT</code> to record "
+                    f"one.")
+        held = sum(a.get("amount_blocked", 0) for a in apps)
+        lines = [f"🏛 <b>OPEN IPO APPLICATIONS</b> "
+                 f"(₹{held:,.0f} blocked of ₹{budget:,.0f} budget)"]
+        for a in apps:
+            lines.append(f"  {a['name']}: ₹{a['amount_blocked']:,.0f} "
+                         f"applied {a['applied_on']}, released by "
+                         f"{a['release_by']}")
+        return "\n".join(lines)
+
+    if sub == "applied":
+        if len(parts) != 4:
+            return "Usage: <code>/ipo applied NAME AMOUNT</code>"
+        try:
+            amt = float(parts[3])
+        except ValueError:
+            return "Amount must be a number, e.g. /ipo applied NAME 14905"
+        if amt <= 0:
+            return "Amount must be above zero."
+        e = ipo.record_application(parts[2], amt)
+        return (f"🏛 Recorded <b>{e['name']}</b>: ₹{amt:,.0f} blocked until "
+                f"{e['release_by']}.\n<code>/ipo released {e['name']}</code> "
+                f"when the funds come back.")
+
+    if sub == "released":
+        if len(parts) != 3:
+            return "Usage: <code>/ipo released NAME</code>"
+        e = ipo.close_application(parts[2], "released")
+        if not e:
+            return f"No open application named {parts[2]}. See /ipo."
+        return (f"🏛 {e['name']} released — ₹{e['amount_blocked']:,.0f} of "
+                f"IPO budget is free again.")
+
+    if sub == "allotted":
+        if len(parts) != 5:
+            return "Usage: <code>/ipo allotted NAME QTY PRICE</code>"
+        try:
+            float(parts[3]), float(parts[4])
+        except ValueError:
+            return "QTY and PRICE must be numbers."
+        reply = handle(f"/buy {parts[2]} {parts[3]} {parts[4]} ipo")
+        if not reply.startswith("✅"):
+            return reply            # buy failed: leave the application open
+        e = ipo.close_application(parts[2], "allotted")
+        reply += (f"\n🏛 Application closed — ₹{e['amount_blocked']:,.0f} "
+                  f"budget is free again." if e else
+                  "\n🏛 No open application of that name was on file.")
+        reply += ("\n<i>Listing-day decision applies for the next "
+                  f"{ipo.IPO_CFG.get('listing_window_trading_days', 10)} "
+                  "trading days. If /holdings shows no price after listing, "
+                  "use /alias.</i>")
+        return reply
+
+    return ("Usage: <code>/ipo</code> · <code>/ipo applied NAME AMOUNT</code>"
+            " · <code>/ipo released NAME</code> · "
+            "<code>/ipo allotted NAME QTY PRICE</code>")
 
 
 # ------------------------------------------------------------ FIFO engine
@@ -473,7 +1071,8 @@ def lots_for(ticker: str) -> list[dict]:
     """Open FIFO lots for one ticker."""
     conn = db()
     rows = conn.execute(
-        "SELECT * FROM txns WHERE ticker=? ORDER BY txn_date, id", (ticker,)
+        "SELECT * FROM txns WHERE ticker=? AND voided_at IS NULL "
+        "ORDER BY txn_date, id", (ticker,)
     ).fetchall()
     lots: list[dict] = []
     for r in rows:
@@ -501,7 +1100,8 @@ def realized_for_sale(ticker: str, qty: float, price: float,
     """P&L of a just-registered sale, using the lots it consumed."""
     conn = db()
     rows = conn.execute(
-        "SELECT * FROM txns WHERE ticker=? ORDER BY txn_date, id", (ticker,)
+        "SELECT * FROM txns WHERE ticker=? AND voided_at IS NULL "
+        "ORDER BY txn_date, id", (ticker,)
     ).fetchall()
     lots: list[dict] = []
     result = None
@@ -537,11 +1137,13 @@ def realized_summary() -> dict:
     """All-time realized P&L across every ticker."""
     conn = db()
     tickers = [r["ticker"] for r in
-               conn.execute("SELECT DISTINCT ticker FROM txns")]
+               conn.execute("SELECT DISTINCT ticker FROM txns "
+                            "WHERE voided_at IS NULL")]
     total, wins, losses = 0.0, 0, 0
     for t in tickers:
         rows = conn.execute(
-            "SELECT * FROM txns WHERE ticker=? ORDER BY txn_date, id", (t,)
+            "SELECT * FROM txns WHERE ticker=? AND voided_at IS NULL "
+            "ORDER BY txn_date, id", (t,)
         ).fetchall()
         lots: list[dict] = []
         for r in rows:
@@ -569,7 +1171,8 @@ def realized_summary() -> dict:
 def positions(with_prices: bool = True) -> list[dict]:
     conn = db()
     tickers = [r["ticker"] for r in
-               conn.execute("SELECT DISTINCT ticker FROM txns")]
+               conn.execute("SELECT DISTINCT ticker FROM txns "
+                            "WHERE voided_at IS NULL")]
     out = []
     for t in tickers:
         lots = lots_for(t)
@@ -662,7 +1265,7 @@ def positions(with_prices: bool = True) -> list[dict]:
 def holdings_message() -> str:
     pos = positions()
     if not pos:
-        return ("📭 No holdings registered yet.\n\n" + HELP)
+        return ("📭 No holdings registered yet.\n\n" + render_help())
     inr = [p for p in pos if p["currency"] == "INR"]
     invested = sum(p["invested"] for p in pos)
     mv = sum(p.get("market_value") or p["invested"] for p in pos)
@@ -711,9 +1314,50 @@ def _wallet_snapshot() -> dict:
         return {}
 
 
+def annotate_ipo_windows(pos: list, today: dt.date | None = None,
+                         holidays: set | None = None) -> None:
+    """Flag 'ipo' holdings still inside the listing window and attach the
+    net-of-tax figure from plan.py, so the analyst presents a listing-day
+    decision instead of a concentration alarm the owner already accepted."""
+    cfg = _ipo().IPO_CFG
+    window = int(cfg.get("listing_window_trading_days", 10))
+    today = today or dt.date.today()
+    for p in pos:
+        if p.get("purpose") != "ipo":
+            continue
+        days = _ipo().trading_days_since(p["first_buy"], today, holidays)
+        p["ipo_trading_days_held"] = days
+        p["ipo_listing_window"] = days <= window
+        if not p["ipo_listing_window"] or not p.get("last_price"):
+            continue
+        try:
+            sp = _plan().plan_sell(p["ticker"], p["qty"], p["last_price"],
+                                   p["currency"])
+            p["ipo_if_sold_now"] = {
+                "gross_inr": sp["gross_proceeds_inr"],
+                "fees_inr": sp["fees"]["total"],
+                "tax_inr": sp["tax"]["marginal_tax_inr"],
+                "net_to_wallet_inr": sp["net_to_wallet_inr"],
+                "stcg_rate_pct": CFG["costs"]["tax"]["stcg_equity_pct"],
+            }
+        except Exception as e:  # noqa: BLE001
+            print(f"[portfolio] ipo sell plan failed for {p['ticker']}: {e}")
+
+
 def export() -> None:
     os.makedirs(OUT, exist_ok=True)
     pos = positions()
+    try:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "market_calendar",
+            os.path.join(ROOT, "scripts", "market_calendar.py"))
+        mc = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mc)
+        hol = mc.load_holidays("nse_holidays.csv")
+    except Exception:  # noqa: BLE001
+        hol = set()
+    annotate_ipo_windows(pos, holidays=hol)
     invested = sum(p["invested"] for p in pos)
     mv = sum(p.get("market_value") or p["invested"] for p in pos)
     data = {
@@ -737,14 +1381,26 @@ def export() -> None:
 
 # --------------------------------------------------------------- polling
 def send(text: str) -> None:
+    """Reply to Telegram, split on line boundaries by the same chunker the
+    reports use, so a long /help or /list never trips the 4096 limit."""
     try:
-        requests.post(f"{API}/sendMessage",
-                      json={"chat_id": CHAT, "text": text,
-                            "parse_mode": "HTML",
-                            "disable_web_page_preview": True},
-                      timeout=30)
-    except Exception as e:  # noqa: BLE001
-        print(f"[portfolio] reply failed: {e}")
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "send_telegram", os.path.join(ROOT, "scripts", "send_telegram.py"))
+        mod = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        chunks = mod.chunk_message(text)
+    except Exception:  # noqa: BLE001
+        chunks = [text[:4000]]
+    for part in chunks:
+        try:
+            requests.post(f"{API}/sendMessage",
+                          json={"chat_id": CHAT, "text": part,
+                                "parse_mode": "HTML",
+                                "disable_web_page_preview": True},
+                          timeout=30)
+        except Exception as e:  # noqa: BLE001
+            print(f"[portfolio] reply failed: {e}")
 
 
 def poll() -> None:
@@ -786,7 +1442,8 @@ def check() -> None:
         print("   Send /buy ... to the bot, then run: portfolio.py poll")
         return
     conn = db()
-    n = conn.execute("SELECT COUNT(*) c FROM txns").fetchone()["c"]
+    n = conn.execute("SELECT COUNT(*) c FROM txns WHERE voided_at IS NULL"
+                     ).fetchone()["c"]
     print(f"Transactions registered: {n}")
     if not n:
         print("❌ Ledger exists but is EMPTY.")
@@ -799,7 +1456,8 @@ def check() -> None:
     print("-" * 58)
     print("TRANSACTIONS (newest first)")
     for r in conn.execute(
-            "SELECT * FROM txns ORDER BY txn_date DESC, id DESC LIMIT 15"):
+            "SELECT * FROM txns WHERE voided_at IS NULL "
+            "ORDER BY txn_date DESC, id DESC LIMIT 15"):
         print(f"  #{r['id']:<4} {r['txn_date']}  {r['side']:<4} "
               f"{r['ticker']:<16} {r['qty']:>10g} @ {r['price']:>10g}  "
               f"[{r['purpose']}]  registered {r['created'][:16]}")
@@ -861,11 +1519,27 @@ def check() -> None:
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "export"
+    args = sys.argv[2:]
     if cmd == "poll":
         poll()
     elif cmd == "show":
         print(holdings_message())
     elif cmd == "check":
         check()
+    elif cmd == "list":
+        print(plain(list_entries(args[0] if args else "")))
+    elif cmd == "delete":
+        ids = [a for a in args if not a.startswith("--")]
+        if not ids:
+            print("Usage: portfolio.py delete T12 [--yes]")
+        else:
+            print(cli_delete(ids[0], "--yes" in args))
+    elif cmd == "restore":
+        print(cli_restore(args[0]) if args else
+              "Usage: portfolio.py restore T12")
+    elif cmd == "help":
+        print(plain(render_help()) + "\n\n" + plain(render_cli_help()))
+    elif cmd == "set-menu":
+        print(set_menu())
     else:
         export()

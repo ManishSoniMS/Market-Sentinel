@@ -91,17 +91,17 @@ pgrep crond || crond
 
 ### Other symptoms
 
-| Symptom | Cause and fix |
-|---|---|
-| `claude CLI cannot run at all` | Not logged in on this machine. Run `claude`, choose "Log in with Claude account". Never set `ANTHROPIC_API_KEY`. |
-| `claude analysis failed on all models` | Usage limit reached, or the model wrote invalid JSON. Check `out/run_<date>.log` for the raw output. The fallback chain already tried every configured model. |
-| `headlines=0` | RSS feeds blocked or offline. The report says `news_blind` and drops conviction a notch. Feeds are listed in `config.yaml`. |
-| A holding shows no price | The ticker does not resolve. Fix with `/alias TICKER YAHOOSYM` or `/price TICKER VALUE`. Run `portfolio.py check` to list all unresolved. |
-| US run exits immediately | Normal — wrong slot, weekend or US holiday. `python3 scripts/market_calendar.py us_gate` prints the reason. |
-| `SECRET LEAK: .env is tracked by git` | `git rm --cached .env`, commit, **and rotate the bot token in @BotFather** — the old one is in history. `.gitignore` does not untrack an already-committed file. |
-| `device role not set` | `echo writer > data/device_role` on the phone, `reader` on a laptop. |
-| `STATE_PASSPHRASE missing` | Add it to `.env`. Without it the portfolio dump cannot be encrypted, so backup is incomplete. |
-| Ledger exists but is empty | `portfolio.py poll` has not run since you messaged the bot. Run it now — Telegram drops unread updates after ~24h. |
+| Symptom                                | Cause and fix                                                                                                                                                    |
+|----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `claude CLI cannot run at all`         | Not logged in on this machine. Run `claude`, choose "Log in with Claude account". Never set `ANTHROPIC_API_KEY`.                                                 |
+| `claude analysis failed on all models` | Usage limit reached, or the model wrote invalid JSON. Check `out/run_<date>.log` for the raw output. The fallback chain already tried every configured model.    |
+| `headlines=0`                          | RSS feeds blocked or offline. The report says `news_blind` and drops conviction a notch. Feeds are listed in `config.yaml`.                                      |
+| A holding shows no price               | The ticker does not resolve. Fix with `/alias TICKER YAHOOSYM` or `/price TICKER VALUE`. Run `portfolio.py check` to list all unresolved.                        |
+| US run exits immediately               | Normal — wrong slot, weekend or US holiday. `python3 scripts/market_calendar.py us_gate` prints the reason.                                                      |
+| `SECRET LEAK: .env is tracked by git`  | `git rm --cached .env`, commit, **and rotate the bot token in @BotFather** — the old one is in history. `.gitignore` does not untrack an already-committed file. |
+| `device role not set`                  | `echo writer > data/device_role` on the phone, `reader` on a laptop.                                                                                             |
+| `STATE_PASSPHRASE missing`             | Add it to `.env`. Without it the portfolio dump cannot be encrypted, so backup is incomplete.                                                                    |
+| Ledger exists but is empty             | `portfolio.py poll` has not run since you messaged the bot. Run it now — Telegram drops unread updates after ~24h.                                               |
 
 ---
 
@@ -145,13 +145,13 @@ silently, prints the last 25 log lines, and points you at the doctor.
 
 Severity is deliberate:
 
-| Failure | Behaviour |
-|---|---|
-| **Critical self-test** | Nothing published. The arithmetic is wrong; a plausible report is worse than silence. |
-| **Advisory self-test** | Report published, warning carried into it under 🔧 SYSTEM HEALTH. |
-| Screener, tracker, Claude, delivery | Run aborts, ⚠️ Telegram error, non-zero exit. |
-| Risk / intl / IPO / lifecycle / compliance | Warning logged, run continues. These enrich a report but do not define it. |
-| State sync | Warning logged. Data stays safe locally and retries next run. |
+| Failure                                    | Behaviour                                                                             |
+|--------------------------------------------|---------------------------------------------------------------------------------------|
+| **Critical self-test**                     | Nothing published. The arithmetic is wrong; a plausible report is worse than silence. |
+| **Advisory self-test**                     | Report published, warning carried into it under 🔧 SYSTEM HEALTH.                     |
+| Screener, tracker, Claude, delivery        | Run aborts, ⚠️ Telegram error, non-zero exit.                                         |
+| Risk / intl / IPO / lifecycle / compliance | Warning logged, run continues. These enrich a report but do not define it.            |
+| State sync                                 | Warning logged. Data stays safe locally and retries next run.                         |
 
 Logs live in `out/run_*.log`, last 30 kept. The weekly job prunes them.
 
@@ -168,7 +168,7 @@ python3 tests/run_tests.py plan       # only tests whose name matches
 python3 tests/run_tests.py -v         # show every passing test
 ```
 
-63 tests, zero dependencies (no pytest to install on a phone), no network,
+83 tests, zero dependencies (no pytest to install on a phone), no network,
 and they never touch your real data — anything needing a database builds a
 throwaway one in a temp directory.
 
@@ -213,12 +213,12 @@ any device.
 
 ### What is synced, and what never is
 
-| Synced (`state/`) | Never synced |
-|---|---|
-| `calls.sql` — track record, plain text so git can diff it | `.env` (token, passphrase) |
-| `portfolio.sql.enc` — holdings, AES-256 encrypted | `data/*.db` (live SQLite; copying mid-write corrupts it) |
-| `compliance.sql.enc` — FA peak values, encrypted | `out/`, universes, logs (all regenerable) |
-| `lessons.md` — the learning file | |
+| Synced (`state/`)                                         | Never synced                                             |
+|-----------------------------------------------------------|----------------------------------------------------------|
+| `calls.sql` — track record, plain text so git can diff it | `.env` (token, passphrase)                               |
+| `portfolio.sql.enc` — holdings, AES-256 encrypted         | `data/*.db` (live SQLite; copying mid-write corrupts it) |
+| `compliance.sql.enc` — FA peak values, encrypted          | `out/`, universes, logs (all regenerable)                |
+| `lessons.md` — the learning file                          |                                                          |
 
 ### Safety rails
 
@@ -254,6 +254,13 @@ pip install -r requirements.txt
 bash scripts/sync.sh pull
 python3 scripts/state.py status
 ```
+
+**A reader refuses to change the ledger.** `portfolio.py delete ... --yes` and
+`portfolio.py restore` print a message and do nothing unless `data/device_role`
+says `writer`: the phone is the writer, and a change made on the laptop would
+be overwritten on the next sync. Previews (`delete` without `--yes`), `list`
+and `help` are read-only and work anywhere. A missing `device_role` counts as
+`reader`.
 
 You now have the phone's exact data. To reproduce a specific day:
 

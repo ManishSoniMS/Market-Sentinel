@@ -424,6 +424,136 @@ def costs_geometry_gate_rejects_stops_inside_daily_noise():
          "a stop inside one day's range converts noise into losses")
 
 
+def _patient(**kw):
+    return _idea(current_price=100.5, **kw)
+
+
+@test
+def costs_patient_entry_rejects_chasing_strength():
+    """Regression: 69.3% of 88 calls closed red on day one because the zone
+    sat at/above price and filled on the next print."""
+    c = load("costs")
+    v = c.patient_entry_verdict(_patient(entry_zone=[100.0, 101.0]), 101.0, 2.0)
+    true(v, "a zone whose top is above price - 0.5 ATR must be rejected")
+    true("not below price" in v, "reason should name the problem: " + v)
+
+
+@test
+def costs_patient_entry_accepts_a_pullback_zone():
+    c = load("costs")
+    eq(c.patient_entry_verdict(_patient(entry_zone=[98.0, 99.0]), 99.0, 2.0),
+       "", "top 99.0 <= 100.5 x 0.99 = 99.495 must pass")
+
+
+@test
+def costs_patient_entry_mirrors_for_shorts():
+    c = load("costs")
+    below = _patient(section="short", action="SELL",
+                     entry_zone=[98.0, 99.0])
+    true(c.patient_entry_verdict(below, 98.0, 2.0),
+         "a short whose zone is below price is chasing weakness")
+    above = _patient(section="short", action="SELL",
+                     entry_zone=[102.0, 103.0])
+    eq(c.patient_entry_verdict(above, 102.0, 2.0), "",
+       "bottom 102.0 >= 100.5 x 1.01 = 101.505 must pass")
+
+
+@test
+def costs_patient_entry_fails_closed_on_unknown_volatility():
+    c = load("costs")
+    good = _patient(entry_zone=[98.0, 99.0])
+    true(c.patient_entry_verdict(good, 99.0, None), "no ATR must reject")
+    true(c.patient_entry_verdict(good, 99.0, 0), "zero ATR must reject")
+    for bad in (None, 0, -5):
+        idea = _idea(entry_zone=[98.0, 99.0])
+        idea["current_price"] = bad
+        true(c.patient_entry_verdict(idea, 99.0, 2.0),
+             f"current_price={bad!r} must reject")
+    nokey = _idea(entry_zone=[98.0, 99.0])
+    nokey.pop("current_price", None)
+    true(c.patient_entry_verdict(nokey, 99.0, 2.0), "missing price must reject")
+
+
+@test
+def costs_patient_entry_respects_the_disable_flag():
+    c = load("costs")
+    chasing = _patient(entry_zone=[100.0, 101.0])
+    saved = dict(c.GEO)
+    try:
+        c.GEO["patient_entry_enabled"] = False
+        eq(c.patient_entry_verdict(chasing, 101.0, 2.0), "",
+           "disabled gate must pass the chasing idea")
+        c.GEO["patient_entry_enabled"] = True
+        c.GEO["patient_entry_skip_invest"] = True
+        inv = _patient(section="invest", entry_zone=[100.0, 101.0])
+        eq(c.patient_entry_verdict(inv, 101.0, 2.0), "",
+           "skip_invest must exempt invest ideas")
+        true(c.patient_entry_verdict(chasing, 101.0, 2.0),
+             "skip_invest must not exempt trade ideas")
+    finally:
+        c.GEO.clear()
+        c.GEO.update(saved)
+
+
+@test
+def costs_patient_entry_appears_in_the_funnel():
+    """A gate that drops ideas anonymously is unacceptable."""
+    c = load("costs")
+    true("patient_entry" in c.GATE_LABELS, "GATE_LABELS needs the key")
+    v = c.patient_entry_verdict(_patient(entry_zone=[100.0, 101.0]), 101.0, 2.0)
+    eq(c.gate_of(f"X.NS (patient entry: {v})"), "patient_entry")
+
+
+@test
+def prompts_state_the_patient_entry_rule():
+    for name in ("analyst_prompt_daily.md", "analyst_prompt_us.md"):
+        text = open(os.path.join(SCRIPTS, name)).read()
+        true("PATIENT ENTRY" in text, f"{name} lacks the rule")
+        true("69.3%" in text, f"{name} lacks the evidence")
+        true("0.5 x atr_pct" in text, f"{name} lacks the threshold")
+        true("ACCEPTABLE" in text, f"{name} must bless unfilled ideas")
+
+
+@test
+def attribution_splits_entry_timing_by_epoch():
+    a = load("attribution")
+
+    def row(epoch, d1):
+        return {"epoch": epoch, "day1_pct": d1, "mae_pct": -3.0,
+                "mfe_pct": 2.0, "stop_distance_pct": 5.0}
+    rows = ([row("pre-epoch", -1.0)] * 3 + [row("v2.5", -1.0)] * 2
+            + [row("v2.5", 1.0)] + [row("v2.6", -1.0)] * 2)
+    out = a.entry_timing_by_epoch(rows, "v2.6")
+    eps = out["epochs"]
+    eq(list(eps)[0], "pre-epoch", "NULL-version calls are kept, listed first")
+    eq(eps["v2.5"]["calls_measured"], 3)
+    close(eps["v2.5"]["pct_red_day1"], 66.7, 0.05)
+    for k in ("calls_measured", "pct_red_day1", "avg_mae_pct",
+              "pct_within_75pct_of_stop"):
+        true(k in eps["v2.6"], f"missing {k}")
+    true("too small" in out["verdict"], out["verdict"])
+    true("%" not in out["verdict"], "small sample must not quote a percentage")
+    empty = a.entry_timing_by_epoch(rows[:3], "v2.6")
+    eq(empty["epochs"]["v2.6"]["calls_measured"], 0,
+       "an empty current epoch is shown, not hidden")
+    big = a.entry_timing_by_epoch(rows + [row("v2.6", 1.0)] * 18, "v2.6")
+    true("too small" not in big["verdict"], big["verdict"])
+
+
+@test
+def config_carries_the_patient_entry_settings():
+    import yaml
+    cfg = yaml.safe_load(open(os.path.join(ROOT, "config.yaml")))
+    geo = cfg["geometry"]
+    for k in ("patient_entry_enabled", "patient_entry_x_atr",
+              "patient_entry_skip_invest"):
+        true(k in geo, f"geometry.{k} missing from config.yaml")
+    true(0 < geo["patient_entry_x_atr"] <= 3,
+         "patient_entry_x_atr outside the sane range (0, 3]")
+    eq(geo["patient_entry_skip_invest"], False,
+       "invest exemption is an assumption, default must stay off")
+
+
 @test
 def costs_classification_gate_catches_label_drift():
     """Regression: 2-week swings were labelled 'invest' to borrow the longer
@@ -866,6 +996,189 @@ def advisory_failures_never_block_a_report():
          "advisory warnings must reach the phone, not just a log file")
 
 
+# ------------------------------------------------ v3.9: silent data failures
+def _fixture_dir(name):
+    d = os.path.join(_TMP, name)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _write_json(d, fn, obj):
+    import json
+    with open(os.path.join(d, fn), "w") as f:
+        json.dump(obj, f)
+
+
+def _lifecycle_fixture(name, n_short=50, holdings=("ADANIENSOL.NS", "TATAGOLD.NS",
+                                                   "TATSILV.NS", "TEJASNET.NS",
+                                                   "HDFCBANK.NS")):
+    lc = load("lifecycle")
+    d = _fixture_dir(name)
+    lc.OUT = d
+    lc.CACHE = os.path.join(d, "cache.json")
+    _write_json(d, "shortlist.json", {
+        "india": [{"ticker": f"SL{i}.NS"} for i in range(n_short)]})
+    _write_json(d, "portfolio.json",
+                {"positions": [{"ticker": t} for t in holdings]})
+    _write_json(d, "open_calls.json", [{"ticker": "OPEN1.NS"}])
+    return lc, list(holdings)
+
+
+@test
+def lifecycle_dossiers_holdings_before_candidates():
+    """Regression for the ADANIENSOL gap: shortlist.json was scanned first
+    (~50 names), so build(limit=40) truncated every holding away and the
+    28.6% position reached the Sunday review with no dossier."""
+    lc, held = _lifecycle_fixture("lc_order")
+    t = lc.targets()
+    for h in held:
+        true(h in t, f"holding {h} missing from targets")
+    first_candidate = min(i for i, x in enumerate(t) if x.startswith("SL"))
+    true(all(t.index(h) < first_candidate for h in held),
+         "every holding must precede every shortlist name")
+    true(t.index("OPEN1.NS") < first_candidate,
+         "open calls must precede shortlist names")
+    sel = lc.select(40)
+    true(all(h in sel for h in held), "holdings fell out of the limited build")
+
+
+@test
+def lifecycle_limit_never_truncates_real_money():
+    lc, held = _lifecycle_fixture("lc_limit")
+    sel = lc.select(2)                      # limit below the holdings count
+    true(all(h in sel for h in held), "holdings truncated by limit")
+    true("OPEN1.NS" in sel, "open call truncated by limit")
+    true(not any(x.startswith("SL") for x in sel),
+         "no shortlist budget should remain")
+    eq(len(lc.select(10)), 10, "limit still bounds the shortlist share")
+
+
+@test
+def lifecycle_reports_uncovered_holdings():
+    import contextlib
+    import io
+    lc, held = _lifecycle_fixture("lc_gap", n_short=3)
+
+    def fake(tk):
+        if tk == "ADANIENSOL.NS":
+            raise RuntimeError("boom")
+        return {"ticker": tk, "sector": "X", "present": {}}
+    lc.dossier = fake
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        doc = lc.build(limit=60)
+    unc = doc["uncovered_holdings"]
+    true("ADANIENSOL.NS" in unc, "failed holding must be listed")
+    true("fetch failed" in unc["ADANIENSOL.NS"], "reason must say why")
+    true("[lifecycle] WARN: no dossier for holding ADANIENSOL.NS"
+         in buf.getvalue(), "gap must be printed loudly")
+    true("HDFCBANK.NS" not in unc, "covered holdings must not be listed")
+
+
+def _premium_fixture(name, rows):
+    c = load("costs")
+    d = _fixture_dir(name)
+    if rows is not None:
+        _write_json(d, "intl.json", {"etf_premiums": rows})
+    c.OUT = d
+    return c
+
+
+@test
+def costs_unknown_etf_premium_blocks_publication():
+    """Regression: all three watched ETFs showed UNKNOWN and nothing stopped
+    them. An unverifiable premium must drop the idea."""
+    c = _premium_fixture("prem_unknown", [
+        {"ticker": "MON100.NS", "premium_pct": None,
+         "nav_source": "name_unmatched"}])
+    v = c.intl_etf_premium_verdict(_idea(ticker="MON100.NS"))
+    true(v, "unknown premium must be rejected")
+    true("cannot verify" in v and "unknown" in v, "reason: " + v)
+    missing = _premium_fixture("prem_nofile", None)
+    true(missing.intl_etf_premium_verdict(_idea(ticker="MON100.NS")),
+         "missing intl.json must be rejected")
+
+
+@test
+def costs_high_etf_premium_blocks_publication():
+    c = _premium_fixture("prem_high", [
+        {"ticker": "MON100.NS", "premium_pct": 15.3}])
+    true("exceeds" in c.intl_etf_premium_verdict(_idea(ticker="MON100.NS")),
+         "premium above the cap must be rejected")
+
+
+@test
+def costs_normal_etf_premium_passes():
+    c = _premium_fixture("prem_ok", [
+        {"ticker": "MON100.NS", "premium_pct": 0.8}])
+    eq(c.intl_etf_premium_verdict(_idea(ticker="MON100.NS")), "",
+       "premium inside the cap must pass")
+
+
+@test
+def costs_premium_gate_ignores_non_watchlist_tickers():
+    c = _premium_fixture("prem_other", None)
+    eq(c.intl_etf_premium_verdict(_idea(ticker="RELIANCE.NS")), "",
+       "an ordinary equity must be unaffected, even with no intl.json")
+
+
+@test
+def costs_premium_gate_appears_in_the_funnel():
+    c = load("costs")
+    true("intl_premium" in c.GATE_LABELS, "GATE_LABELS needs the key")
+    eq(c.gate_of("MON100.NS (intl premium: unknown (NAV unmatched))"),
+       "intl_premium")
+
+
+@test
+def costs_premium_gate_respects_its_flag():
+    c = _premium_fixture("prem_flag", [
+        {"ticker": "MON100.NS", "premium_pct": None}])
+    saved = dict(c.ICFG)
+    try:
+        c.ICFG["block_unknown_premium"] = False
+        eq(c.intl_etf_premium_verdict(_idea(ticker="MON100.NS")), "",
+           "flag off: unknown premium passes")
+        c.ICFG["block_unknown_premium"] = True
+        true(c.intl_etf_premium_verdict(_idea(ticker="MON100.NS")),
+             "flag on: unknown premium blocks")
+    finally:
+        c.ICFG.clear()
+        c.ICFG.update(saved)
+    eq(c.ICFG.get("block_unknown_premium"), True,
+       "config.yaml must default block_unknown_premium to true")
+
+
+@test
+def prompts_cover_unknown_etf_premium():
+    for fn in ("analyst_prompt_daily.md", "analyst_prompt_us.md"):
+        text = open(os.path.join(SCRIPTS, fn)).read()
+        true("premium is UNKNOWN" in text and "UNAVAILABLE today" in text,
+             f"{fn} must tell the analyst an UNKNOWN premium means unavailable")
+        true("uncovered_holdings" in text,
+             f"{fn} must describe lifecycle uncovered_holdings")
+
+
+@test
+def intl_parses_amfi_eight_column_rows_and_matches_names():
+    """Regression: NAV was read from column 4 (the empty plan field), so zero
+    NAVs loaded and every ETF was UNKNOWN while the fetch was healthy."""
+    i = load("intl")
+    txt = ("Scheme Code;ISIN;ISIN;Scheme Name;Plan;Option;Net Asset Value;Date\r\n"
+           "114984;INF247L01AP3;-;Motilal Oswal Nasdaq 100 ETF;;;270.8682;16-Oct-2026\r\n"
+           "149169;INF769K01HP3;-;Mirae Asset S&P 500 Top 50 ETF;;;67.1161;16-Oct-2026\r\n"
+           "149170;INF769K01HR9;-;Mirae Asset S&P 500 Top 50 ETF Fund of Fund;Direct Plan;Growth;37.5;16-Oct-2026\r\n")
+    navs = i.parse_amfi(txt)
+    eq(len(navs), 3, "all three rows must parse")
+    eq(i.match_nav("mirae asset s&p 500 top 50 etf", navs)[0], 67.1161,
+       "must pick the ETF, not its fund-of-fund sibling")
+    eq(i.match_nav("Motilal Oswal NASDAQ-100 ETF", navs)[0], 270.8682,
+       "case and punctuation must not defeat the match")
+    nav, near = i.match_nav("motilal oswal nasdaq 200 etf", navs)
+    eq(nav, None)
+    true(near, "near misses must be offered for a stale nav_name")
+
+
 @test
 def critical_tests_depend_only_on_code():
     """The rule that stops this suite blocking reports for the wrong reason.
@@ -1305,6 +1618,493 @@ def no_bsd_only_stat_flags():
             text = open(os.path.join(dirpath, fn)).read()
             true("stat -c" not in text,
                  f"{fn} uses GNU-only `stat -c`; use Python getmtime instead")
+
+
+# =====================================================================
+#  ipo.py — separate rupee budget, open applications, /ipo commands
+# =====================================================================
+_IPO_ABS = {"budget_mode": "absolute", "max_application_inr": 20000,
+            "max_position_pct": 25, "require_wallet_cash": True,
+            "max_concurrent_applications": 1, "blocked_days": 7}
+
+
+def _issue(name="ALPHA", lo=258, hi=271, lot=55, sub=None, verdict="NEUTRAL"):
+    return {"name": name, "price_band_low": lo, "price_band_high": hi,
+            "lot_size": lot, "retail_subscription_x": sub,
+            "verdict": verdict}
+
+
+def _ipo_mod(tmp: str):
+    ipo = load("ipo")
+    ipo.APPS_PATH = os.path.join(tmp, "ipo_applications.json")
+    return ipo
+
+
+@test
+def ipo_absolute_budget_makes_a_15k_lot_sizeable():
+    ipo = load("ipo")
+    a = ipo.assess(_issue(), 24000, 25000, [], cfg=_IPO_ABS)
+    eq(a["affordability"], "SIZEABLE")
+    eq(a["lots_recommended"], 1)
+    eq(a["lot_cost_inr"], 14905)
+    true(a["affordable"], "a sizeable issue must be marked affordable")
+
+
+@test
+def ipo_lot_above_budget_is_not_sizeable():
+    ipo = load("ipo")
+    a = ipo.assess(_issue(hi=200, lot=110), 24000, 25000, [], cfg=_IPO_ABS)
+    eq(a["affordability"], "NOT SIZEABLE")
+    true("₹20,000" in a["affordability_reason"],
+         "the reason must name the budget it was measured against")
+    true(not a["affordable"])
+
+
+@test
+def ipo_wallet_shortfall_is_reported_in_rupees():
+    ipo = load("ipo")
+    a = ipo.assess(_issue(), 24000, 10000, [], cfg=_IPO_ABS)
+    eq(a["affordability"], "FUND WALLET FIRST")
+    eq(a["shortfall_inr"], 4905)
+    true("/deposit" in a["affordability_reason"], "must hint at /deposit")
+
+
+@test
+def ipo_unset_wallet_does_not_block_or_pretend():
+    with __import__("tempfile").TemporaryDirectory() as tmp:
+        ipo = load("ipo")
+        a = ipo.assess(_issue(), 24000, None, [], cfg=_IPO_ABS)
+        eq(a["affordability"], "SIZEABLE",
+           "an unset wallet must not block the verdict")
+        true("Wallet not set" in (a["wallet_note"] or ""),
+             "and must say the cash was not checked")
+        # None means never deposited; a wallet drained to zero is still set
+        p, _conn = _temp_db(tmp)
+        ipo._load_script = lambda name: p
+        eq(ipo.wallet_inr(), None, "no cash rows -> unset")
+        p.record_cash(5000, "INR", "DEPOSIT")
+        p.record_cash(-5000, "INR", "BUY")
+        eq(ipo.wallet_inr(), 0.0, "a zeroed wallet is set, not unset")
+
+
+@test
+def ipo_concurrent_application_holds_the_budget():
+    import datetime as d
+    with __import__("tempfile").TemporaryDirectory() as tmp:
+        ipo = _ipo_mod(tmp)
+        ipo.record_application("ALPHA", 14905, today=d.date(2026, 10, 1))
+        held = ipo.open_applications(d.date(2026, 10, 3))
+        a = ipo.assess(_issue("BETA"), 24000, 25000, held, cfg=_IPO_ABS)
+        eq(a["affordability"], "BUDGET IN USE")
+        true("ALPHA" in a["affordability_reason"]
+             and "2026-10-08" in a["affordability_reason"],
+             "must say which IPO holds the cash and when it frees up")
+        later = ipo.open_applications(d.date(2026, 10, 9))
+        eq(later, [], "a passed release_by date counts as released")
+        b = ipo.assess(_issue("BETA"), 24000, 25000, later, cfg=_IPO_ABS)
+        eq(b["affordability"], "SIZEABLE")
+        # re-checking the issue you already applied to is not 'another' one
+        c = ipo.assess(_issue("alpha"), 24000, 25000, held, cfg=_IPO_ABS)
+        eq(c["affordability"], "SIZEABLE")
+        # the sweep persists the auto-release and reports it exactly once
+        eq([x["name"] for x in ipo.sweep_applications(d.date(2026, 10, 9))],
+           ["ALPHA"])
+        ipo.mark_release_notes_reported()
+        eq(ipo.sweep_applications(d.date(2026, 10, 9)), [])
+
+
+@test
+def ipo_recommends_one_lot_when_retail_is_oversubscribed():
+    ipo = load("ipo")
+    two_fit = _issue(hi=150, lot=60, sub=3.0)         # lot Rs 9,000
+    a = ipo.assess(two_fit, 24000, 25000, [], cfg=_IPO_ABS)
+    eq(a["max_lots"], 2)
+    eq(a["lots_recommended"], 1)
+    true("lottery" in a["retail_note"], "the card must explain why 1 lot")
+    under = ipo.assess(_issue(hi=150, lot=60, sub=0.8), 24000, 25000, [],
+                       cfg=_IPO_ABS)
+    eq(under["lots_recommended"], 2, "undersubscribed: extra lots are filled")
+    unknown = ipo.assess(_issue(hi=150, lot=60, sub=None), 24000, 25000, [],
+                         cfg=_IPO_ABS)
+    eq(unknown["lots_recommended"], 1, "unknown demand is treated as likely")
+
+
+@test
+def ipo_concentration_is_shown_but_does_not_block_in_absolute_mode():
+    ipo = load("ipo")
+    a = ipo.assess(_issue(), 24000, 25000, [], cfg=_IPO_ABS)    # 62% of book
+    eq(a["affordability"], "SIZEABLE")
+    true("62%" in a["concentration_note"]
+         and "25% single-name cap" in a["concentration_note"]
+         and "listing-day exit" in a["concentration_note"],
+         "the concentration line must be present")
+    small = ipo.assess(_issue(hi=100, lot=50), 100000, 25000, [],
+                       cfg=_IPO_ABS)
+    eq(small["concentration_note"], None, "no line when under the cap")
+
+
+@test
+def ipo_percent_mode_matches_old_behaviour():
+    ipo = load("ipo")
+    pct = dict(_IPO_ABS, budget_mode="percent")
+
+    def old(lot_cost, capital, problems, verdict):
+        if lot_cost > capital * 25 / 100:
+            return "NOT SIZEABLE FOR YOU"
+        return "DATA UNRELIABLE — VERIFY" if problems else verdict
+
+    for hi, lot, problems in ((271, 55, []), (100, 50, []), (100, 50, ["x"]),
+                              (271, 20, [])):
+        i = _issue(hi=hi, lot=lot, verdict="AVOID")
+        a = ipo.assess(i, 24000, 25000, [], problems, cfg=pct)
+        eq(a["verdict_final"], old(hi * lot, 24000, problems, "AVOID"),
+           f"percent mode drifted for lot {hi * lot}")
+        eq(a["affordable"], hi * lot <= 6000)
+        eq(a["lots_recommended"], 1)
+    # an open application must not matter in percent mode
+    held = [{"name": "ZED", "amount_blocked": 1, "release_by": "2099-01-01"}]
+    eq(ipo.assess(_issue(hi=100, lot=50), 24000, 25000, held,
+                  cfg=pct)["verdict_final"], "NEUTRAL")
+
+
+@test
+def ipo_upper_band_is_always_used():
+    ipo = load("ipo")
+    a = ipo.assess(_issue(lo=258, hi=271, lot=55), 24000, 25000, [],
+                   cfg=_IPO_ABS)
+    eq(a["lot_cost_inr"], 14905)
+    eq(a["funds_blocked_inr"], 14905)
+    true(a["lot_cost_inr"] != 14190, "lower band must never price a lot")
+
+
+@test
+def ipo_trading_days_skip_weekends_and_holidays():
+    import datetime as d
+    ipo = load("ipo")
+    # Fri 2026-10-02 bought; Sat/Sun skipped; Mon Oct 5 is day 1
+    eq(ipo.trading_days_since("2026-10-02", d.date(2026, 10, 5)), 1)
+    eq(ipo.trading_days_since("2026-10-02", d.date(2026, 10, 16)), 10)
+    eq(ipo.trading_days_since("2026-10-02", d.date(2026, 10, 16),
+                              {"2026-10-07"}), 9, "holidays are not days")
+
+
+@test
+def portfolio_ipo_allotted_registers_a_buy():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        p, conn = _temp_db(tmp)
+        ipo = _ipo_mod(tmp)
+        pf = load("portfolio")
+        pf.DB, pf._PLAN_MOD, pf._IPO_MOD = p.PDB, p, ipo
+        pf.handle("/deposit 25000")
+        pf.handle("/ipo applied X 14905")
+        eq(len(ipo.open_applications()), 1)
+        reply = pf.handle("/ipo allotted X 55 271")
+        true(reply.startswith("✅"), reply)
+        row = conn.execute("SELECT * FROM txns").fetchall()
+        eq(len(row), 1)
+        t = conn.execute("SELECT side, purpose, qty, price FROM txns"
+                         ).fetchone()
+        eq(tuple(t), ("BUY", "ipo", 55.0, 271.0))
+        fees = p.fees_for(p.asset_class("X.NS", "INR"), 14905, "BUY")["total"]
+        close(p.cash_balance()["INR"], 25000 - 14905 - fees, 0.01,
+              "wallet must move by price plus fees")
+        eq(ipo.open_applications(), [], "the application must be closed")
+        # a failed buy must leave the application open
+        pf.handle("/ipo applied Y 9000")
+        bad = pf.handle("/ipo allotted Y abc 271")
+        true(not bad.startswith("✅"))
+        eq([a["name"] for a in ipo.open_applications()], ["Y"])
+        pf.handle("/ipo released Y")
+        eq(ipo.open_applications(), [])
+
+
+@test
+def config_ipo_budget_keys_are_sane():
+    ic = load("ipo").IPO_CFG
+    true(ic.get("max_application_inr", 0) > 0, "budget must be positive")
+    true(ic.get("budget_mode") in ("absolute", "percent"),
+         "budget_mode must be 'absolute' or 'percent'")
+    true(ic.get("max_concurrent_applications", 0) >= 1,
+         "at least one application must be allowed")
+    true(ic.get("max_position_pct"), "percent mode needs max_position_pct")
+    true(ic.get("blocked_days", 0) > 0 and
+         ic.get("listing_window_trading_days", 0) > 0)
+
+
+# =====================================================================
+#  portfolio.py — list / delete / restore, soft delete, help registry
+# =====================================================================
+def _pf_env(tmp: str):
+    """portfolio.py wired to a throwaway ledger, wallet and IPO file."""
+    p, conn = _temp_db(tmp)
+    ipo = _ipo_mod(tmp)
+    pf = load("portfolio")
+    pf.DB, pf._PLAN_MOD, pf._IPO_MOD = p.PDB, p, ipo
+    pf.OUT = tmp
+    pf.ROLE_FILE = os.path.join(tmp, "device_role")
+    return pf, p, conn, ipo
+
+
+def _inr(p) -> float:
+    return p.cash_balance().get("INR", 0.0)
+
+
+def _live(conn, table="txns") -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM {table} WHERE voided_at IS NULL"
+                        ).fetchone()[0]
+
+
+@test
+def delete_trade_voids_its_cash_mirror():
+    """Regression: /delete used to remove the trade and leave its cash row,
+    so the wallet stayed debited for a purchase that no longer existed."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.handle("/deposit 25000")
+        before = _inr(p)
+        pf.handle("/buy RELIANCE 2 1400 invest")
+        true(_inr(p) < before, "the buy must debit the wallet")
+        link = conn.execute("SELECT txn_id FROM cash_txns WHERE kind='BUY'"
+                            ).fetchone()
+        eq(link[0], 1, "the cash mirror must carry the trade's id")
+        reply = pf.handle("/delete T1 confirm")
+        close(_inr(p), before, 0.001, "wallet must return to pre-buy")
+        true("C2" in reply, "the reply must name the voided cash row")
+        eq(conn.execute("SELECT COUNT(*) FROM txns").fetchone()[0], 1,
+           "soft delete: the row stays on disk")
+
+
+@test
+def deleted_trade_is_excluded_everywhere():
+    import json, tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.handle("/buy TCS 10 3500 invest")
+        pf.handle("/sell TCS 4 3600")
+        before = p.realised_this_fy()
+        true(before["sales"] == 1 and before["buckets"]["indian_equity_st"] > 0,
+             "fixture must produce a realised gain")
+        pf.handle("/delete T2 confirm")                   # void the sale
+        after = p.realised_this_fy()
+        eq(after["sales"], 0, "a voided sale is not a sale")
+        eq(after["buckets"]["indian_equity_st"], 0.0,
+           "a voided sale must not count towards tax")
+        eq(sum(l["qty"] for l in pf.lots_for("TCS.NS")), 10.0)
+        pf.handle("/delete T1 confirm")                   # now the buy
+        eq(pf.positions(with_prices=False), [], "no position")
+        eq(pf.lots_for("TCS.NS"), [], "no FIFO lot")
+        eq(p.open_lots("TCS.NS"), [], "plan.py sees no lot either")
+        pf.export()
+        with open(os.path.join(tmp, "portfolio.json")) as f:
+            eq(json.load(f)["positions"], [], "not in portfolio.json")
+
+
+@test
+def delete_refuses_to_break_fifo():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.handle("/buy TCS 10 3500 invest")
+        pf.handle("/sell TCS 6 3600")
+        for text in ("/delete T1", "/delete T1 confirm"):
+            r = pf.handle(text)
+            true("T2" in r and "Delete T2 first" in r, r)
+        eq(_live(conn), 2, "nothing may change when refused")
+
+
+@test
+def delete_requires_confirm():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.handle("/deposit 25000")
+        pf.handle("/buy TCS 2 3500 invest")
+        bal = _inr(p)
+        r = pf.handle("/delete T1")
+        true("/delete T1 confirm" in r, "preview must give the exact confirm")
+        eq(_live(conn), 1)
+        eq(_live(conn, "cash_txns"), 2)
+        eq(_inr(p), bal)
+
+
+@test
+def restore_reverses_delete():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.handle("/deposit 25000")
+        pf.handle("/buy TCS 2 3500 invest")
+        pos, bal = pf.positions(with_prices=False), _inr(p)
+        pf.handle("/delete T1 confirm")
+        pf.handle("/delete C1 confirm")           # voided on its own, earlier
+        r = pf.handle("/restore T1")
+        true(r.startswith("♻️"), r)
+        eq(pf.positions(with_prices=False), pos)
+        # the deposit was deleted separately and must stay deleted
+        close(_inr(p), bal - 25000, 0.001,
+              "restore brings back the trade's own cash row only")
+        pf.handle("/restore C1")
+        close(_inr(p), bal, 0.001)
+        true("not voided" in pf.handle("/restore T1"))
+
+
+@test
+def undo_voids_last_trade_and_its_cash():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.handle("/deposit 25000")
+        pf.handle("/buy TCS 1 3500 invest")
+        pf.handle("/buy INFY 1 1500 invest")
+        r = pf.handle("/undo")
+        true("T2" in r and "/restore T2" in r, r)
+        eq(_live(conn), 1)
+        eq(_live(conn, "cash_txns"), 2, "deposit + the first buy remain")
+        # a BUY that an existing sale needs cannot be undone
+        for row in (("2026-03-01", "ZED.NS", "BUY", 5), ("2026-04-01",
+                    "ZED.NS", "SELL", 8), ("2026-02-01", "ZED.NS", "BUY", 3)):
+            conn.execute("INSERT INTO txns (txn_date,ticker,side,qty,price,"
+                         "purpose,currency,note,created) VALUES "
+                         "(?,?,?,?,100,'invest','INR','',?)",
+                         (row[0], row[1], row[2], row[3], row[0]))
+        conn.commit()
+        last = conn.execute("SELECT MAX(id) FROM txns").fetchone()[0]
+        blocked = pf.handle("/undo")
+        true("⛔" in blocked and "sold 8" in blocked, blocked)
+        eq(conn.execute("SELECT voided_at FROM txns WHERE id=?", (last,)
+                        ).fetchone()[0], None)
+
+
+@test
+def delete_cash_entry_and_ipo_application():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, ipo = _pf_env(tmp)
+        pf.handle("/deposit 1000")
+        pf.handle("/buy TCS 1 600 invest")
+        r = pf.handle("/delete C1 confirm")
+        true("negative" in r, "a negative wallet is allowed but must be said")
+        true(_inr(p) < 0)
+        eq(conn.execute("SELECT voided_at IS NOT NULL FROM cash_txns WHERE "
+                        "id=1").fetchone()[0], 1)
+        pf.handle("/ipo applied ALPHA 14905")
+        eq(len(ipo.open_applications()), 1)
+        true("I1" in pf.handle("/list ipo"))
+        pf.handle("/delete I1 confirm")
+        eq(ipo.open_applications(), [], "a voided application holds nothing")
+        a = ipo.assess(_issue("BETA"), 24000, 25000, ipo.open_applications(),
+                       cfg=_IPO_ABS)
+        eq(a["affordability"], "SIZEABLE")
+        true("I1" in pf.handle("/list voided"))
+        pf.handle("/restore I1")
+        eq(len(ipo.open_applications()), 1)
+
+
+@test
+def bare_number_means_trade():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.handle("/buy TCS 2 3500 invest")
+        r = pf.handle("/delete 1")
+        true("Delete T1?" in r, r)
+        eq(pf.parse_id("12"), ("T", 12))
+        eq(pf.parse_id("c5"), ("C", 5))
+        eq(pf.parse_id("I3"), ("I", 3))
+        eq(pf.parse_id("x9"), None)
+
+
+@test
+def unlinked_old_trade_warns_instead_of_guessing():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        conn.execute("INSERT INTO txns (txn_date,ticker,side,qty,price,"
+                     "purpose,currency,note,created) VALUES "
+                     "('2026-01-05','TCS.NS','BUY',2,3500,'invest','INR','',"
+                     "'x')")
+        # an old-style cash row: same amount, same day, but NO link
+        conn.execute("INSERT INTO cash_txns (txn_date,currency,amount,kind,"
+                     "note,created) VALUES ('2026-01-05','INR',-7000,'BUY',"
+                     "'TCS.NS x2','x')")
+        conn.commit()
+        r = pf.handle("/delete T1 confirm")
+        true("recorded before linking existed" in r, r)
+        eq(_live(conn), 0)
+        eq(_live(conn, "cash_txns"), 1,
+           "an unlinked cash row must never be matched by amount")
+
+
+@test
+def cli_mutations_refuse_on_reader_device():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.handle("/buy TCS 2 3500 invest")
+        open(pf.ROLE_FILE, "w").write("reader\n")
+        eq(pf.cli_delete("T1", True), pf.READER_MSG)
+        true("overwritten" in pf.READER_MSG and "writer" in pf.READER_MSG)
+        eq(_live(conn), 1)
+        true("Delete T1?" in pf.cli_delete("T1", False),
+             "a preview changes nothing, so a reader may run it")
+        open(pf.ROLE_FILE, "w").write("writer\n")
+        pf.cli_delete("T1", True)
+        eq(_live(conn), 0)
+        open(pf.ROLE_FILE, "w").write("reader\n")
+        eq(pf.cli_restore("T1"), pf.READER_MSG)
+        eq(_live(conn), 0)
+
+
+@test
+def help_registry_covers_every_handled_command():
+    """The test that stops /help drifting from the handler again."""
+    import inspect, re as _re
+    pf = load("portfolio")
+    handled = set(_re.findall(r'"/([a-z_]+)"', inspect.getsource(pf.handle)))
+    names = pf.command_names()
+    eq(sorted(handled - names), [], "handled but missing from the registry")
+    eq(sorted(names - handled), [], "in the registry but never handled")
+    for c in pf.COMMANDS:
+        for k in ("command", "args", "summary", "detail", "example", "group"):
+            true(k in c, f"/{c['command']} lacks {k}")
+        true(c["group"] in pf.GROUPS, f"/{c['command']} has an unknown group")
+        true(c["example"].startswith("/" + c["command"])
+             or c["command"] in c["example"])
+
+
+@test
+def help_fits_one_telegram_message_or_is_chunked():
+    import re as _re
+    pf = load("portfolio")
+    t = load("send_telegram")
+    for text in (pf.handle("/help"), pf.handle("/help cli"),
+                 pf.handle("/help delete"), pf.handle("/help delet")):
+        for chunk in t.chunk_message(text):
+            true(len(chunk) < 4096, "chunk exceeds Telegram's limit")
+            for tag in ("b", "code", "i"):
+                eq(len(_re.findall(f"<{tag}>", chunk)),
+                   len(_re.findall(f"</{tag}>", chunk)),
+                   f"unbalanced <{tag}> in a help chunk")
+    true("/delete" in pf.handle("/help delet"), "unknown name -> closest")
+    true("terminal" in pf.handle("/help cli").lower())
+
+
+@test
+def set_menu_payload_is_valid():
+    import re as _re
+    pf = load("portfolio")
+    cmds = pf.menu_payload()["commands"]
+    true(cmds, "menu must not be empty")
+    seen = set()
+    for c in cmds:
+        true(_re.fullmatch(r"[a-z0-9_]{1,32}", c["command"]),
+             f"invalid command name {c['command']!r}")
+        true(1 <= len(c["description"]) <= 256, c["command"])
+        true(c["command"] not in seen, "duplicate menu entry")
+        seen.add(c["command"])
+    eq(seen, {c["command"] for c in pf.COMMANDS})
 
 
 # ---------------------------------------------------------------- runner

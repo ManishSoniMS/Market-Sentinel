@@ -54,7 +54,7 @@ The reason for the hard split: a language model can produce a confident,
 fluent, completely wrong number, and you would never notice. Python either
 computes the right figure or crashes. So the rule is absolute — **the model
 is never allowed to do a sum that affects your money**, and the Python code
-that does those sums has 63 automated tests behind it.
+that does those sums has 83 automated tests behind it.
 
 ## What happens each morning
 
@@ -236,15 +236,15 @@ irrelevant at this scale.
 
 ## The division of labour, precisely
 
-| Concern | Owner | Why |
-|---|---|---|
-| Which stocks are interesting | `screener.py` | Mechanical, reproducible, no judgement needed |
-| Multi-year fundamentals | `lifecycle.py` | API data; the model would hallucinate figures |
-| News, sentiment, rumour credibility | Claude | Needs language understanding |
-| Thesis, entry/stop/target levels | Claude | Needs judgement |
-| Whether those levels are sane | `costs.py` | Must be unarguable |
-| Fees, tax, position sizing, FX | `plan.py` | Must be exact |
-| Grading past calls | `tracker.py`, `scorecard.py` | Must be immune to optimism |
+| Concern                             | Owner                        | Why                                           |
+|-------------------------------------|------------------------------|-----------------------------------------------|
+| Which stocks are interesting        | `screener.py`                | Mechanical, reproducible, no judgement needed |
+| Multi-year fundamentals             | `lifecycle.py`               | API data; the model would hallucinate figures |
+| News, sentiment, rumour credibility | Claude                       | Needs language understanding                  |
+| Thesis, entry/stop/target levels    | Claude                       | Needs judgement                               |
+| Whether those levels are sane       | `costs.py`                   | Must be unarguable                            |
+| Fees, tax, position sizing, FX      | `plan.py`                    | Must be exact                                 |
+| Grading past calls                  | `tracker.py`, `scorecard.py` | Must be immune to optimism                    |
 
 The boundary is enforced in `CLAUDE.md`, which the headless process reads
 every invocation: *"Python owns all arithmetic: fees, tax, position sizing,
@@ -252,24 +252,24 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 
 ## The scripts
 
-| Script | Role |
-|---|---|
-| `screener.py` | Downloads 1y OHLCV for the universe, computes RSI/ATR/SMA/volume metrics, scores a TRADE and an INVEST score per name, writes the shortlist. Also builds market context: indices, commodities, crypto, RSS headlines, and a **per-market regime** (India from NIFTY, US from S&P 500). |
-| `lifecycle.py` | Per-asset dossier: revenue/profit trajectory, margin direction, loss years, one-off-profit detection, max drawdown and recovery months, valuation vs the asset's own 5y median, sector PE median, debt direction, interest coverage, consensus spread, and an 8-component durability score. Cached ~20h. |
-| `costs.py` | Round-trip cost models per venue and ticket size; the geometry, classification, stop-cap, risk-budget and net-edge gates; the funnel record. |
-| `plan.py` | Rupee-exact buy/sell planning. FIFO lots, marginal tax against the real annual book, Sec 112A allowance, set-off ordering, per-asset holding periods, FX with per-transaction stored rates, cash ledger. |
-| `tracker.py` | Append-only call log in SQLite; daily evaluation against real prices; time exits; runaway cancellation; exports for the analyst. |
-| `scorecard.py` | Weekly performance by segment and ruleset epoch, index benchmarks, invariant guards on cumulative counters. |
-| `attribution.py` | Follow-through, P&L attribution between system picks and your own, maximum adverse excursion. |
-| `risk.py` | Factor regression, correlation clustering, risk contribution vs capital weight, historical VaR, scenario stress tests. |
-| `portfolio.py` | Telegram command intake (`/buy`, `/sell`, `/wallet`, `/fx`…), the transaction ledger, FIFO-derived positions, price resolution. |
-| `intl.py` | Route cost comparison by amount, AMFI NAV premium checks on India-listed global ETFs, crossover analysis. |
-| `compliance.py` | Daily foreign-asset snapshots (peak value cannot be reconstructed later), LRS remittance log, Schedule FA figures. |
-| `ipo.py` | Mainboard IPO affordability, allotment probability, net-of-tax listing gain, expected value. |
-| `market_calendar.py` | NSE/NYSE open/closed, the US session in IST, and the DST-aware slot gate. NYSE holidays are **computed from rules**, not read from a list. |
-| `send_telegram.py` | Renders each report type; chunks on line boundaries so HTML tags never split; non-zero exit on delivery failure. |
-| `state.py`, `sync.sh` | Text dumps of the databases, AES-256 encryption of the holdings dump, push/pull against a private git repo. |
-| `doctor.sh` | Environment, packages, network, secrets, delivery, data, self-test, git and scheduler checks, each with its exact fix. |
+| Script                | Role                                                                                                                                                                                                                                                                                                     |
+|-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `screener.py`         | Downloads 1y OHLCV for the universe, computes RSI/ATR/SMA/volume metrics, scores a TRADE and an INVEST score per name, writes the shortlist. Also builds market context: indices, commodities, crypto, RSS headlines, and a **per-market regime** (India from NIFTY, US from S&P 500).                   |
+| `lifecycle.py`        | Per-asset dossier: revenue/profit trajectory, margin direction, loss years, one-off-profit detection, max drawdown and recovery months, valuation vs the asset's own 5y median, sector PE median, debt direction, interest coverage, consensus spread, and an 8-component durability score. Cached ~20h. |
+| `costs.py`            | Round-trip cost models per venue and ticket size; the geometry, patient-entry, ETF-premium, classification, stop-cap, risk-budget and net-edge gates; the funnel record.                                                                                                                                 |
+| `plan.py`             | Rupee-exact buy/sell planning. FIFO lots, marginal tax against the real annual book, Sec 112A allowance, set-off ordering, per-asset holding periods, FX with per-transaction stored rates, cash ledger.                                                                                                 |
+| `tracker.py`          | Append-only call log in SQLite; daily evaluation against real prices; time exits; runaway cancellation; exports for the analyst.                                                                                                                                                                         |
+| `scorecard.py`        | Weekly performance by segment and ruleset epoch, index benchmarks, invariant guards on cumulative counters.                                                                                                                                                                                              |
+| `attribution.py`      | Follow-through, P&L attribution between system picks and your own, maximum adverse excursion.                                                                                                                                                                                                            |
+| `risk.py`             | Factor regression, correlation clustering, risk contribution vs capital weight, historical VaR, scenario stress tests.                                                                                                                                                                                   |
+| `portfolio.py`        | Telegram command intake (`/buy`, `/sell`, `/wallet`, `/fx`…), the transaction ledger, FIFO-derived positions, price resolution.                                                                                                                                                                          |
+| `intl.py`             | Route cost comparison by amount, AMFI NAV premium checks on India-listed global ETFs, crossover analysis.                                                                                                                                                                                                |
+| `compliance.py`       | Daily foreign-asset snapshots (peak value cannot be reconstructed later), LRS remittance log, Schedule FA figures.                                                                                                                                                                                       |
+| `ipo.py`              | Mainboard IPO affordability, allotment probability, net-of-tax listing gain, expected value.                                                                                                                                                                                                             |
+| `market_calendar.py`  | NSE/NYSE open/closed, the US session in IST, and the DST-aware slot gate. NYSE holidays are **computed from rules**, not read from a list.                                                                                                                                                               |
+| `send_telegram.py`    | Renders each report type; chunks on line boundaries so HTML tags never split; non-zero exit on delivery failure.                                                                                                                                                                                         |
+| `state.py`, `sync.sh` | Text dumps of the databases, AES-256 encryption of the holdings dump, push/pull against a private git repo.                                                                                                                                                                                              |
+| `doctor.sh`           | Environment, packages, network, secrets, delivery, data, self-test, git and scheduler checks, each with its exact fix.                                                                                                                                                                                   |
 
 ## The gates, with their actual thresholds
 
@@ -319,13 +319,13 @@ information is its own failure mode.
 
 The part most likely to be quietly wrong elsewhere.
 
-| Asset class | Long-term after | Long-term rate | Short-term rate | ₹1.25L allowance |
-|---|---|---|---|---|
-| Indian listed equity | 365 days | 13% (Sec 112A) | 20.8% (Sec 111A) | Yes |
-| Foreign shares | **730 days** | 12.5% (Sec 112) | Slab (~31.2%) | **No** |
-| Gold/silver ETFs | **730 days** | 12.5% | Slab (~31.2%) | **No** |
-| Crypto (VDA) | n/a | 31.2% flat | 31.2% flat | No, and no set-off at all |
-| Intraday shorts | n/a | Speculative income at slab | | No |
+| Asset class          | Long-term after | Long-term rate             | Short-term rate  | ₹1.25L allowance          |
+|----------------------|-----------------|----------------------------|------------------|---------------------------|
+| Indian listed equity | 365 days        | 13% (Sec 112A)             | 20.8% (Sec 111A) | Yes                       |
+| Foreign shares       | **730 days**    | 12.5% (Sec 112)            | Slab (~31.2%)    | **No**                    |
+| Gold/silver ETFs     | **730 days**    | 12.5%                      | Slab (~31.2%)    | **No**                    |
+| Crypto (VDA)         | n/a             | 31.2% flat                 | 31.2% flat       | No, and no set-off at all |
+| Intraday shorts      | n/a             | Speculative income at slab |                  | No                        |
 
 Three details that are easy to get wrong and are implemented here:
 
@@ -379,7 +379,7 @@ of damage; each produced plausible, wrong output.
 
 So robustness here means making wrong answers loud:
 
-- **63 self-tests** run before anything expensive, in both run scripts and in
+- **83 self-tests** run before anything expensive, in both run scripts and in
   the doctor. No network, no dependencies, and they never touch real data.
 - **Two severity tiers.** *Critical* failures (wrong arithmetic, broken
   delivery) stop the run and publish nothing. *Advisory* failures (setup,
@@ -396,15 +396,15 @@ So robustness here means making wrong answers loud:
 
 ## Data and state
 
-| Location | Contents | Backed up |
-|---|---|---|
-| `data/calls.db` | Call log and evaluations — the track record | Yes, plain-text SQL dump (git can diff it) |
-| `data/portfolio.db` | Transaction ledger and cash ledger | Yes, AES-256 encrypted |
-| `data/compliance.db` | Daily foreign-asset snapshots, LRS log | Yes, encrypted — peak values are irreplaceable |
-| `data/lessons.md` | Post-mortem lessons, max 10 active | Yes |
-| `data/universe_*.csv` | Screening universes | No — regenerable |
-| `out/*` | Reports, logs, JSON handoffs | No — regenerable |
-| `.env` | Bot token, passphrase | **Never** — gitignored by design |
+| Location              | Contents                                    | Backed up                                      |
+|-----------------------|---------------------------------------------|------------------------------------------------|
+| `data/calls.db`       | Call log and evaluations — the track record | Yes, plain-text SQL dump (git can diff it)     |
+| `data/portfolio.db`   | Transaction ledger and cash ledger          | Yes, AES-256 encrypted                         |
+| `data/compliance.db`  | Daily foreign-asset snapshots, LRS log      | Yes, encrypted — peak values are irreplaceable |
+| `data/lessons.md`     | Post-mortem lessons, max 10 active          | Yes                                            |
+| `data/universe_*.csv` | Screening universes                         | No — regenerable                               |
+| `out/*`               | Reports, logs, JSON handoffs                | No — regenerable                               |
+| `.env`                | Bot token, passphrase                       | **Never** — gitignored by design               |
 
 Positions are always *derived* from the append-only transaction ledger using
 FIFO, never stored. This means history cannot drift, a mistyped trade can be

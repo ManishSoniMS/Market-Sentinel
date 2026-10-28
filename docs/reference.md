@@ -25,7 +25,7 @@ bash scripts/run_weekly.sh             # scorecard + week ahead, safe any day
 ### Check health
 
 ```bash
-python3 tests/run_tests.py             # 63 self-tests, ~2s
+python3 tests/run_tests.py             # 83 self-tests, ~2s
 python3 tests/run_tests.py plan        # only matching tests
 python3 tests/run_tests.py -v          # show passes too
 bash scripts/doctor.sh                 # every requirement + exact fixes
@@ -46,6 +46,12 @@ python3 scripts/market_calendar.py us_gate   # would this moment run?
 python3 scripts/portfolio.py poll            # read Telegram commands
 python3 scripts/portfolio.py check           # full ledger diagnostic
 python3 scripts/portfolio.py export          # → out/portfolio.json
+python3 scripts/portfolio.py list [n|trades|cash|ipo|voided]
+python3 scripts/portfolio.py delete T12      # preview only
+python3 scripts/portfolio.py delete T12 --yes  # void (writer device only)
+python3 scripts/portfolio.py restore T12     # un-void (writer device only)
+python3 scripts/portfolio.py help            # Telegram + terminal command lists
+python3 scripts/portfolio.py set-menu        # push the "/" command menu to Telegram
 
 python3 scripts/plan.py buy  RELIANCE.NS 10000
 python3 scripts/plan.py sell RELIANCE.NS 18 1650
@@ -71,9 +77,28 @@ python3 scripts/attribution.py report        # follow-through, MAE, P&L split
 python3 scripts/scorecard.py                 # weekly performance
 python3 scripts/intl.py routes 50000         # cheapest global route
 python3 scripts/intl.py premium              # ETF premium vs NAV
-python3 scripts/ipo.py check                 # affordable lot size
+python3 scripts/ipo.py check                 # IPO budget, wallet, open applications
 python3 scripts/ipo.py calendar              # live mainboard issues
 ```
+
+### IPO Telegram commands
+
+Full command list: [portfolio-and-tax.md](portfolio-and-tax.md#every-telegram-command).
+
+```
+/ipo                               list open applications
+/ipo applied <NAME> <AMOUNT>       record an application (blocks the budget)
+/ipo released <NAME>               funds unblocked (not allotted, or refunded)
+/ipo allotted <NAME> <QTY> <PRICE> allotted: closes it AND registers a /buy [ipo]
+```
+
+`/list`, `/delete ID [confirm]`, `/restore ID`, `/undo` and `/help [command|cli]`
+cover all three ledgers (`T` trade, `C` cash, `I` IPO application); deletes are
+soft. Run `portfolio.py set-menu` once, and again whenever commands change, so
+they appear when you type `/` in Telegram.
+
+Open applications live in `data/ipo_applications.json`. `ipo` is now an
+accepted purpose wherever `trade|invest|crypto` is.
 
 ### Calls and compliance
 
@@ -165,7 +190,7 @@ market-sentinel/
 │   ├── state.py               database dumps + encryption
 │   └── fetch_universe.py      rebuild screening universes
 │
-├── tests/run_tests.py         63 self-tests, no deps, no network
+├── tests/run_tests.py         83 self-tests, no deps, no network
 ├── cron/setup_cron.sh         schedule installer
 │
 ├── data/
@@ -225,12 +250,20 @@ geometry:
   stop_min_x_atr: 1.8           # stop ≥ 1.8 × ATR%
   expected_move_window_cap: 90  # cap the √ window for invest ideas
   min_net_rr: 1.2               # minimum reward:risk after costs and tax
+  patient_entry_enabled: true   # master switch for the patient-entry gate
+  patient_entry_x_atr: 0.5      # longs: zone top <= price x (1 - 0.5 x ATR%)
+  patient_entry_skip_invest: false  # true exempts invest ideas (untested)
 ```
+
+The patient-entry gate (v3.8) drops a long whose entry zone sits within
+`patient_entry_x_atr` ATRs of the current price, and mirrors for shorts. It
+fails closed when ATR or `current_price` is missing. Unfilled ideas expire;
+the weekly scorecard's "Expired untriggered" line is how that cost shows up.
 
 ### Measurement
 
 ```yaml
-ruleset_version: "v2.5"      # bump ONLY when rules change what gets published
+ruleset_version: "v2.6"      # bump ONLY when rules change what gets published
 ```
 
 ### Sizing
@@ -300,6 +333,8 @@ intl:
     wire_fee_inr: 0
   rates: ...                        # LTCG/STCG, TCS, holding periods
   compliance: ...                   # FA thresholds
+  max_acceptable_premium_pct: 2.0   # ETF premium above this is dropped
+  block_unknown_premium: true       # v3.9: unmeasurable premium is dropped too
   etf_watchlist: ...                # tickers whose NAV premium is tracked
 ```
 
@@ -308,7 +343,13 @@ intl:
 ```yaml
 ipo:
   enabled: true
-  max_position_pct: 25          # one lot may not exceed this % of capital
+  budget_mode: "absolute"       # "absolute" = max_application_inr; "percent" = old rule
+  max_application_inr: 20000    # most you will commit to ONE IPO
+  max_position_pct: 25          # percent mode: cap on one lot; absolute mode: info only
+  require_wallet_cash: true     # lot must fit the INR wallet (skipped until /deposit)
+  max_concurrent_applications: 1  # ASBA blocks cash for days
+  blocked_days: 7               # /ipo applied assumes cash is held this long
+  listing_window_trading_days: 10 # 'ipo' holdings get a listing-day decision
   assumed_capital_inr: 25000    # fallback if portfolio.json is missing
   min_days_before_close: 1
   analyse_sme: false            # SME lots are ~₹1.2L, out of range
@@ -334,53 +375,53 @@ timezone: "Asia/Kolkata"
 
 All regenerable; none backed up.
 
-| File | Written by | Contents |
-|---|---|---|
-| `market_context.json` | screener | indices, commodities, crypto, headlines, per-market regimes, data-quality flags |
-| `shortlist.json` | screener | `india` and `us` candidate sections with technical metrics |
-| `lifecycle.json` | lifecycle | per-asset past/present facts, durability, flags |
-| `portfolio.json` | portfolio | your real positions, P&L, wallet snapshot |
-| `risk.json` | risk | factor exposures, correlations, VaR, stress tests |
-| `intl.json` | intl | route costs, ETF premiums, LRS headroom |
-| `open_calls.json` | tracker | calls still open or pending |
-| `closed_this_week.json` | tracker | post-mortem input |
-| `market_status.json` | market_calendar | open/closed flags, US session in IST |
-| `ipo_raw.json`, `ipo.json` | ipo | the feed and the computed analysis |
-| `report.json` | Claude | the India research output |
-| `report_us.json` | Claude | the US research output |
-| `week_ahead.json` | Claude | Sunday calendar and levels |
-| `scorecard.json` | scorecard | weekly performance, epochs, invariants |
-| `attribution.json` | attribution | follow-through, MAE, P&L split |
-| `health_warnings.txt` | run scripts | advisory self-test failures to surface |
-| `run_*.log` | run scripts | full run logs, last 30 kept |
+| File                       | Written by      | Contents                                                                        |
+|----------------------------|-----------------|---------------------------------------------------------------------------------|
+| `market_context.json`      | screener        | indices, commodities, crypto, headlines, per-market regimes, data-quality flags |
+| `shortlist.json`           | screener        | `india` and `us` candidate sections with technical metrics                      |
+| `lifecycle.json`           | lifecycle       | per-asset past/present facts, durability, flags                                 |
+| `portfolio.json`           | portfolio       | your real positions, P&L, wallet snapshot                                       |
+| `risk.json`                | risk            | factor exposures, correlations, VaR, stress tests                               |
+| `intl.json`                | intl            | route costs, ETF premiums, LRS headroom                                         |
+| `open_calls.json`          | tracker         | calls still open or pending                                                     |
+| `closed_this_week.json`    | tracker         | post-mortem input                                                               |
+| `market_status.json`       | market_calendar | open/closed flags, US session in IST                                            |
+| `ipo_raw.json`, `ipo.json` | ipo             | the feed and the computed analysis                                              |
+| `report.json`              | Claude          | the India research output                                                       |
+| `report_us.json`           | Claude          | the US research output                                                          |
+| `week_ahead.json`          | Claude          | Sunday calendar and levels                                                      |
+| `scorecard.json`           | scorecard       | weekly performance, epochs, invariants                                          |
+| `attribution.json`         | attribution     | follow-through, MAE, P&L split                                                  |
+| `health_warnings.txt`      | run scripts     | advisory self-test failures to surface                                          |
+| `run_*.log`                | run scripts     | full run logs, last 30 kept                                                     |
 
 ---
 
 ## Glossary
 
-| Term | Meaning |
-|---|---|
-| **ATR** | Average True Range — how much a stock typically moves in a day, as a %. Every stop and target is scaled by it. |
-| **Geometry gate** | Rejects targets that are not reachable at the asset's own volatility, and stops that sit inside daily noise. |
+| Term                    | Meaning                                                                                                         |
+|-------------------------|-----------------------------------------------------------------------------------------------------------------|
+| **ATR**                 | Average True Range — how much a stock typically moves in a day, as a %. Every stop and target is scaled by it.  |
+| **Geometry gate**       | Rejects targets that are not reachable at the asset's own volatility, and stops that sit inside daily noise.    |
 | **Classification gate** | Enforces that the section label matches the stated horizon, so a 2-week trade cannot be labelled an investment. |
-| **Net edge** | Expected return after all costs *and* tax. The only figure that decides whether an idea publishes. |
-| **MAE** | Maximum Adverse Excursion — how far a call went underwater before recovering. Diagnoses entry timing. |
-| **Ruleset epoch** | A version marker so a rule change can be measured honestly without erasing history. |
-| **Funnel** | screened → considered → proposed → published, with a named reason for every drop. |
-| **Portfolio governor** | Advisory cap on simultaneous open calls; past the cap, every new idea must name a position to exit. |
-| **Durability score** | 0–100 from eight named fundamental components. A checklist, not a forecast. |
-| **Follow-through** | Share of your real money actually in names the system recommended. |
-| **FIFO lot** | First-in-first-out tax lot. Positions are always derived from the ledger this way, never stored. |
-| **Marginal tax** | Tax this sale *adds* to your year, given what you have already realised. Correct where a flat rate is not. |
-| **Sec 112A** | Indian listed equity LTCG, 12.5% + cess, with a ₹1.25 lakh annual exemption. |
-| **Sec 112** | LTCG on foreign shares and non-equity funds, 12.5%, **no** exemption. |
-| **Sec 115BBH** | Crypto/VDA taxation. 30% + cess flat, and losses offset nothing. |
-| **LRS** | Liberalised Remittance Scheme — $250k/year for overseas investment. |
-| **TCS** | Tax Collected at Source, 2% above ₹10 lakh of LRS remittance. Creditable against your tax. |
-| **Schedule FA** | Annual ITR disclosure of foreign assets. Calendar year, peak value, ITR-2/3 only. |
-| **GMP** | Grey Market Premium on an IPO. Unofficial, unregulated, frequently manipulated. |
-| **ASBA** | The IPO application mechanism that blocks funds in your bank account. |
-| **OFS** | Offer For Sale — IPO proceeds going to existing shareholders, not into the business. |
+| **Net edge**            | Expected return after all costs *and* tax. The only figure that decides whether an idea publishes.              |
+| **MAE**                 | Maximum Adverse Excursion — how far a call went underwater before recovering. Diagnoses entry timing.           |
+| **Ruleset epoch**       | A version marker so a rule change can be measured honestly without erasing history.                             |
+| **Funnel**              | screened → considered → proposed → published, with a named reason for every drop.                               |
+| **Portfolio governor**  | Advisory cap on simultaneous open calls; past the cap, every new idea must name a position to exit.             |
+| **Durability score**    | 0–100 from eight named fundamental components. A checklist, not a forecast.                                     |
+| **Follow-through**      | Share of your real money actually in names the system recommended.                                              |
+| **FIFO lot**            | First-in-first-out tax lot. Positions are always derived from the ledger this way, never stored.                |
+| **Marginal tax**        | Tax this sale *adds* to your year, given what you have already realised. Correct where a flat rate is not.      |
+| **Sec 112A**            | Indian listed equity LTCG, 12.5% + cess, with a ₹1.25 lakh annual exemption.                                    |
+| **Sec 112**             | LTCG on foreign shares and non-equity funds, 12.5%, **no** exemption.                                           |
+| **Sec 115BBH**          | Crypto/VDA taxation. 30% + cess flat, and losses offset nothing.                                                |
+| **LRS**                 | Liberalised Remittance Scheme — $250k/year for overseas investment.                                             |
+| **TCS**                 | Tax Collected at Source, 2% above ₹10 lakh of LRS remittance. Creditable against your tax.                      |
+| **Schedule FA**         | Annual ITR disclosure of foreign assets. Calendar year, peak value, ITR-2/3 only.                               |
+| **GMP**                 | Grey Market Premium on an IPO. Unofficial, unregulated, frequently manipulated.                                 |
+| **ASBA**                | The IPO application mechanism that blocks funds in your bank account.                                           |
+| **OFS**                 | Offer For Sale — IPO proceeds going to existing shareholders, not into the business.                            |
 
 ---
 

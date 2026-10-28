@@ -217,9 +217,28 @@ def fees_for(klass: str, value_inr: float, side: str,
 
 
 # ------------------------------------------------------------------- lots
+# Additive columns for soft delete and the trade<->cash link. portfolio.py
+# carries the same list in its MIGRATIONS; both guard on the table existing,
+# because whichever script opens the database first must not break the other.
+SOFT_DELETE_COLUMNS = [
+    ("txns", "voided_at", "TEXT"),
+    ("cash_txns", "voided_at", "TEXT"),
+    ("cash_txns", "txn_id", "INTEGER"),
+]
+
+
+def ensure_columns(conn) -> None:
+    for table, col, decl in SOFT_DELETE_COLUMNS:
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if have and col not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            conn.commit()
+
+
 def db():
     conn = sqlite3.connect(PDB)
     conn.row_factory = sqlite3.Row
+    ensure_columns(conn)
     return conn
 
 
@@ -237,8 +256,8 @@ def open_lots(ticker: str) -> list:
     if not os.path.exists(PDB):
         return []
     rows = db().execute(
-        "SELECT * FROM txns WHERE ticker=? ORDER BY txn_date, id",
-        (ticker,)).fetchall()
+        "SELECT * FROM txns WHERE ticker=? AND voided_at IS NULL "
+        "ORDER BY txn_date, id", (ticker,)).fetchall()
     lots = []
     for r in rows:
         if r["side"] == "BUY":
@@ -272,12 +291,13 @@ def realised_this_fy(fy: str | None = None) -> dict:
                 "crypto_losses_unusable": 0.0}
     conn = db()
     tickers = [r["ticker"] for r in
-               conn.execute("SELECT DISTINCT ticker FROM txns")]
+               conn.execute("SELECT DISTINCT ticker FROM txns "
+                            "WHERE voided_at IS NULL")]
     sales = 0
     for t in tickers:
         rows = conn.execute(
-            "SELECT * FROM txns WHERE ticker=? ORDER BY txn_date, id",
-            (t,)).fetchall()
+            "SELECT * FROM txns WHERE ticker=? AND voided_at IS NULL "
+            "ORDER BY txn_date, id", (t,)).fetchall()
         lots = []
         for r in rows:
             if r["side"] == "BUY":
@@ -428,6 +448,7 @@ def cash_db():
     conn = sqlite3.connect(PDB)
     conn.executescript(CASH_SCHEMA)
     conn.row_factory = sqlite3.Row
+    ensure_columns(conn)
     return conn
 
 
@@ -436,19 +457,22 @@ def cash_balance() -> dict:
     conn = cash_db()
     rows = conn.execute(
         "SELECT currency, ROUND(SUM(amount), 2) bal FROM cash_txns "
-        "GROUP BY currency").fetchall()
+        "WHERE voided_at IS NULL GROUP BY currency").fetchall()
     return {r["currency"]: r["bal"] for r in rows if abs(r["bal"] or 0) > 1e-9}
 
 
 def record_cash(amount: float, currency: str, kind: str, note: str = "",
-                date: str | None = None) -> None:
+                date: str | None = None, txn_id: int | None = None) -> int:
+    """Append a cash row; txn_id links a trade's mirror to the trade so a
+    delete can void both. Returns the new cash id."""
     conn = cash_db()
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO cash_txns (txn_date, currency, amount, kind, note, "
-        "created) VALUES (?,?,?,?,?,?)",
+        "created, txn_id) VALUES (?,?,?,?,?,?,?)",
         (date or dt.date.today().isoformat(), currency.upper(), amount, kind,
-         note, dt.datetime.now().isoformat(timespec="seconds")))
+         note, dt.datetime.now().isoformat(timespec="seconds"), txn_id))
     conn.commit()
+    return cur.lastrowid
 
 
 # ------------------------------------------------------------- plan a buy

@@ -56,12 +56,12 @@ hypothetical.
 
 Read the verdicts literally:
 
-| | Meaning |
-|---|---|
+|             | Meaning                                                                                                        |
+|-------------|----------------------------------------------------------------------------------------------------------------|
 | ✅ **HOLD** | Thesis intact. Note that HOLD next to an already-met exit trigger is forbidden — if you see it, that is a bug. |
-| ➕ **ADD** | Weekly only. Thesis strengthened and room exists under the caps. |
-| ✂️ **TRIM** | Usually *risk* concentration, not a price view. Read the reason. |
-| 🚪 **EXIT** | Thesis broken. Stated plainly, never softened. |
+| ➕ **ADD**  | Weekly only. Thesis strengthened and room exists under the caps.                                               |
+| ✂️ **TRIM** | Usually *risk* concentration, not a price view. Read the reason.                                               |
+| 🚪 **EXIT** | Thesis broken. Stated plainly, never softened.                                                                 |
 
 The 🧾 tax note appears when timing matters — "302 days to 12-month LTCG"
 means waiting cuts tax from 20.8% to 13% on an Indian equity gain. It never
@@ -107,17 +107,17 @@ BUY @ ₹1400–₹1425  (now ₹1420, Δentry 0.35%)
 💼 Alloc 12% | min ₹5000 | Valuation: fair (PE 22.4 vs own median 19.1)
 ```
 
-| Line | What it tells you |
-|---|---|
-| Section badge | 🏦 INVEST (≥3 months) · ⚡ TRADE (≤2 months) · 🪙 CRYPTO · 🔻 SHORT. The label is enforced against the stated horizon — it cannot be gamed. |
-| Risk tier | 🟢 LOW · 🟡 MEDIUM · 🔴 HIGH |
-| **BUY @ zone** | The entry range. `Δentry` is how far the current price sits from the zone mid. |
-| 🎯 **T1 / T2** | Targets. T1 is the one every gate and grade is computed against. |
-| 🛑 **SL** | Stop-loss. Guaranteed to be ≥1.8× the stock's daily range, so noise alone cannot trigger it. |
-| **R:R** | Gross reward-to-risk. The *net* figure below matters more. |
-| ⏱ | Stated horizon. Drives the hold window, the geometry gate and the tax rate. |
-| **Alloc** | Suggested share of capital, auto-reduced to keep ≤1.2% of capital at risk. |
-| **Valuation** | Against the asset's *own* 5-year median first, then the sector. |
+| Line           | What it tells you                                                                                                                           |
+|----------------|---------------------------------------------------------------------------------------------------------------------------------------------|
+| Section badge  | 🏦 INVEST (≥3 months) · ⚡ TRADE (≤2 months) · 🪙 CRYPTO · 🔻 SHORT. The label is enforced against the stated horizon — it cannot be gamed. |
+| Risk tier      | 🟢 LOW · 🟡 MEDIUM · 🔴 HIGH                                                                                                                |
+| **BUY @ zone** | The entry range. `Δentry` is how far the current price sits from the zone mid.                                                              |
+| 🎯 **T1 / T2** | Targets. T1 is the one every gate and grade is computed against.                                                                            |
+| 🛑 **SL**      | Stop-loss. Guaranteed to be ≥1.8× the stock's daily range, so noise alone cannot trigger it.                                                |
+| **R:R**        | Gross reward-to-risk. The *net* figure below matters more.                                                                                  |
+| ⏱              | Stated horizon. Drives the hold window, the geometry gate and the tax rate.                                                                 |
+| **Alloc**      | Suggested share of capital, auto-reduced to keep ≤1.2% of capital at risk.                                                                  |
+| **Valuation**  | Against the asset's *own* 5-year median first, then the sector.                                                                             |
 
 ```
 🧾 Net after costs+tax: 6.21% (gross 8.07%, breakeven 0.93%, tax 13.0%,
@@ -202,15 +202,24 @@ The most informative block in a quiet report.
 
 Read the **cause line** first:
 
-| Cause | Meaning |
-|---|---|
-| 🌧 **Market-driven** | Claude researched candidates and rejected them. The market offered nothing. |
-| ⚙️ **System-driven** | Claude proposed ideas and the gates removed them. Worth watching — if this happens repeatedly, the rules may be too tight. |
-| 📭 **Nothing reached consideration** | The screen itself found nothing. Usually a dead tape or a data problem. |
+| Cause                                | Meaning                                                                                                                    |
+|--------------------------------------|----------------------------------------------------------------------------------------------------------------------------|
+| 🌧 **Market-driven**                 | Claude researched candidates and rejected them. The market offered nothing.                                                |
+| ⚙️ **System-driven**                 | Claude proposed ideas and the gates removed them. Worth watching — if this happens repeatedly, the rules may be too tight. |
+| 📭 **Nothing reached consideration** | The screen itself found nothing. Usually a dead tape or a data problem.                                                    |
 
 Then the per-candidate stages: `regime`, `lesson` (a rule in
 `data/lessons.md`, cited by number), `theme_cap`, `catalyst`, `valuation`,
 `geometry`, `news`, `fx_cost`.
+
+Gate labels you may see: `label didn't match holding period`, `target
+unreachable / stop inside noise`, `entry not patient enough (chasing
+strength)` (v3.8), `ETF premium unverified or above cap` (v3.9), `stop too far away`, `reward too small vs risk after costs`,
+`profit too small after costs & tax`, `book already full`.
+
+The weekly 🔬 block also shows day-one redness per ruleset epoch, e.g.
+`v2.5: 69.3% red day one (88 calls)` against `v2.6: ... — sample still
+small`. Below 20 measured calls it refuses to quote a conclusion.
 
 Gate drops are listed separately, with plain-language labels — "target
 unreachable / stop inside noise", "profit too small after costs & tax".
@@ -261,12 +270,16 @@ On a blank evening:
 Only for mainboard issues, open or opening within three days.
 
 ```
-🏛 IPO WATCH (your capital ₹23,838 → max lot ₹5,959 at the 25% cap)
+🏛 IPO WATCH (IPO budget ₹20,000 per application)
 
-🚫 HD Fire Protect Ltd — NOT SIZEABLE FOR YOU
+🟡 HD Fire Protect Ltd — NEUTRAL
 ├ ₹258–271 | lot 55 = ₹14,905 (62.5% of your book) | closes 2026-10-15
-├ 🚫 One lot is 62.5% of your capital — far past the 25% cap. Analysis
-│    below is for learning, not for acting.
+├ ✅ 1 lot = ₹14,905 blocked for ~7 days (budget fits 1, wallet fits 1).
+├ 🎟 Retail is oversubscribed or likely to be: allotment is a lottery for one
+│    minimum lot per applicant, so extra lots block more cash without
+│    improving your odds. Apply for 1 lot.
+├ ⚖️ If allotted, this becomes 63% of your book — above your 25% single-name
+│    cap. Decide your listing-day exit before applying.
 ├ PE 40.69 at upper band — discount vs peers...
 ├ Issue ₹712.3 Cr: 0% fresh / 100% OFS ⚠️ mostly promoters selling
 ├ RoE 30.17% | 87.9 → 109.7 → 116.8 cr; FY26 PAT +6.4% lagged revenue +13%
@@ -275,9 +288,29 @@ Only for mainboard issues, open or opening within three days.
 └ Funds blocked via ASBA: ₹14,905 for ~5-7 days
 ```
 
-**The affordability gate is absolute.** An excellent IPO whose lot exceeds
-your concentration cap is reported as NOT SIZEABLE FOR YOU with the analysis
-kept for learning. Quality never overrides position sizing.
+**The affordability gate is absolute.** Python sizes one lot (always at the
+upper band, which is what a cut-off bid blocks) against your IPO budget, not a
+share of the trading book. Quality never overrides it; an issue that fails is
+shown with its analysis kept for learning. In order:
+
+| Verdict             | Meaning                                                                             |
+|---------------------|-------------------------------------------------------------------------------------|
+| `NOT SIZEABLE`      | One lot costs more than `max_application_inr`                                       |
+| `FUND WALLET FIRST` | Fits the budget but not the INR wallet; shows the shortfall and `/deposit`          |
+| `BUDGET IN USE`     | Another application already holds the cash; shows which, and when it frees          |
+| `SIZEABLE`          | Shows lots that fit, rupees blocked and days blocked; the analyst's verdict follows |
+
+**Why the card says 1 lot.** When retail demand exceeds the shares on offer,
+allotment is a lottery for one minimum lot per applicant, so extra lots block
+more cash without improving your odds. If retail is undersubscribed, extra lots
+can be allotted in full and the card shows how many fit. Expected value is
+computed on the recommended lots. With no `/deposit` ever made, the wallet
+check is skipped and the card says so.
+
+**Concentration is information, not a gate.** If one lot is above your 25%
+single-name cap the card says so and tells you to decide your listing-day exit
+first; the verdict does not change. With `budget_mode: "percent"` the old rule
+applies instead (lot must be at most `max_position_pct` of portfolio value).
 
 What to read, in order of decisiveness:
 
@@ -315,12 +348,12 @@ the coming week.
 
 **2. The scorecard** — the system grading itself:
 
-| Figure | What it means |
-|---|---|
-| **Hit rate** | Share of closed calls that reached T1 before the stop. |
-| **Average R** | Mean return in units of risk taken. +0.02 means essentially flat after a lot of activity. |
-| **By segment** | LOCAL / GLOBAL / COMMODITIES / CRYPTO, judged separately. |
-| **By epoch** | Current ruleset vs rolling 28 days vs all-time. |
+| Figure            | What it means                                                                                       |
+|-------------------|-----------------------------------------------------------------------------------------------------|
+| **Hit rate**      | Share of closed calls that reached T1 before the stop.                                              |
+| **Average R**     | Mean return in units of risk taken. +0.02 means essentially flat after a lot of activity.           |
+| **By segment**    | LOCAL / GLOBAL / COMMODITIES / CRYPTO, judged separately.                                           |
+| **By epoch**      | Current ruleset vs rolling 28 days vs all-time.                                                     |
 | **vs benchmarks** | NIFTY 50, S&P 500, BTC over the same window. Beating the index is the only comparison that matters. |
 
 **Ruleset epochs** exist so a rule change can be measured honestly. When

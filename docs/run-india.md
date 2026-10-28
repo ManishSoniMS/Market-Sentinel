@@ -36,7 +36,7 @@ Without `--force`, a weekend or NSE holiday exits cleanly here with
 **2. The self-test (~2 seconds)**
 
 ```
-63/63 passed
+83/83 passed
 ```
 
 If a **critical** test fails the run stops and nothing is published — the
@@ -126,25 +126,25 @@ Anything else — including silence — means the message did not arrive. See
 
 Everything in the pipeline except the US-specific prompt. Specifically:
 
-| Stage | Script | Output |
-|---|---|---|
-| Calendar gate | `market_calendar.py gate` | exits 3 if NSE is closed |
-| Self-test | `tests/run_tests.py` | blocks on critical failure |
-| Command intake | `portfolio.py poll` | reads your `/buy`, `/sell`, `/wallet` messages |
-| Holdings export | `portfolio.py export` | `out/portfolio.json` |
-| Risk X-ray | `risk.py analyse` | `out/risk.json` |
-| FA snapshot | `compliance.py snapshot` | daily peak-value record |
-| IPO calendar | `ipo.py calendar` | `out/ipo_raw.json` |
-| Route costs | `intl.py analyse` | `out/intl.json` |
-| Call evaluation | `tracker.py evaluate` | grades yesterday's calls |
-| Quant screen | `screener.py` | `out/shortlist.json`, `out/market_context.json` |
-| Fundamentals | `lifecycle.py build` | `out/lifecycle.json` |
-| Research | `claude -p` + `analyst_prompt_daily.md` | `out/report.json` |
-| Gates + net figures | `costs.py enrich` | drops unsound ideas |
-| Deployment maths | `plan.py enrich` | the 💸 block |
-| Record | `tracker.py log` | so it can be graded later |
-| Send | `send_telegram.py daily` | your phone |
-| Backup | `sync.sh push` | only if everything above succeeded |
+| Stage               | Script                                  | Output                                          |
+|---------------------|-----------------------------------------|-------------------------------------------------|
+| Calendar gate       | `market_calendar.py gate`               | exits 3 if NSE is closed                        |
+| Self-test           | `tests/run_tests.py`                    | blocks on critical failure                      |
+| Command intake      | `portfolio.py poll`                     | reads your `/buy`, `/sell`, `/wallet` messages  |
+| Holdings export     | `portfolio.py export`                   | `out/portfolio.json`                            |
+| Risk X-ray          | `risk.py analyse`                       | `out/risk.json`                                 |
+| FA snapshot         | `compliance.py snapshot`                | daily peak-value record                         |
+| IPO calendar        | `ipo.py calendar`                       | `out/ipo_raw.json`                              |
+| Route costs         | `intl.py analyse`                       | `out/intl.json`                                 |
+| Call evaluation     | `tracker.py evaluate`                   | grades yesterday's calls                        |
+| Quant screen        | `screener.py`                           | `out/shortlist.json`, `out/market_context.json` |
+| Fundamentals        | `lifecycle.py build`                    | `out/lifecycle.json`                            |
+| Research            | `claude -p` + `analyst_prompt_daily.md` | `out/report.json`                               |
+| Gates + net figures | `costs.py enrich`                       | drops unsound ideas                             |
+| Deployment maths    | `plan.py enrich`                        | the 💸 block                                    |
+| Record              | `tracker.py log`                        | so it can be graded later                       |
+| Send                | `send_telegram.py daily`                | your phone                                      |
+| Backup              | `sync.sh push`                          | only if everything above succeeded              |
 
 ---
 
@@ -224,14 +224,14 @@ attribution analysis, and one rotating **deep dive** on a single holding.
 
 ## Troubleshooting this run
 
-| Symptom | Cause and fix |
-|---|---|
-| Stops at the self-test | A critical test failed. Run `python3 tests/run_tests.py` and read it. The arithmetic is wrong; do not trust any report until green. |
-| `claude CLI cannot run at all` | Not logged in on this machine. Run `claude`, choose "Log in with Claude account". |
-| `headlines=0` | RSS feeds blocked or offline. Report will say `news_blind`. Check connectivity; feeds are listed in `config.yaml`. |
-| `claude analysis failed on all models` | Usage limit, or the model wrote invalid JSON. Check `out/run_<date>.log` for the raw output. |
-| Run says done, no message | `python3 scripts/send_telegram.py test`, then `resend`. See [Operations](operations.md#the-run-says-done-but-no-message-arrived). |
-| Works on Mac, fails on phone | Almost always raw Termux instead of Ubuntu. `proot-distro login ubuntu` first. |
+| Symptom                                | Cause and fix                                                                                                                       |
+|----------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
+| Stops at the self-test                 | A critical test failed. Run `python3 tests/run_tests.py` and read it. The arithmetic is wrong; do not trust any report until green. |
+| `claude CLI cannot run at all`         | Not logged in on this machine. Run `claude`, choose "Log in with Claude account".                                                   |
+| `headlines=0`                          | RSS feeds blocked or offline. Report will say `news_blind`. Check connectivity; feeds are listed in `config.yaml`.                  |
+| `claude analysis failed on all models` | Usage limit, or the model wrote invalid JSON. Check `out/run_<date>.log` for the raw output.                                        |
+| Run says done, no message              | `python3 scripts/send_telegram.py test`, then `resend`. See [Operations](operations.md#the-run-says-done-but-no-message-arrived).   |
+| Works on Mac, fails on phone           | Almost always raw Termux instead of Ubuntu. `proot-distro login ubuntu` first.                                                      |
 
 Everything else: **[Operations and troubleshooting](operations.md)**.
 

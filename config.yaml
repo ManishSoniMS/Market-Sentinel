@@ -29,7 +29,7 @@ max_hold_days:
 
 # Ruleset epoch. Bump this whenever rules change materially — the scorecard
 # then reports THIS epoch separately, while all-time history is preserved.
-ruleset_version: "v2.5"
+ruleset_version: "v2.6"   # v2.6: patient-entry gate (selection changed)
 
 # Trade geometry, code-enforced (the 0W/7L fix). A target must be reachable
 # within the hold window given the stock's own volatility, and a stop must
@@ -39,13 +39,38 @@ geometry:
   stop_min_x_atr: 1.8           # stop  >= 1.8 x ATR%
   expected_move_window_cap: 90  # cap the sqrt window (days) for invest ideas
   min_net_rr: 1.2               # after costs and tax
+  # Patient entries. Across 88 measured calls 69.3% closed red on day one
+  # (chance ~50%) with avg MAE -11.66%: zones sat at/above price, so calls
+  # filled instantly into strength that mean-reverted. Longs now need the
+  # TOP of the zone this many ATRs below price (shorts mirror it). Unfilled
+  # ideas expire; that is the intended cost, visible in the weekly report.
+  patient_entry_enabled: true
+  patient_entry_x_atr: 0.5        # zone must sit this many ATRs below price
+  patient_entry_skip_invest: false  # no data says invest is exempt; testable
 
 # ------------------------------------------------------------------
 # IPO analysis
 # ------------------------------------------------------------------
 ipo:
   enabled: true
-  max_position_pct: 25          # one lot may not exceed this % of capital
+  # An IPO is funded from its own rupee budget, not from a slice of the
+  # trading portfolio: with a ~Rs 24k book the old 25% rule capped a lot at
+  # ~Rs 6k while mainboard lots cost Rs 13-15k, so every issue read "not
+  # sizeable" even though the owner had decided to commit up to Rs 20k.
+  budget_mode: "absolute"       # "absolute" = max_application_inr below
+                                # "percent"  = old rule, % of portfolio value
+  max_application_inr: 20000    # most the owner will commit to ONE IPO
+  max_position_pct: 25          # percent mode: a lot may not exceed this % of
+                                # capital. Absolute mode: used only to print
+                                # the concentration warning, never to block.
+  require_wallet_cash: true     # the lot must fit the INR wallet balance
+                                # (skipped, and said so, until /deposit is used)
+  max_concurrent_applications: 1  # ASBA blocks funds for days; two overlapping
+                                # IPOs block twice the cash
+  blocked_days: 7               # how long /ipo applied assumes the cash is held
+                                # before it is treated as released
+  listing_window_trading_days: 10  # an 'ipo' holding gets a listing-day
+                                # decision, not a generic cap breach, this long
   assumed_capital_inr: 25000    # fallback if portfolio.json is missing
   min_days_before_close: 1      # ignore issues closing today (no time to act)
   analyse_sme: false            # SME lots are ~Rs 1.2L — far out of range
@@ -64,6 +89,9 @@ intl:
   assumed_capital_inr: 25000
   min_test_amount: 2000
   max_acceptable_premium_pct: 2.0 # above this, an ETF is overpriced vs NAV
+  # costs.py drops a watchlist ETF idea when its premium is above the cap OR
+  # cannot be measured. false lets an unmeasurable premium through (don't).
+  block_unknown_premium: true
   # Your LRS broker. INDmoney enrolled 2026-10-11.
   # VERIFY these three numbers in the app's own fee schedule — competitor
   # blogs disagree on brokerage, and the FX markup is where the real cost is.

@@ -70,6 +70,7 @@ def us_cost_pct(ticket_inr: float) -> float:
 
 NON_EQUITY_ETFS = set(C.get("non_equity_etfs", []))
 GEO = _CFG.get("geometry", {})
+ICFG = _CFG.get("intl", {})
 HOLD = _CFG.get("max_hold_days",
                 {"trade": 21, "invest": 365, "short": 1, "crypto": 30})
 
@@ -185,6 +186,80 @@ def geometry_verdict(idea: dict, entry: float, atr_pct: float | None) -> str:
     if stop < min_stop and not is_short:
         return (f"stop {stop:.1f}% inside daily noise "
                 f"(ATR {atr_pct:.1f}% needs >= {min_stop:.1f}%)")
+    return ""
+
+
+def patient_entry_verdict(idea: dict, entry: float,
+                          atr_pct: float | None) -> str:
+    """'' if the entry zone is patient enough, else the reason to drop it.
+
+    Root cause of the 69.3% day-one-red record (88 calls): the analyst placed
+    zones at or above the current price, so the call filled on the next print
+    and mean-reverted underwater before the thesis could be right or wrong.
+    `entry` is the conservative end of the zone: the top for a long, the
+    bottom for a short (same convention as enrich()).
+    """
+    if not GEO.get("patient_entry_enabled", True):
+        return ""
+    if (idea.get("section") == "invest"
+            and GEO.get("patient_entry_skip_invest", False)):
+        return ""
+    price = idea.get("current_price")
+    if not atr_pct or atr_pct <= 0:
+        # Fail CLOSED, same as geometry_verdict.
+        return "volatility unknown — entry placement cannot be verified"
+    if not isinstance(price, (int, float)) or price <= 0:
+        return "current price unknown — entry placement cannot be verified"
+    x = GEO.get("patient_entry_x_atr", 0.5)
+    gap = x * atr_pct / 100
+    is_short = (idea.get("section") == "short"
+                or idea.get("action") in ("SELL", "SHORT"))
+    if is_short:
+        need = price * (1 + gap)
+        if entry < need:
+            return (f"entry {entry:g} not above price {price:g} by "
+                    f"{x:g}x ATR (needs >= {need:.4g})")
+    else:
+        need = price * (1 - gap)
+        if entry > need:
+            return (f"entry {entry:g} not below price {price:g} by "
+                    f"{x:g}x ATR (needs <= {need:.4g})")
+    return ""
+
+
+def intl_etf_premium_verdict(idea: dict) -> str:
+    """'' if safe to publish, else the reason to drop it.
+
+    India-listed global ETFs trade above NAV while SEBI's overseas cap is
+    full (15-20% common). Buying at +18% loses about 15% on normalisation
+    even if the Nasdaq rises. The cap used to be checked only where a premium
+    could be computed, so an unmatched NAV blocked nothing and all three
+    watched ETFs shipped as UNKNOWN. Fail CLOSED: unknown premium = no idea.
+    """
+    ticker = idea.get("ticker", "")
+    watched = {w.get("ticker") for w in ICFG.get("etf_watchlist", [])}
+    if ticker not in watched:
+        return ""
+    block_unknown = ICFG.get("block_unknown_premium", True)
+    try:
+        with open(os.path.join(OUT, "intl.json")) as f:
+            rows = json.load(f).get("etf_premiums") or []
+    except Exception:  # noqa: BLE001
+        rows = None
+    if rows is None:
+        return ("unknown (out/intl.json missing) — cannot verify NAV "
+                "premium, refusing to publish") if block_unknown else ""
+    row = next((r for r in rows if r.get("ticker") == ticker), {})
+    prem = row.get("premium_pct")
+    if not isinstance(prem, (int, float)):
+        cause = {"fetch_failed": "AMFI fetch failed",
+                 "name_unmatched": "NAV unmatched"}.get(
+                     row.get("nav_source"), "NAV unmatched")
+        return (f"unknown ({cause}) — cannot verify NAV premium, "
+                f"refusing to publish") if block_unknown else ""
+    cap = ICFG.get("max_acceptable_premium_pct", 2.0)
+    if prem > cap:
+        return f"{prem:.1f}% above NAV exceeds the {cap:g}% cap"
     return ""
 
 
@@ -364,6 +439,18 @@ def enrich() -> None:
             continue
         i["atr_pct"] = atr
 
+        # patient-entry gate: buy the pullback, not the print
+        pv = patient_entry_verdict(i, entry, atr)
+        if pv:
+            dropped.append(f"{i['ticker']} (patient entry: {pv})")
+            continue
+
+        # ETF premium gate: unverifiable premium is a block, not a shrug
+        iv = intl_etf_premium_verdict(i)
+        if iv:
+            dropped.append(f"{i['ticker']} (intl premium: {iv})")
+            continue
+
         # hard stop-distance cap: wide stops are wrong-sized ideas
         cap = STOP_CAPS.get(i["section"], 10.0)
         if risk > cap:
@@ -421,6 +508,8 @@ def enrich() -> None:
 GATE_LABELS = {
     "classification": "label didn't match holding period",
     "geometry": "target unreachable / stop inside noise",
+    "patient_entry": "entry not patient enough (chasing strength)",
+    "intl_premium": "ETF premium unverified or above cap",
     "stop_cap": "stop too far away",
     "net_rr": "reward too small vs risk after costs",
     "net_edge": "profit too small after costs & tax",
@@ -435,6 +524,10 @@ def gate_of(reason: str) -> str:
         return "classification"
     if "geometry:" in r:
         return "geometry"
+    if "patient entry:" in r:
+        return "patient_entry"
+    if "intl premium:" in r:
+        return "intl_premium"
     if "> cap" in r:
         return "stop_cap"
     if "net r:r" in r:

@@ -22,14 +22,15 @@ Message your bot. That is the whole interface.
 
 ```
 /buy RELIANCE 12 1418 invest          register a purchase
-/buy TATAMOTORS 15 682.5 trade        purpose: trade | invest | crypto
+/buy TATAMOTORS 15 682.5 trade        purpose: trade | invest | crypto | ipo
 /buy INFY 10 1520 invest 2026-05-14   back-date an older holding
 /sell RELIANCE 12 1620                register a sale (FIFO matched)
 ```
 
 Format: `/buy TICKER QTY PRICE [purpose] [YYYY-MM-DD]`. Purpose defaults to
 `trade`; use `invest` for anything long-term, since it changes the hold
-window, the geometry gate and the tax treatment.
+window, the geometry gate and the tax treatment. `ipo` marks shares from an
+IPO allotment (see [IPO commands](#ipo-commands)).
 
 **Importing an existing portfolio:** send one `/buy` line per holding with
 its **original purchase date**. Back-dating is what makes the tax-timing
@@ -66,33 +67,106 @@ start of each run. Only messages from your own chat id are accepted.
 
 ## Every Telegram command
 
-| Command | Does |
-|---|---|
-| `/buy TICKER QTY PRICE [purpose] [date]` | Register a purchase |
-| `/sell TICKER QTY PRICE [date]` | Register a sale, FIFO matched |
-| `/holdings` | Positions, P&L, days to long-term |
-| `/list [n]` | Recent transactions with their IDs |
-| `/delete ID` | Remove one transaction |
-| `/undo` | Remove the last transaction |
-| `/wallet` | Cash balance plus this year's tax position |
-| `/deposit 25000` | Set or top up your cash balance |
-| `/withdraw 5000` | Record a withdrawal |
-| `/fx` | Show the USD/INR rate in use and its source |
-| `/fx 88.50` | Stamp an exact TTBR rate on trades you register next |
-| `/fx off` | Return to live spot |
-| `/alias TICKER YAHOOSYM` | Fix a broken price feed |
-| `/price TICKER VALUE` | Manual price when no feed exists |
-| `/help` | The command list |
+| Command                                  | Does                                                 |
+|------------------------------------------|------------------------------------------------------|
+| `/buy TICKER QTY PRICE [purpose] [date]` | Register a purchase                                  |
+| `/sell TICKER QTY PRICE [date]`          | Register a sale, FIFO matched                        |
+| `/holdings`                              | Positions, P&L, days to long-term                    |
+| `/list [n\|trades\|cash\|ipo\|voided]`    | Recent entries across all ledgers, with IDs          |
+| `/delete ID`                             | Preview what a delete would void                     |
+| `/delete ID confirm`                     | Void it (and a trade's linked cash row)              |
+| `/restore ID`                            | Un-void an entry                                     |
+| `/undo`                                  | Void the last trade and its cash row                 |
+| `/help [command\|cli]`                   | Every command, detail for one, or terminal commands  |
+| `/wallet`                                | Cash balance plus this year's tax position           |
+| `/deposit 25000`                         | Set or top up your cash balance                      |
+| `/withdraw 5000`                         | Record a withdrawal                                  |
+| `/fx`                                    | Show the USD/INR rate in use and its source          |
+| `/fx 88.50`                              | Stamp an exact TTBR rate on trades you register next |
+| `/fx off`                                | Return to live spot                                  |
+| `/alias TICKER YAHOOSYM`                 | Fix a broken price feed                              |
+| `/price TICKER VALUE`                    | Manual price when no feed exists                     |
+| `/ipo`                                   | Open IPO applications and the budget they hold       |
+| `/ipo applied NAME AMOUNT`               | Record an application (blocks the IPO budget)        |
+| `/ipo released NAME`                     | Funds unblocked: not allotted, or refunded           |
+| `/ipo allotted NAME QTY PRICE`           | Allotted: closes the application and registers a buy |
+| `/help`                                  | The command list                                     |
 
 Each `/buy` and `/sell` returns a confirmation with its transaction ID, the
 cash movement including fees, and the resulting wallet balance.
+
+### Listing, deleting and restoring entries
+
+Every entry has a prefixed ID, so one command reaches any ledger:
+
+| ID   | Entry                          | Lives in                        |
+|------|--------------------------------|---------------------------------|
+| `T12`| trade (`/buy`, `/sell`, `/ipo allotted`) | `txns` in `data/portfolio.db` |
+| `C5` | cash (`/deposit`, `/withdraw`, trade mirrors) | `cash_txns` in `data/portfolio.db` |
+| `I3` | IPO application                | `data/ipo_applications.json`    |
+
+A bare number means a trade, so `/delete 12` is `/delete T12`.
+
+```
+/list                 last 10 across all ledgers, newest first
+/list cash            C entries only (also: trades, ipo, voided; t c i v)
+/delete T12           preview: the entry, its cash row, the exact confirm command
+/delete T12 confirm   void it
+/restore T12          bring it back
+```
+
+Deletion is **soft**: `voided_at` is stamped and nothing leaves the disk, so a
+mistake is recoverable and `/list voided` shows the history. Positions, FIFO
+lots, realised gains, the wallet, the IPO budget and `out/portfolio.json` all
+skip voided rows.
+
+- A trade's cash row is linked to it (`cash_txns.txn_id`), so voiding or
+  restoring the trade moves the wallet back and forth with it.
+- Trades registered before linking existed have no link. They are voided
+  alone and the reply says to check `/list cash`; the system never matches a
+  cash row by amount or date.
+- A BUY that later sales depend on cannot be voided: the reply names the SELLs
+  (`T12 bought 10 TCS.NS; T15 sold 6 of them. Delete T15 first.`).
+- Voiding a deposit may leave the wallet negative. That is allowed (you may be
+  correcting a real mistake) and the reply states the new balance.
+- `/undo` voids the most recent trade and its cash row without the confirm
+  step, because it shows what it removed and `/restore` reverses it.
+
+The same logic runs from a terminal; see [reference.md](reference.md#portfolio-and-money).
+Terminal changes are refused on a reader device
+([operations.md](operations.md#running-on-a-laptop-as-a-reader-device)).
+
+### IPO commands
+
+An IPO is sized against its own rupee budget (`ipo.max_application_inr`, ₹20,000
+by default), not against a share of your trading book. ASBA holds the cash for
+days, so open applications are tracked in `data/ipo_applications.json`:
+
+```
+/deposit 25000                        so the wallet check has a balance
+/ipo applied TESTCO 14905             budget now in use until the release date
+/ipo                                  list open applications
+/ipo released TESTCO                  not allotted: budget is free again
+/ipo allotted TESTCO 55 271           allotted: closes it AND registers the buy
+```
+
+`/ipo allotted` goes through the ordinary buy path with purpose `ipo`, so FIFO
+lots, fees, tax and the wallet stay correct. An application whose release date
+(`ipo.blocked_days` after you applied) has passed is treated as released, and
+the next report says so once.
+
+For the first 10 trading days after the buy, an `ipo` holding gets a
+**listing-day decision** (SELL ON LISTING / HOLD / PARTIAL) with the net-of-tax
+figure from `plan.py` instead of a generic concentration warning. After that it
+is an ordinary holding and the 25% single-name cap applies. A sale inside the
+window is short-term: 20.8% STCG.
 
 ### Unknown tickers are flagged, not guessed
 
 ```
 ⚠️ Assumed NSE — I could not find ZZQQ in either universe, so it is booked
 as ZZQQ.NS in rupees (365-day long-term). If this is a US holding,
-/delete 5 and re-enter the exact symbol.
+/delete 5 confirm and re-enter the exact symbol.
 ```
 
 Guessing the wrong market would silently change the asset class, the
@@ -191,11 +265,11 @@ per sell day.
 Round-trip cost falls sharply with ticket size, which is the single most
 important fact for a small account:
 
-| Ticket | India delivery round trip |
-|---|---|
-| ₹3,000 | ~1.3% |
-| ₹5,000 | ~0.9% |
-| ₹25,000 | ~0.5% |
+| Ticket  | India delivery round trip |
+|---------|---------------------------|
+| ₹3,000  | ~1.3%                     |
+| ₹5,000  | ~0.9%                     |
+| ₹25,000 | ~0.5%                     |
 
 ```bash
 python3 scripts/costs.py table    # the full reference table
@@ -203,13 +277,13 @@ python3 scripts/costs.py table    # the full reference table
 
 ### What it taxes
 
-| Asset class | Long-term after | Long-term | Short-term | ₹1.25L allowance |
-|---|---|---|---|---|
-| Indian listed equity | 365 days | 13% (112A) | 20.8% (111A) | **Yes** |
-| Foreign shares | **730 days** | 12.5% (112) | Slab ~31.2% | **No** |
-| Gold/silver ETFs | **730 days** | 12.5% | Slab ~31.2% | **No** |
-| Crypto (VDA) | n/a | 31.2% flat | 31.2% flat | **No**, and no set-off |
-| Intraday shorts | n/a | Speculative income at slab | | No |
+| Asset class          | Long-term after | Long-term                  | Short-term   | ₹1.25L allowance       |
+|----------------------|-----------------|----------------------------|--------------|------------------------|
+| Indian listed equity | 365 days        | 13% (112A)                 | 20.8% (111A) | **Yes**                |
+| Foreign shares       | **730 days**    | 12.5% (112)                | Slab ~31.2%  | **No**                 |
+| Gold/silver ETFs     | **730 days**    | 12.5%                      | Slab ~31.2%  | **No**                 |
+| Crypto (VDA)         | n/a             | 31.2% flat                 | 31.2% flat   | **No**, and no set-off |
+| Intraday shorts      | n/a             | Speculative income at slab |              | No                     |
 
 Four details that are easy to get wrong, all implemented:
 

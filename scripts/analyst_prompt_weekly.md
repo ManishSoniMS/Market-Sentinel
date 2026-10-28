@@ -41,6 +41,15 @@ This is the deeper, weekly counterpart to the daily check. For EACH holding:
   timing never outranks a broken thesis — say so if both apply.
 - Flag any position >25% of portfolio value, or a sector cluster, as
   concentration risk.
+- LISTING-DAY DECISION: a position with purpose "ipo" and
+  ipo_listing_window=true (within 10 trading days of the buy) is NOT a
+  concentration breach. The owner chose to size it from a separate IPO
+  budget. Give a listing-day decision instead: SELL ON LISTING / HOLD /
+  PARTIAL, with the reason, the net-of-tax figure copied from
+  ipo_if_sold_now.net_to_wallet_inr (STCG rate in stcg_rate_pct; never
+  compute it yourself), and the concentration fact (weight_pct) stated once.
+  After ipo_listing_window turns false it is an ordinary holding and the
+  normal 25% cap rules apply.
 - Name the SINGLE weakest holding and the SINGLE strongest, with reasons.
 Populate "portfolio_review" and "portfolio_theme" in the output.
 

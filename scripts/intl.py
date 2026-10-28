@@ -20,9 +20,12 @@ THE PREMIUM TRAP (why this module exists)
   even if Nasdaq rises. A fund of funds bought at NAV cannot do this.
 """
 import datetime as dt
+import difflib
 import json
 import os
+import re
 import sys
+import time
 
 import requests
 import yaml
@@ -175,27 +178,77 @@ def crossover_year(a: dict, b: dict, amount: float) -> int | None:
 
 
 # --------------------------------------------------------- premium check
-def fetch_amfi_navs() -> dict:
-    """AMFI publishes every scheme's NAV daily as plain text. Free, official,
-    and the only reliable way to know what an ETF unit is actually worth."""
-    try:
-        r = requests.get(AMFI_NAV, headers=HEADERS, timeout=40)
-        r.raise_for_status()
-    except Exception as e:  # noqa: BLE001
-        print(f"[intl] AMFI NAV fetch failed: {str(e)[:80]}")
-        return {}
+def _norm(name: str) -> str:
+    """Case-fold and drop everything but letters and digits, so 'S&P 500' and
+    'S&P500', or 'FANG+ ETF' and 'FANG + ETF', compare equal."""
+    return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+def parse_amfi(text: str) -> dict:
+    """NAVAll.txt -> {scheme name (lowercase): NAV}.
+
+    Root cause of the all-UNKNOWN premiums: AMFI's file has EIGHT columns
+    (code;ISIN;ISIN;name;plan;option;NAV;date) but this read the NAV from
+    column 4, which is the plan field and is empty for ETFs. Every float()
+    failed, zero NAVs loaded, and every ETF showed UNKNOWN while the fetch
+    itself was healthy (HTTP 200, 1.5 MB). NAV is the second-to-last field,
+    whatever columns are added in between.
+    """
     navs = {}
-    for line in r.text.splitlines():
+    for line in text.splitlines():
         parts = line.split(";")
         if len(parts) < 6:
             continue
-        name, nav = parts[3].strip(), parts[4].strip()
+        name, nav = parts[3].strip(), parts[-2].strip()
         try:
             navs[name.lower()] = float(nav)
         except ValueError:
             continue
-    print(f"[intl] AMFI: {len(navs)} scheme NAVs loaded")
     return navs
+
+
+def fetch_amfi_navs() -> tuple:
+    """AMFI publishes every scheme's NAV daily as plain text. Free, official,
+    and the only reliable way to know what an ETF unit is actually worth.
+
+    Returns (navs, status). status is "amfi" or "fetch_failed", so a dead
+    network is never confused with a name that failed to match.
+    """
+    last = ""
+    for attempt in range(1, 4):
+        try:
+            r = requests.get(AMFI_NAV, headers=HEADERS, timeout=40)
+            r.raise_for_status()
+            navs = parse_amfi(r.text)
+            if navs:
+                print(f"[intl] AMFI: {len(navs)} scheme NAVs loaded")
+                return navs, "amfi"
+            last = "fetched but no NAV rows parsed (format changed?)"
+        except Exception as e:  # noqa: BLE001
+            last = str(e)[:80]
+        print(f"[intl] AMFI NAV fetch attempt {attempt}/3 failed: {last}")
+        time.sleep(2 * attempt)
+    return {}, "fetch_failed"
+
+
+def match_nav(nav_name: str, navs: dict) -> tuple:
+    """(nav, near_misses). Exact on the normalised name first, then the
+    SHORTEST containing name. Shortest matters: 'mirae asset s&p 500 top 50
+    etf' is also a prefix of its '... etf fund of fund' sibling, which has a
+    different NAV and would silently report the wrong premium."""
+    key = _norm(nav_name)
+    if not key:
+        return None, []
+    by_norm = {}
+    for k, v in navs.items():
+        by_norm.setdefault(_norm(k), (k, v))
+    if key in by_norm:
+        return by_norm[key][1], []
+    hits = sorted((n for n in by_norm if key in n), key=len)
+    if hits:
+        return by_norm[hits[0]][1], []
+    near = difflib.get_close_matches(key, list(by_norm), n=2, cutoff=0.6)
+    return None, [by_norm[n][0] for n in near]
 
 
 def check_premiums() -> list:
@@ -207,7 +260,7 @@ def check_premiums() -> list:
     watch = ICFG.get("etf_watchlist", [])
     if not watch:
         return []
-    navs = fetch_amfi_navs()
+    navs, nav_status = fetch_amfi_navs()
     results = []
     try:
         import yfinance as yf
@@ -228,15 +281,14 @@ def check_premiums() -> list:
         except Exception:  # noqa: BLE001
             row["market_price"] = None
 
-        nav = None
-        if nav_key:
-            nav = navs.get(nav_key)
-            if nav is None:                       # fall back to fuzzy match
-                for k, v in navs.items():
-                    if nav_key in k:
-                        nav = v
-                        break
+        nav, near = (match_nav(nav_key, navs) if nav_key else (None, []))
         row["nav"] = round(nav, 2) if nav else None
+        row["nav_source"] = ("amfi" if nav else
+                             "fetch_failed" if nav_status == "fetch_failed"
+                             else "name_unmatched")
+        if row["nav_source"] == "name_unmatched":
+            print(f"[intl] {ticker}: no NAV match for '{nav_key}'; "
+                  f"closest: {near or 'none'} (fix nav_name in config.yaml)")
 
         if row["market_price"] and row["nav"]:
             prem = (row["market_price"] / row["nav"] - 1) * 100
@@ -250,7 +302,10 @@ def check_premiums() -> list:
                 -(prem / (100 + prem)) * 100, 2)
         else:
             row["premium_pct"] = None
-            row["verdict"] = "UNKNOWN — could not match NAV; check manually"
+            why = ("AMFI fetch failed" if row["nav_source"] == "fetch_failed"
+                   else "NAV unmatched" if row["nav_source"] == "name_unmatched"
+                   else "no market price")
+            row["verdict"] = f"UNKNOWN — {why}; check manually"
         results.append(row)
     return results
 

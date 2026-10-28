@@ -30,33 +30,33 @@ arithmetic, and a validator cannot be argued with.
 
 **Start here**
 
-| Guide | What it covers |
-|---|---|
+| Guide                                    | What it covers                                                                                                                                           |
+|------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **[How it works](docs/how-it-works.md)** | The whole system in plain English first, then the technical detail — architecture, every script, the decision gates, and why each design choice was made |
-| **[Complete setup](docs/setup.md)** | Phone → Linux → Claude Code → Telegram → scheduled, start to finish |
+| **[Complete setup](docs/setup.md)**      | Phone → Linux → Claude Code → Telegram → scheduled, start to finish                                                                                      |
 
 **Running it**
 
-| Guide | What it covers |
-|---|---|
-| **[Indian market run](docs/run-india.md)** | Test run and daily operation of the 07:15 India briefing |
-| **[US market run](docs/run-us.md)** | Test run, the 17:30/18:30 timing, and why daylight saving needs two cron slots |
+| Guide                                      | What it covers                                                                                               |
+|--------------------------------------------|--------------------------------------------------------------------------------------------------------------|
+| **[Indian market run](docs/run-india.md)** | Test run and daily operation of the 07:15 India briefing                                                     |
+| **[US market run](docs/run-us.md)**        | Test run, the 17:30/18:30 timing, and why daylight saving needs two cron slots                               |
 | **[Reading the reports](docs/reports.md)** | What every block on your phone means — ideas, holdings, the no-trade funnel, IPO cards, the weekly scorecard |
 
 **Your money**
 
-| Guide | What it covers |
-|---|---|
+| Guide                                                      | What it covers                                                                                        |
+|------------------------------------------------------------|-------------------------------------------------------------------------------------------------------|
 | **[Portfolio, wallet and tax](docs/portfolio-and-tax.md)** | Registering trades over Telegram, the cash wallet, and the fee/tax engine that makes every figure net |
-| **[International investing](docs/international.md)** | Cheapest route to global equity, the India-listed ETF premium trap, LRS, and Schedule FA compliance |
+| **[International investing](docs/international.md)**       | Cheapest route to global equity, the India-listed ETF premium trap, LRS, and Schedule FA compliance   |
 
 **Keeping it alive**
 
-| Guide | What it covers |
-|---|---|
+| Guide                                                    | What it covers                                                                                            |
+|----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
 | **[Operations and troubleshooting](docs/operations.md)** | The doctor, the Android failures that actually happen, encrypted state backup, and what a failed run does |
-| **[Command and config reference](docs/reference.md)** | Every command, every file, every config key, and a glossary |
-| **[Hardening roadmap](HARDENING.md)** | What is still wrong, ranked, and what to fix next |
+| **[Command and config reference](docs/reference.md)**    | Every command, every file, every config key, and a glossary                                               |
+| **[Hardening roadmap](HARDENING.md)**                    | What is still wrong, ranked, and what to fix next                                                         |
 
 ---
 
@@ -66,7 +66,7 @@ Already set up and just want to see it work?
 
 ```bash
 cd ~/market-sentinel
-python3 tests/run_tests.py       # 63 self-tests, ~2 seconds. Must be green.
+python3 tests/run_tests.py       # 83 self-tests, ~2 seconds. Must be green.
 bash scripts/doctor.sh           # checks every requirement, prints exact fixes
 bash scripts/run_daily.sh --force   # India briefing now, ignoring the calendar
 bash scripts/run_us.sh --force      # US briefing now, ignoring the clock
@@ -81,19 +81,19 @@ Setting up from scratch takes about 90 minutes: **[Complete setup](docs/setup.md
 This section is deliberately first-person and unflattering, because the
 numbers matter more than the engineering.
 
-**The engineering is sound.** 63 automated tests cover the fee and tax
+**The engineering is sound.** 83 automated tests cover the fee and tax
 arithmetic, FIFO lot matching, the safety gates, the message renderer and the
 calendar logic. Both run scripts self-test before spending anything. Failures
 announce themselves instead of producing plausible wrong numbers.
 
 **The predictions are not yet good enough to allocate real money against.**
 
-| Measure | Value |
-|---|---|
-| All-time hit rate | 41.2% |
-| All-time average R | +0.02 |
-| Calls closing red on day one | 69.3% (chance ≈ 50%) |
-| Average worst drawdown per call | −11.66% |
+| Measure                         | Value                |
+|---------------------------------|----------------------|
+| All-time hit rate               | 41.2%                |
+| All-time average R              | +0.02                |
+| Calls closing red on day one    | 69.3% (chance ≈ 50%) |
+| Average worst drawdown per call | −11.66%              |
 
 That last row is the open problem: entry timing, not thesis quality. It is
 diagnosed but deliberately **not** fixed, because the fix changes what the
@@ -133,7 +133,7 @@ market-sentinel/
 ├── config.yaml            every rate, cap, threshold and gate
 ├── docs/                  the guides linked above
 ├── scripts/               the pipeline (see docs/reference.md for the map)
-├── tests/run_tests.py     63 self-tests, no dependencies, no network
+├── tests/run_tests.py     83 self-tests, no dependencies, no network
 ├── data/                  SQLite ledgers, universes, lessons
 └── out/                   generated reports, logs, JSON handoffs
 ```

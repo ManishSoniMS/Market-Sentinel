@@ -304,16 +304,32 @@ def fmt_ipo_block() -> list:
     except Exception:  # noqa: BLE001
         return []
     ipos = d.get("ipos") or []
+    released = [f"{a.get('name', '?')} (₹{a.get('amount_blocked', 0):,.0f}, "
+                f"due {a.get('release_by', '?')})"
+                for a in d.get("auto_released") or []]
     if not ipos:
-        return []
+        return ([f"\n🏛 <i>IPO budget freed automatically (release date "
+                 f"passed): {esc(', '.join(released))}. Send /ipo released "
+                 f"if that is wrong.</i>"] if released else [])
+    absolute = d.get("budget_mode", "percent") == "absolute"
     V = {"APPLY (LONG TERM)": "🟢", "APPLY (LISTING GAIN)": "🟢",
          "NEUTRAL": "🟡", "AVOID": "🔴",
-         "NOT SIZEABLE FOR YOU": "🚫", "DATA UNRELIABLE — VERIFY": "⚠️",
+         "NOT SIZEABLE FOR YOU": "🚫", "NOT SIZEABLE": "🚫",
+         "FUND WALLET FIRST": "👛", "BUDGET IN USE": "⏳",
+         "DATA UNRELIABLE — VERIFY": "⚠️",
          "INSUFFICIENT DATA": "⚠️"}
-    lines = [f"\n🏛 <b>IPO WATCH</b> <i>(your capital ₹"
-             f"{d.get('your_capital_inr', 0):,} → max lot ₹"
-             f"{d.get('max_lot_cost_inr', 0):,} at the "
-             f"{d.get('concentration_cap_pct', 25)}% cap)</i>"]
+    if absolute:
+        head = (f"IPO budget ₹{d.get('max_application_inr') or 0:,.0f} "
+                f"per application")
+    else:
+        head = (f"your capital ₹{d.get('your_capital_inr', 0):,} → max lot ₹"
+                f"{d.get('max_lot_cost_inr', 0):,} at the "
+                f"{d.get('concentration_cap_pct', 25)}% cap")
+    lines = [f"\n🏛 <b>IPO WATCH</b> <i>({head})</i>"]
+    if released:
+        lines.append(f"<i>Budget freed automatically (release date passed): "
+                     f"{esc(', '.join(released))}. Send /ipo released if "
+                     f"that is wrong.</i>")
     for i in ipos:
         fv = i.get("verdict_final", "")
         lines.append(
@@ -325,7 +341,19 @@ def fmt_ipo_block() -> list:
             f"{i.get('lot_cost_inr', 0):,}</b> "
             f"(<b>{i.get('pct_of_your_portfolio', 0)}%</b> of your book) | "
             f"closes {esc(i.get('close_date', '?'))}")
-        if not i.get("affordable", True):
+        if absolute and i.get("affordability_reason"):
+            lines.append(f"├ {'✅' if i.get('affordable') else '🚫'} "
+                         f"{esc(i['affordability_reason'])}")
+            if i.get("wallet_note"):
+                lines.append(f"├ 👛 {esc(i['wallet_note'])}")
+            if i.get("affordable") and i.get("retail_note"):
+                lines.append(f"├ 🎟 {esc(i['retail_note'])}")
+            if i.get("concentration_note"):
+                lines.append(f"├ ⚖️ {esc(i['concentration_note'])}")
+            if not i.get("affordable"):
+                lines.append("├ <i>Analysis below is for learning, not for "
+                             "acting, until this clears.</i>")
+        elif not i.get("affordable", True):
             lines.append(
                 f"├ 🚫 One lot is {i.get('pct_of_your_portfolio', 0)}% of your "
                 f"capital — far past the {d.get('concentration_cap_pct', 25)}% "
@@ -710,9 +738,24 @@ def fmt_attribution_block() -> list:
             f"<b>{et['pct_red_on_day1']}%</b> red on day one "
             f"(~50% = chance), avg day-1 {et['avg_day1_pct']:+.2f}%")
         lines.append(
-            f"└ Avg worst drawdown after entry <b>{et['avg_mae_pct']:+.2f}%</b>"
+            f"├ Avg worst drawdown after entry <b>{et['avg_mae_pct']:+.2f}%</b>"
             f" vs best run-up {et['avg_mfe_pct']:+.2f}% | "
             f"{et['near_stop_pct']}% came within 75% of their stop")
+        be = et.get("by_epoch") or {}
+        eps = list((be.get("epochs") or {}).items())
+        for k, (name, e) in enumerate(eps):
+            n = e.get("calls_measured", 0)
+            pct = e.get("pct_red_day1")
+            small = (" — sample still small"
+                     if name == be.get("current") and n < 20 else "")
+            lines.append(
+                f"├ ⏱ Entry timing — {esc(str(name))}: "
+                f"<b>{'n/a' if pct is None else str(pct) + '%'}</b> red day "
+                f"one ({n} calls){small}")
+        if be.get("verdict"):
+            lines.append(f"├ <i>{esc(str(be['verdict']))}</i>")
+        if lines[-1].startswith("├"):
+            lines[-1] = "└" + lines[-1][1:]
     else:
         lines.append("└ <i>Entry-timing stats unavailable "
                      f"({esc(str(et.get('reason', 'no data')))})</i>")
