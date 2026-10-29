@@ -268,7 +268,8 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 |-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `screener.py`         | Downloads 1y OHLCV for the universe, computes RSI/ATR/SMA/volume metrics, scores a TRADE and an INVEST score per name, writes the shortlist. Also builds market context: indices, commodities, crypto, RSS headlines, and a **per-market regime** (India from NIFTY, US from S&P 500).                   |
 | `lifecycle.py`        | Per-asset dossier: revenue/profit trajectory, margin direction, loss years, one-off-profit detection, max drawdown and recovery months, valuation vs the asset's own 5y median, sector PE median, debt direction, interest coverage, consensus spread, and an 8-component durability score. Cached ~20h. |
-| `costs.py`            | Round-trip cost models per venue and ticket size; the geometry, patient-entry, ETF-premium, classification, stop-cap, risk-budget and net-edge gates; the funnel record.                                                                                                                                 |
+| `earnings.py`         | Finds every universe company that reported in the last few sessions (NSE filings, Google News, Nasdaq calendar), measures the price reaction, computes result growth and the stance, and lists reporters due in the next five sessions.                                                              |
+| `costs.py`            | Round-trip cost models per venue and ticket size; the geometry, patient-entry, post-earnings, ETF-premium, classification, stop-cap, risk-budget and net-edge gates; the funnel record.                                                                                                                                 |
 | `plan.py`             | Rupee-exact buy/sell planning. FIFO lots, marginal tax against the real annual book, Sec 112A allowance, set-off ordering, per-asset holding periods, FX with per-transaction stored rates, cash ledger.                                                                                                 |
 | `tracker.py`          | Append-only call log in SQLite; daily evaluation against real prices; time exits; runaway cancellation; exports for the analyst.                                                                                                                                                                         |
 | `scorecard.py`        | Weekly performance by segment and ruleset epoch, index benchmarks, invariant guards on cumulative counters.                                                                                                                                                                                              |
@@ -301,6 +302,24 @@ The first line asks whether the move is plausible given how much the stock
 actually moves. The second puts the stop outside one day's normal range.
 With unknown volatility the gate **fails closed** — an unmeasured idea is not
 a publishable idea.
+
+### The post-earnings setup
+
+A good result tends to keep drifting for days, but buying the day-one jump is
+what produced 69.3% day-one-red calls. So the pipeline spots every fresh
+result (`earnings.py scan` runs before the dossiers are built, which also
+forces a fresh dossier for each reporter), explains it on day one as 👀 WATCH,
+and only a later pullback can become a 🎯 SETUP. The gate in `costs.py` drops an
+idea tagged `setup: "post_earnings"` unless `out/earnings.json` confirms the
+reporter, the reaction beat its index by `min_reaction_atr` ATRs on
+`min_volume_multiple` times the volume, today is inside the entry window
+(sessions 2-10, never the reaction day), the stop is below the reaction-day low,
+and the result shows revenue and operating-profit growth without mainly
+one-off profit. Geometry, patient-entry and stop caps still apply in full. In a
+BEARISH market for the stock's own regime the allocation is halved (or the idea
+dropped if `allow_in_bearish` is off). Its timing rule replaces lesson L6 for
+this setup only; L6 still governs everything else. Results are measured by
+`setup` in the scorecard and attribution, without a ruleset bump.
 
 **Classification gate** — the label must match the stated horizon. `invest`
 requires horizon ≥ 3 months *and* validity ≥ 10 days; `trade` means ≤ 2

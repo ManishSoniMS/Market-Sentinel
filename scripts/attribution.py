@@ -159,6 +159,7 @@ def entry_timing(calls: list) -> dict:
         rows.append({
             "ticker": c["ticker"],
             "epoch": c.get("ruleset_version") or PRE_EPOCH,
+            "setup": c.get("setup") or "general",
             "section": c["section"],
             "trigger_date": c["trigger_date"],
             "mae_pct": round(-abs(mae), 2),     # always negative = pain
@@ -181,6 +182,9 @@ def entry_timing(calls: list) -> dict:
     out["worst"] = sorted(rows, key=lambda r: r["mae_pct"])[:5]
     out["unavailable_tickers"] = failed
     out["by_epoch"] = entry_timing_by_epoch(rows, current_epoch())
+    out["by_setup"] = {
+        name: _timing_stats([r for r in rows if r["setup"] == name])
+        for name in sorted({r["setup"] for r in rows})}
     return out
 
 
@@ -326,6 +330,10 @@ def report() -> None:
                   f"({e['calls_measured']} calls)")
         if be.get("verdict"):
             print(f"  Verdict   : {be['verdict']}")
+        for name, st in (et.get("by_setup") or {}).items():
+            print(f"  setup {name:<14}: {st['pct_red_on_day1']}% red day one, "
+                  f"avg worst drawdown {st['avg_mae_pct']:+.2f}% "
+                  f"({st['calls_measured']} calls)")
         if et["worst"]:
             print("\nDeepest drawdowns after entry:")
             for w in et["worst"]:

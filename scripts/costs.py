@@ -9,6 +9,7 @@ Cost & tax engine — turns every gross idea into net-of-everything numbers.
 All rates live in config.yaml under `costs:` so a Budget-day change is a
 config edit, not a code change. Rates verified Jul 2026 (FY 2025-26/AY 26-27).
 """
+import datetime as dt
 import json
 import os
 import re
@@ -227,6 +228,90 @@ def patient_entry_verdict(idea: dict, entry: float,
     return ""
 
 
+def _earnings_mod():
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location(
+        "earnings", os.path.join(ROOT, "scripts", "earnings.py"))
+    mod = ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def market_of(idea: dict) -> str:
+    """Which market's regime and calendar govern this idea."""
+    if (idea.get("currency") or "INR") == "USD":
+        return "us"
+    return "india"
+
+
+def regime_state(market: str) -> str:
+    try:
+        with open(os.path.join(OUT, "market_context.json")) as f:
+            return (json.load(f).get("regimes") or {}).get(
+                market, {}).get("state", "UNKNOWN")
+    except Exception:  # noqa: BLE001
+        return "UNKNOWN"
+
+
+def post_earnings_verdict(idea: dict, edata: dict, results: list,
+                          today, state: str, ecfg: dict,
+                          holidays=None) -> tuple:
+    """(reason, alloc_multiplier). '' means the idea may go on to the usual
+    geometry / patient-entry / stop-cap gates, which are NOT loosened.
+
+    The setup buys the pullback AFTER a real reaction, never the jump:
+    no entry on the reaction day or the session after it, a stop below the
+    reaction-day low (below it the market has rejected the result), and
+    result numbers that are good on revenue AND operating profit."""
+    ea = _earnings_mod()
+    tk = idea.get("ticker", "")
+    if not ecfg.get("enabled", True):
+        return "setup disabled in config", 1.0
+    if idea.get("section") == "short" or idea.get("action") in ("SELL", "SHORT"):
+        return "post_earnings is a long-only setup", 1.0
+    rep = next((r for r in (edata or {}).get("reporters", [])
+                if r.get("ticker") == tk), None)
+    if rep is None:
+        blind = " (earnings data blind today)" if (
+            edata or {}).get("earnings_blind") else ""
+        return f"{tk} not confirmed as a reporter in the window{blind}", 1.0
+    if not rep.get("reacted"):
+        return "reaction not measured yet — nothing to pull back from", 1.0
+    if not ea.reaction_is_real(rep, ecfg):
+        return (f"reaction too small (vs index {rep.get('rel_atr')} ATR, "
+                f"volume {rep.get('volume_x')}x; needs >= "
+                f"{ecfg['min_reaction_atr']} ATR and "
+                f"{ecfg['min_volume_multiple']}x)"), 1.0
+    market = rep.get("market") or market_of(idea)
+    rdate = dt.date.fromisoformat(rep["reaction_date"])
+    sess = ea.sessions_between(rdate, today, market, holidays)
+    lo, hi = ecfg["entry_window_sessions"]
+    if sess < lo:
+        why = ("no entry on the reaction day" if sess <= 0 else
+               f"session {sess} after the reaction")
+        return (f"{why} — entry window is sessions {lo}-{hi}"), 1.0
+    if sess > hi:
+        return f"session {sess} is past the entry window ({lo}-{hi})", 1.0
+    low = rep.get("reaction_low")
+    if low is None or not isinstance(idea.get("stop_loss"), (int, float)) \
+            or idea["stop_loss"] >= low:
+        return (f"stop {idea.get('stop_loss')} not below the reaction-day low "
+                f"{low}"), 1.0
+    res = next((r for r in results or [] if isinstance(r, dict)
+                and r.get("ticker") == tk), None)
+    if res is None:
+        return "no result numbers in the report to check quality", 1.0
+    ok, why = ea.result_quality(res)
+    if not ok:
+        return f"result quality: {why}", 1.0
+    mult = 1.0
+    if state == "BEARISH":
+        if not ecfg.get("allow_in_bearish", True):
+            return f"{market} regime is BEARISH and allow_in_bearish is off", 1.0
+        mult = float(ecfg.get("bearish_alloc_multiplier", 0.5))
+    return "", mult
+
+
 def intl_etf_premium_verdict(idea: dict) -> str:
     """'' if safe to publish, else the reason to drop it.
 
@@ -404,7 +489,13 @@ def enrich() -> None:
     proposed_count = len(rep.get("ideas", []))
     dropped = []
     kept = []
+    ecfg = {**_earnings_mod().DEFAULTS, **(_CFG.get("earnings") or {})}
+    edata = _earnings_mod().load()
+    pe_kept = 0
     for i in rep.get("ideas", []):
+        # every idea carries a setup so results can be split by it later
+        if i.get("setup") != "post_earnings":
+            i["setup"] = "general"
         is_short = i["section"] == "short" or i.get("action") in ("SELL", "SHORT")
         # conservative fill: worst end of the zone for the direction
         entry = i["entry_zone"][0] if is_short else i["entry_zone"][1]
@@ -428,6 +519,25 @@ def enrich() -> None:
             dropped.append(f"{i['ticker']} (classification: {cv})")
             continue
         i["hold_days"] = effective_hold_days(i)
+
+        # post-earnings setup gate (its own timing rule replaces lesson L6
+        # for this setup only; geometry, patient entry and stop caps below
+        # still apply in full)
+        if i["setup"] == "post_earnings":
+            pr, mult = post_earnings_verdict(
+                i, edata, rep.get("results"), dt.date.today(),
+                regime_state(market_of(i)), ecfg)
+            if not pr and pe_kept >= int(ecfg.get("max_ideas_per_day", 1)):
+                pr = (f"daily cap of {ecfg.get('max_ideas_per_day', 1)} "
+                      f"post-earnings idea(s) reached")
+            if pr:
+                dropped.append(f"{i['ticker']} (post-earnings: {pr})")
+                continue
+            pe_kept += 1
+            if mult != 1.0:
+                i["alloc_pct"] = round(i.get("alloc_pct", 5) * mult, 1)
+                i["alloc_note"] = (f"post-earnings in a BEARISH market: "
+                                   f"allocation x{mult:g}")
 
         # geometry gate: is this target reachable, is this stop outside noise?
         atr = i.get("atr_pct") or ATR_MAP.get(i.get("ticker", ""))
@@ -509,6 +619,7 @@ GATE_LABELS = {
     "classification": "label didn't match holding period",
     "geometry": "target unreachable / stop inside noise",
     "patient_entry": "entry not patient enough (chasing strength)",
+    "post_earnings": "post-earnings setup rules not met",
     "intl_premium": "ETF premium unverified or above cap",
     "stop_cap": "stop too far away",
     "net_rr": "reward too small vs risk after costs",
@@ -526,6 +637,8 @@ def gate_of(reason: str) -> str:
         return "geometry"
     if "patient entry:" in r:
         return "patient_entry"
+    if "post-earnings:" in r:
+        return "post_earnings"
     if "intl premium:" in r:
         return "intl_premium"
     if "> cap" in r:

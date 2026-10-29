@@ -564,6 +564,24 @@ def must_have() -> list[str]:
     return _clean(t)
 
 
+def fresh_reporters() -> set:
+    """Tickers that reported in the earnings window. Their cached dossier
+    predates the result, so build() must not reuse it."""
+    doc = _load("earnings.json") or {}
+    return {r["ticker"] for r in doc.get("reporters") or []
+            if r.get("ticker")}
+
+
+def material_reporters() -> list:
+    """Reporters whose price reacted materially: the analyst must see them
+    even if the screener did not shortlist them (a stock that was quiet
+    before its result never reaches the shortlist)."""
+    doc = _load("earnings.json") or {}
+    rows = [r for r in doc.get("reporters") or [] if r.get("material")]
+    rows.sort(key=lambda r: -abs(r.get("rel_atr") or 0))
+    return [r["ticker"] for r in rows]
+
+
 def targets() -> list[str]:
     """Every asset the analyst will have to form a view on today.
 
@@ -573,6 +591,9 @@ def targets() -> list[str]:
     had no dossier and no valuation against its own history.
     """
     t = list(must_have())
+    # before the shortlist: build(limit) truncates from the end, and a
+    # material reporter is exactly what the shortlist missed
+    t += material_reporters()[:15]
     doc = _load("shortlist.json")
     if doc is not None:
         t += _tickers_anywhere(doc)
@@ -600,8 +621,9 @@ def build(limit: int = 60) -> dict:
                 cache = {}
 
     assets, fresh, cached, failed = {}, 0, 0, []
+    stale = fresh_reporters()
     for tk in tickers:
-        if tk in cache:
+        if tk in cache and tk not in stale:
             assets[tk] = cache[tk]
             cached += 1
             continue

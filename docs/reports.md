@@ -97,6 +97,36 @@ most when a book is concentrated.
 
 ---
 
+## Results just out
+
+Placed after your holdings (India report) or after your US holdings (US report):
+
+```
+📊 RESULTS JUST OUT
+PPLPHARMA.NS — Q2 FY27: revenue +14%, op. profit +22%, PAT +25% (from operations) · reacted +17.1% (+5.2 ATR, vol 50.8×, vs index +17.4%) · day 1 since result → 👀 WATCH (do not chase the jump; a pullback entry is sought)
+```
+
+One line per company that reported in the last few sessions and had a material
+reaction or a material change in numbers. The analyst supplies the raw quarter
+and year-ago figures with their unit and a source link; **Python computes the
+growth percentages and the stance**, and measures the reaction (gap and return
+in % and ATR units, return relative to its own index, volume against the
+20-day average). "Day D" counts sessions since the reaction.
+
+| Stance | Meaning |
+|---|---|
+| 👀 **WATCH** | Good result, reaction happening or about to. Do not buy the jump; the system looks for a pullback. Shown the morning after an evening result. |
+| 🎯 **SETUP** | A pullback entry exists now; a full idea card follows. |
+| ⚠️ **QUALITY CONCERN** | Headline profit up but from one-offs, or revenue or operating profit did not grow. Never a setup. |
+| 🔻 **NEGATIVE** | Weak result. If you hold it, your holdings section also carries a 🔎 REVIEW row. |
+| — | Reported, nothing material. |
+
+A held company that reported always gets a line: if the analyst skipped it, the
+block says so. If the results feeds were unreachable the block says that too
+(`earnings_blind`). The **post-earnings setup** buys a pullback in sessions 2-10
+after a real reaction with the stop under the reaction-day low; see
+[How it works](how-it-works.md#the-post-earnings-setup).
+
 ## An idea card, line by line
 
 ```
@@ -212,7 +242,8 @@ Then the per-candidate stages: `regime`, `lesson` (a rule in
 `data/lessons.md`, cited by number), `theme_cap`, `catalyst`, `valuation`,
 `geometry`, `news`, `fx_cost`.
 
-Gate labels you may see: `label didn't match holding period`, `target
+Gate labels you may see: `post-earnings setup rules not met` (v3.14),
+`label didn't match holding period`, `target
 unreachable / stop inside noise`, `entry not patient enough (chasing
 strength)` (v3.8), `ETF premium unverified or above cap` (v3.9), `stop too far away`, `reward too small vs risk after costs`,
 `profit too small after costs & tax`, `book already full`.

@@ -71,6 +71,9 @@ python3 scripts/costs.py table               # round-trip cost by ticket size
 python3 scripts/screener.py                  # the quant screen
 python3 scripts/screener.py --force          # rescan even if today's exists
 
+python3 scripts/earnings.py scan            # who reported lately + measured price reaction -> out/earnings.json
+python3 scripts/earnings.py show            # print it (run scan first)
+python3 scripts/earnings.py enrich          # growth %, stance, held-company coverage (after costs.py enrich)
 python3 scripts/lifecycle.py build           # dossiers for today's assets
 python3 scripts/lifecycle.py show            # ranked durability table
 python3 scripts/lifecycle.py one INFY.NS     # full dossier for one asset
@@ -202,6 +205,7 @@ market-sentinel/
 │   │
 │   ├── screener.py            quant screen + market context + regimes
 │   ├── lifecycle.py           past/present/future dossiers
+│   ├── earnings.py            fresh results, measured reaction, stances (out/earnings.json)
 │   ├── costs.py               cost models + the safety gates
 │   ├── plan.py                fees, tax, FIFO, FX, cash ledger
 │   ├── portfolio.py           Telegram intake + transaction ledger
@@ -288,6 +292,27 @@ The patient-entry gate (v3.8) drops a long whose entry zone sits within
 `patient_entry_x_atr` ATRs of the current price, and mirrors for shorts. It
 fails closed when ATR or `current_price` is missing. Unfilled ideas expire;
 the weekly scorecard's "Expired untriggered" line is how that cost shows up.
+
+### Fresh results and the post-earnings setup
+
+```yaml
+earnings:
+  enabled: true
+  lookback_sessions: 3         # a reporter stays "fresh" this many sessions
+  min_reaction_atr: 1.0        # reaction-day return vs its index, in ATR units
+  min_volume_multiple: 2.0     # reaction-day volume vs the 20-day average
+  entry_window_sessions: [2, 10]  # sessions after the reaction; none on day 0/1
+  allow_in_bearish: true       # the stock's OWN market regime applies
+  bearish_alloc_multiplier: 0.5  # half size when that market is BEARISH
+  max_ideas_per_day: 1
+```
+
+`earnings.py scan` unions NSE corporate announcements (needs only a browser
+User-Agent), Google News headlines matched to universe company names, and the
+Nasdaq earnings calendar for the US; BSE refuses scripts. If every source for
+a market fails it is marked blind and the report says so. The `setup` column
+in `data/calls.db` is `post_earnings` or `general` (old rows are `general`);
+`ruleset_version` is not bumped for it.
 
 ### Measurement
 
@@ -439,6 +464,7 @@ All regenerable; none backed up.
 | `open_calls.json`          | tracker         | calls still open or pending                                                     |
 | `closed_this_week.json`    | tracker         | post-mortem input                                                               |
 | `market_status.json`       | market_calendar | open/closed flags, US session in IST                                            |
+| `earnings.json`            | earnings        | reporters in the window with the measured reaction; upcoming reporters; blind flags |
 | `ipo_raw.json`, `ipo.json` | ipo             | the feed and the computed analysis                                              |
 | `ipo_docs/<slug>/`         | ipo_doc         | the RHP, `pages.json` and `pages/<N>.txt`, `sections.json`, `status.json`; deleted 7 days after listing |
 | `ipo_docs/index.json`      | ipo_doc         | which live issues have a document, for the analyst                              |

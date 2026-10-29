@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS calls (
   pct_return REAL, r_multiple REAL,
   last_price REAL, updated TEXT, exit_reason TEXT,
   ruleset_version TEXT, tracked INTEGER DEFAULT 1,
-  hold_days INTEGER
+  hold_days INTEGER,
+  setup TEXT DEFAULT 'general'
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
@@ -64,9 +65,13 @@ def db() -> sqlite3.Connection:
     for col, ddl in (("exit_reason", "TEXT"),
                      ("ruleset_version", "TEXT"),
                      ("tracked", "INTEGER DEFAULT 1"),
-                     ("hold_days", "INTEGER")):
+                     ("hold_days", "INTEGER"),
+                     # which setup produced the call; every row that predates
+                     # the column is 'general' (post_earnings did not exist)
+                     ("setup", "TEXT DEFAULT 'general'")):
         if col not in cols:
             conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {ddl}")
+    conn.execute("UPDATE calls SET setup='general' WHERE setup IS NULL")
     conn.commit()
     conn.row_factory = sqlite3.Row
     return conn
@@ -129,8 +134,8 @@ def log_report() -> None:
             """INSERT INTO calls (pub_date, section, ticker, name, action,
                currency, entry_lo, entry_hi, stop_loss, target_1, target_2,
                validity_days, alloc_pct, risk_tier, conviction, updated,
-               ruleset_version, tracked, hold_days)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               ruleset_version, tracked, hold_days, setup)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 rep["date"], i["section"], i["ticker"], i.get("name", ""),
                 i.get("action", "BUY"), i.get("currency", "INR"),
@@ -139,6 +144,8 @@ def log_report() -> None:
                 i.get("alloc_pct", 5), i.get("risk_tier", "MEDIUM"),
                 i.get("conviction", "MEDIUM"), rep["date"],
                 EPOCH, 1 if rank < slots else 0, i.get("hold_days"),
+                "post_earnings" if i.get("setup") == "post_earnings"
+                else "general",
             ),
         )
         n += 1

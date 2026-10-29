@@ -139,7 +139,9 @@ Everything in the pipeline except the US-specific prompt. Specifically:
 | Route costs         | `intl.py analyse`                       | `out/intl.json`                                 |
 | Call evaluation     | `tracker.py evaluate`                   | grades yesterday's calls                        |
 | Quant screen        | `screener.py`                           | `out/shortlist.json`, `out/market_context.json` |
+| Fresh results       | `earnings.py scan`                      | `out/earnings.json`                             |
 | Fundamentals        | `lifecycle.py build`                    | `out/lifecycle.json`                            |
+| Results block       | `earnings.py enrich`                    | the 📊 block and stances in `out/report.json`   |
 | Research            | `claude -p` + `analyst_prompt_daily.md` | `out/report.json`                               |
 | Gates + net figures | `costs.py enrich`                       | drops unsound ideas                             |
 | Deployment maths    | `plan.py enrich`                        | the 💸 block                                    |

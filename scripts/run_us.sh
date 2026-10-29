@@ -79,6 +79,8 @@ python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed
 #    which by the evening is up to 2.5 days stale — the whole reason this run
 #    exists. --force overrides the "already scanned today" shortcut.
 python3 scripts/screener.py --force >>"$LOG" 2>&1 || fail "screener failed"
+python3 scripts/earnings.py scan   >>"$LOG" 2>&1 \
+  || echo "[warn] earnings scan failed" | tee -a "$LOG"
 python3 scripts/lifecycle.py build  >>"$LOG" 2>&1 \
   || echo "[warn] lifecycle build failed" | tee -a "$LOG"
 
@@ -105,6 +107,8 @@ done
 # 5) deterministic cost/tax enrichment, then log and send
 python3 scripts/costs.py enrich --report report_us.json >>"$LOG" 2>&1 \
   || fail "cost enrichment failed"
+python3 scripts/earnings.py enrich --report report_us.json >>"$LOG" 2>&1 \
+  || echo "[warn] results block failed" | tee -a "$LOG"
 python3 scripts/plan.py enrich --report report_us.json >>"$LOG" 2>&1 \
   || echo "[warn] deployment math failed" | tee -a "$LOG"
 python3 scripts/tracker.py log --report report_us.json >>"$LOG" 2>&1 \

@@ -84,6 +84,22 @@ ipo:
   use_gmp_as_sentiment_only: true
 
 # ------------------------------------------------------------------
+# Fresh results and the post-earnings setup (earnings.py, costs.py gate)
+# A good result tends to keep drifting for days, but buying the day-one jump
+# is what produced 69.3% day-one-red calls, so the setup buys the PULLBACK
+# in a window after the reaction. It replaces lesson L6 for this setup only.
+# ------------------------------------------------------------------
+earnings:
+  enabled: true
+  lookback_sessions: 3         # a reporter stays "fresh" this many sessions
+  min_reaction_atr: 1.0        # reaction-day return vs its index, in ATR units
+  min_volume_multiple: 2.0     # reaction-day volume vs the 20-day average
+  entry_window_sessions: [2, 10]  # sessions after the reaction; none on day 0/1
+  allow_in_bearish: true       # the stock's OWN market regime applies
+  bearish_alloc_multiplier: 0.5  # half size when that market is BEARISH
+  max_ideas_per_day: 1
+
+# ------------------------------------------------------------------
 # International diversification
 # Rates verified Oct 2026 — recheck after each Union Budget.
 # ------------------------------------------------------------------

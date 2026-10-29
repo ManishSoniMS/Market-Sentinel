@@ -39,7 +39,58 @@ in the morning report.
                             "rejected_candidates" with stage "other".
 - out/portfolio.json      : THE USER'S REAL HOLDINGS — actual rupees at risk
 - out/risk.json           : factor exposures, correlations, stress tests
+- out/earnings.json       : who reported in the last sessions across the
+                            whole universe, with the price reaction measured
+                            by Python (see TASK RESULTS). Reporters with a
+                            material reaction are in lifecycle.json even if
+                            the screener skipped them, with a fresh dossier.
 - data/lessons.md         : active lessons — obey every one
+
+# TASK RESULTS — companies whose fresh results may move the stock
+out/earnings.json is Python's list of every company in the universe that
+reported in the last few sessions, with the price reaction ALREADY MEASURED
+(gap, return, return versus its index in ATR units, volume multiple,
+reaction-day low, sessions since). `pending_top` lists big reporters whose
+price has not reacted yet (results out after the close). `earnings_blind`
+true means the feeds failed: say so in "regime" and do not pretend.
+
+1. For every reporter that is HELD (portfolio.json), has a material reaction
+   (`material` true), or is in pending_top and looks important: find the
+   actual result (the exchange filing or the company press release, by
+   WebSearch; never a blog's summary). Put one entry in "results":
+   {"ticker", "quarter": "Q2 FY27", "unit": "INR crore" (as stated),
+    "current": {"revenue", "op_profit", "pat"},
+    "prior": {"revenue", "op_profit", "pat"}   (same quarter LAST YEAR),
+    "profit_from": "operations|one-off|mixed",
+    "guidance": "raised|cut|unchanged|none", "source_url": "..."}
+   Give raw values only. NEVER write a growth percentage, a stance or a sum:
+   Python computes the growth, the stance and the quality verdict.
+   A held company's result MUST be addressed in holdings_review that day.
+2. Never recommend buying on the reaction day. A good result is explained on
+   day one (the stance WATCH) and bought on a PULLBACK later.
+3. The "post_earnings" setup may be published (set "setup": "post_earnings")
+   only when ALL hold; code enforces the mechanical ones and drops the idea
+   otherwise:
+   * revenue growth AND operating-profit growth both positive year on year,
+     and profit not mainly from one-offs (include the result in "results");
+   * reaction-day return relative to the index >= min_reaction_atr ATR AND
+     volume >= min_volume_multiple x average (see earnings.json);
+   * no entry on the reaction day: entry only in sessions
+     entry_window_sessions after it (default 2 to 10; `sessions_since`);
+   * the entry zone is a PULLBACK below the current price (the patient-entry
+     gate still applies);
+   * the stop is BELOW the reaction-day low (`reaction_low`): if the stock
+     falls back through the day it jumped from, the market has rejected the
+     result. The geometry gate and stop caps still apply; if both cannot be
+     satisfied there is no trade;
+   * section "trade" (or "invest" only if the lifecycle dossier supports a
+     long-term case on its own). At most max_ideas_per_day per run.
+   In a BEARISH market for the stock's own regime these ideas are allowed at
+   a code-reduced size (allocation x bearish_alloc_multiplier).
+   This setup's timing rule (no entry on the reaction day, window from
+   session 2) replaces L6 for this setup only. Lesson L6 (wait 5 sessions
+   after a result) still applies to every other idea.
+4. Set "setup" on EVERY idea: "post_earnings" or "general".
 
 # THE REGIME RULE THAT MATTERS MOST HERE
 Gate US ideas on **regimes.us** (from the S&P 500). Never on regimes.india.
@@ -179,9 +230,17 @@ stop. No markdown, no commentary outside the JSON.
      "tax_note": "<=15 words or empty",
      "thesis_still_intact": "<=25 words from the lifecycle evidence"}
   ],
+  "results": [
+    {"ticker": "...", "quarter": "Q2 FY27", "unit": "INR crore",
+     "current": {"revenue": 0, "op_profit": 0, "pat": 0},
+     "prior": {"revenue": 0, "op_profit": 0, "pat": 0},
+     "profit_from": "operations|one-off|mixed",
+     "guidance": "raised|cut|unchanged|none", "source_url": "https://..."}
+  ],
   "ideas": [
     {
       "section": "trade" | "invest",
+      "setup": "general" | "post_earnings",
       "ticker": "AAPL",
       "name": "Apple Inc",
       "exchange": "NASDAQ | NYSE | NYSE Arca",

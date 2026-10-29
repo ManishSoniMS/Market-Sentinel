@@ -92,6 +92,17 @@ not lessons.
 Be willing to conclude that a holding should be sold. A deep dive that always
 ends in HOLD is a deep dive that is not being done.
 
+# POST-EARNINGS SETUP vs LESSON L6
+Calls now carry a "setup" (general or post_earnings; out/closed_this_week.json
+and the scorecard split by it). Lesson L6 ("wait 5 sessions after a result")
+is NOT deleted; it applies to every setup except post_earnings, which has its
+own timing rule (no entry on the reaction day, entry window from session 2).
+Do NOT re-add a blanket wait for post_earnings. Judge L6 against the
+post_earnings results once there are enough closed post_earnings calls (at
+least 20): if they hold up, say so in L6; if they do not, tighten the setup's
+window, and cite the evidence count. Below 20 closed calls, write nothing
+about it beyond "post_earnings: N closed, sample too small".
+
 # TASK 1 — POST-MORTEM (do this first)
 For each call in closed_this_week.json (winners AND losers), use WebSearch
 to understand what actually happened: was the thesis wrong, the timing

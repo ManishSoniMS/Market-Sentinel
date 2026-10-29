@@ -45,6 +45,29 @@ def check_invariants(previous: dict, current: dict) -> list[str]:
     return broken
 
 
+def split_by_setup(calls: list, min_sample: int = 20) -> dict:
+    """Results per setup: calls, hit rate, average R. Rows with no setup are
+    'general'. `sample_small` stays true below `min_sample` closed calls so
+    no one reads a trend into five trades. (Day-one red % and worst drawdown
+    need price history and live in attribution.py.)"""
+    groups: dict = {}
+    for c in calls:
+        groups.setdefault(c.get("setup") or "general", []).append(c)
+    out = {}
+    for name, rows in sorted(groups.items()):
+        closed = [c for c in rows if c.get("close_date")]
+        won = [c for c in closed if c.get("status") == "WON"]
+        rs = [c["r_multiple"] for c in closed if c.get("r_multiple") is not None]
+        out[name] = {
+            "calls": len(rows), "closed": len(closed), "wins": len(won),
+            "hit_rate_pct": round(100 * len(won) / len(closed), 1)
+            if closed else None,
+            "avg_r": round(sum(rs) / len(rs), 2) if rs else None,
+            "sample_small": len(closed) < min_sample,
+        }
+    return out
+
+
 def bench_perf(symbol: str, since: str) -> dict:
     hist = yf.download(symbol, start=since, interval="1d",
                        progress=False, auto_adjust=True)
@@ -314,6 +337,7 @@ def main() -> None:
         },
         "fast_stopouts": fast_stopouts,
         "segments": segments,
+        "by_setup": split_by_setup(all_calls),
         "model_week_pct": model_week,
         "model_inception_pct": model_inception,
         "benchmarks": benchmarks,

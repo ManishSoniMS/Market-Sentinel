@@ -2613,6 +2613,374 @@ def ipo_doc_override_and_cleanup_are_local_and_safe():
              for c in pf.COMMANDS), "/ipo doc must be in the command registry")
 
 
+
+# =====================================================================
+#  Fresh results: reaction, post_earnings gate, stances, measurement
+# =====================================================================
+def _bars(n=40, close=100.0, rng=2.0, vol=1000.0, start="2026-09-01"):
+    """Flat synthetic bars: every day high-low = rng, so ATR == rng."""
+    import pandas as pd
+    idx = pd.bdate_range(start, periods=n)
+    return pd.DataFrame({"Open": close, "High": close + rng / 2,
+                         "Low": close - rng / 2, "Close": close,
+                         "Volume": vol}, index=idx)
+
+
+def _with_reaction(df, day, open_=None, close=None, low=None, vol=None):
+    import pandas as pd
+    df = df.copy()
+    ts = pd.Timestamp(day)
+    if open_ is not None:
+        df.loc[ts, "Open"] = open_
+    if close is not None:
+        df.loc[ts, "Close"] = close
+        df.loc[ts, "High"] = max(close, df.loc[ts, "High"])
+    if low is not None:
+        df.loc[ts, "Low"] = low
+    if vol is not None:
+        df.loc[ts, "Volume"] = vol
+    return df
+
+
+@test
+def earnings_reaction_day_is_next_session_for_evening_results():
+    import datetime as d
+    e = load("earnings")
+    hol = {"2026-10-26"}               # a Monday holiday fixture
+    fri_eve = d.datetime(2026, 10, 23, 18, 30)
+    eq(e.reaction_session(fri_eve, "india", holidays=hol),
+       d.date(2026, 10, 27), "Friday evening, Monday closed -> Tuesday")
+    eq(e.reaction_session(d.datetime(2026, 10, 27, 8, 0), "india",
+                          holidays=hol), d.date(2026, 10, 27),
+       "announced before the open reacts the same day")
+    eq(e.reaction_session(d.datetime(2026, 10, 27, 11, 0), "india",
+                          holidays=hol), d.date(2026, 10, 28),
+       "during market hours: the first FULL session is the next one")
+    eq(e.reaction_session(d.datetime(2026, 10, 24, 10, 0), "india",
+                          holidays=hol), d.date(2026, 10, 27),
+       "a Saturday filing reacts on the next trading day")
+    eq(e.reaction_session(d.datetime(2026, 10, 28, 12, 0), "us",
+                          timing="after_close", holidays=set()),
+       d.date(2026, 10, 29))
+    eq(e.reaction_session(d.datetime(2026, 10, 28, 12, 0), "us",
+                          timing="before_open", holidays=set()),
+       d.date(2026, 10, 28))
+    eq(e.reaction_session(d.datetime(2026, 10, 30, 12, 0), "us",
+                          timing="after_close", holidays=set()),
+       d.date(2026, 11, 2), "US Friday after-hours -> Monday")
+
+
+@test
+def earnings_reaction_measured_against_index():
+    import datetime as d
+    e = load("earnings")
+    df = _with_reaction(_bars(), "2026-10-06", open_=102, close=105)
+    idx = _bars(rng=1.0)["Close"].copy()
+    idx.loc[idx.index[idx.index == "2026-10-06"]] = 104.0   # index +4%
+    r = e.compute_reaction(df, idx, d.date(2026, 10, 6))
+    close(r["ret_pct"], 5.0, 0.01)
+    close(r["index_ret_pct"], 4.0, 0.01)
+    close(r["rel_ret_pct"], 1.0, 0.01, "stock +5%, index +4% is +1%, not +5%")
+    none = e.compute_reaction(df, idx, d.date(2026, 12, 1))
+    eq(none, None, "no bar for the reaction session yet -> not reacted")
+
+
+@test
+def earnings_reaction_in_atr_units():
+    import datetime as d
+    e = load("earnings")
+    df = _with_reaction(_bars(rng=2.0), "2026-10-06", open_=103, close=104)
+    r = e.compute_reaction(df, None, d.date(2026, 10, 6))
+    close(r["atr_pct"], 2.0, 0.01)
+    close(r["gap_atr"], 1.5, 0.01, "gap +3% over ATR 2% = 1.5 ATR")
+    close(r["ret_atr"], 2.0, 0.01)
+    close(r["rel_atr"], 2.0, 0.01, "no index: relative equals absolute")
+
+
+@test
+def earnings_volume_multiple():
+    import datetime as d
+    e = load("earnings")
+    df = _with_reaction(_bars(vol=1000.0), "2026-10-06", close=104, vol=5000)
+    r = e.compute_reaction(df, None, d.date(2026, 10, 6))
+    close(r["volume_x"], 5.0, 0.01)
+    close(r["reaction_low"], 99.0, 0.01)
+    c = e.DEFAULTS
+    true(e.reaction_is_real(dict(r, rel_atr=1.5, volume_x=2.5), c))
+    true(not e.reaction_is_real(dict(r, rel_atr=1.5, volume_x=1.2), c),
+         "a big move on thin volume is not a real reaction")
+    true(not e.reaction_is_real(dict(r, rel_atr=0.4, volume_x=9), c))
+
+
+_ECFG = {"enabled": True, "lookback_sessions": 3, "min_reaction_atr": 1.0,
+         "min_volume_multiple": 2.0, "entry_window_sessions": [2, 10],
+         "allow_in_bearish": True, "bearish_alloc_multiplier": 0.5,
+         "max_ideas_per_day": 1}
+_RESULT = {"ticker": "ABC.NS", "quarter": "Q2 FY27", "unit": "INR crore",
+           "current": {"revenue": 1200, "op_profit": 240, "pat": 160},
+           "prior": {"revenue": 1000, "op_profit": 200, "pat": 130},
+           "profit_from": "operations"}
+
+
+def _pe_world(**over):
+    import datetime as d
+    rep = {"ticker": "ABC.NS", "market": "india", "reacted": True,
+           "reaction_date": "2026-10-26", "rel_atr": 2.0, "volume_x": 3.0,
+           "reaction_low": 95.0}
+    rep.update(over)
+    idea = {"ticker": "ABC.NS", "section": "trade", "action": "BUY",
+            "currency": "INR", "stop_loss": 93.0, "entry_zone": [95, 97],
+            "current_price": 100, "alloc_pct": 8, "setup": "post_earnings"}
+    return idea, {"reporters": [rep]}, d.date
+
+
+def _verdict(idea, edata, today, results=None, state="NEUTRAL", ecfg=None):
+    costs = load("costs")
+    return costs.post_earnings_verdict(
+        idea, edata, [_RESULT] if results is None else results, today, state,
+        ecfg or _ECFG, holidays=set())
+
+
+@test
+def post_earnings_gate_rejects_reaction_day_entry():
+    idea, ed, D = _pe_world()
+    why, _m = _verdict(idea, ed, D(2026, 10, 27))      # session 1
+    true("no entry" in why or "session 1" in why, why)
+    why, _m = _verdict(idea, ed, D(2026, 10, 26))      # the reaction day
+    true("no entry on the reaction day" in why, why)
+
+
+@test
+def post_earnings_gate_accepts_pullback_in_window():
+    idea, ed, D = _pe_world()
+    why, mult = _verdict(idea, ed, D(2026, 10, 29))    # session 3
+    eq(why, "", "session 3, stop below the reaction low -> passes")
+    eq(mult, 1.0)
+    why, _m = _verdict(idea, ed, D(2026, 11, 20))
+    true("past the entry window" in why, why)
+
+
+@test
+def post_earnings_gate_rejects_stop_above_reaction_low():
+    idea, ed, D = _pe_world()
+    idea["stop_loss"] = 96.0                           # above the 95.0 low
+    why, _m = _verdict(idea, ed, D(2026, 10, 29))
+    true("not below the reaction-day low" in why, why)
+    idea["stop_loss"] = 95.0
+    why, _m = _verdict(idea, ed, D(2026, 10, 29))
+    true(why != "", "a stop AT the low is not below it")
+
+
+@test
+def post_earnings_gate_rejects_unconfirmed_reporter():
+    idea, ed, D = _pe_world()
+    idea["ticker"] = "NOPE.NS"
+    why, _m = _verdict(idea, ed, D(2026, 10, 29))
+    true("not confirmed as a reporter" in why, why)
+    why, _m = _verdict(idea, {"reporters": [], "earnings_blind": True},
+                       D(2026, 10, 29))
+    true("blind" in why, "a blind feed must be named, not hidden")
+    idea2, ed2, _ = _pe_world(volume_x=1.1)
+    why, _m = _verdict(idea2, ed2, D(2026, 10, 29))
+    true("reaction too small" in why, why)
+    idea3, ed3, _ = _pe_world()
+    why, _m = _verdict(idea3, ed3, D(2026, 10, 29), results=[])
+    true("no result numbers" in why, why)
+    bad = dict(_RESULT, current={"revenue": 1200, "op_profit": 180, "pat": 190})
+    why, _m = _verdict(idea3, ed3, D(2026, 10, 29), results=[bad])
+    true("result quality" in why, why)
+
+
+@test
+def post_earnings_gate_appears_in_the_funnel():
+    costs = load("costs")
+    reason = "ABC.NS (post-earnings: no entry on the reaction day)"
+    eq(costs.gate_of(reason), "post_earnings")
+    true("post_earnings" in costs.GATE_LABELS, "funnel needs a label")
+    t = open(os.path.join(SCRIPTS, "send_telegram.py"), encoding="utf-8").read()
+    true('"post_earnings"' in t, "the report's gate table must name it too")
+
+
+@test
+def post_earnings_bearish_alloc_is_halved():
+    idea, ed, D = _pe_world()
+    why, mult = _verdict(idea, ed, D(2026, 10, 29), state="BEARISH")
+    eq(why, "")
+    eq(mult, 0.5, "half size in a BEARISH market")
+    why, _m = _verdict(idea, ed, D(2026, 10, 29), state="BEARISH",
+                       ecfg=dict(_ECFG, allow_in_bearish=False))
+    true("BEARISH" in why, "allow_in_bearish: false drops it")
+    why, mult = _verdict(idea, ed, D(2026, 10, 29), state="NEUTRAL")
+    eq(mult, 1.0, "other regimes are not scaled")
+
+
+@test
+def earnings_growth_computed_by_python():
+    e = load("earnings")
+    entry = {"unit": "INR crore",
+             "current": {"revenue": 120000, "op_profit": 2400, "pat": 1600.0,
+                         "unit": "INR lakh"},
+             "prior": {"revenue": 1000, "op_profit": 20, "pat": 13.0,
+                       "unit": "INR crore"},
+             "revenue_growth_pct": 999, "pat_growth_pct": 999}
+    g = e.result_growth(entry)
+    close(g["revenue_growth_pct"], 20.0, 0.05,
+          "120000 lakh = 1200 crore vs 1000 crore -> +20%")
+    close(g["pat_growth_pct"], 23.1, 0.05)
+    eq(g["op_profit_growth_pct"], 20.0)
+    eq(e.growth_pct(5, -2), None, "loss-to-profit is not +X%")
+    eq(e.growth_pct(None, 5), None)
+    eq(e.to_abs(1, "furlongs"), None, "an unknown unit is not guessed")
+
+
+@test
+def earnings_one_off_profit_is_quality_concern():
+    e = load("earnings")
+    entry = dict(_RESULT, current={"revenue": 1100, "op_profit": 180,
+                                   "pat": 182}, profit_from="one-off")
+    # PAT +40% (130 -> 182) while operating profit falls (200 -> 180)
+    st = e.stance_for(entry, {"rel_atr": 2.0}, has_setup=True, c=_ECFG)
+    eq(st, "QUALITY CONCERN", "never SETUP, even with a post_earnings idea")
+    good = e.stance_for(_RESULT, {"rel_atr": 2.0}, has_setup=True, c=_ECFG)
+    eq(good, "SETUP")
+    watch = e.stance_for(_RESULT, None, has_setup=False, c=_ECFG)
+    eq(watch, "WATCH", "good result, price not reacted yet")
+    weak = dict(_RESULT, current={"revenue": 900, "op_profit": 150, "pat": 100})
+    eq(e.stance_for(weak, {"rel_atr": -1.5}, False, _ECFG), "NEGATIVE")
+    quiet = e.stance_for(_RESULT, {"rel_atr": 0.2}, False, _ECFG)
+    eq(quiet, "—", "good numbers, no reaction: nothing material")
+
+
+@test
+def earnings_failure_sets_blind_flag_not_crash():
+    import json
+    import tempfile
+    e = load("earnings")
+    with tempfile.TemporaryDirectory() as tmp:
+        e.OUT = tmp
+        def boom(*a, **k):
+            raise RuntimeError("every feed is down")
+        e.scan = boom
+        d = e.safe_scan()
+        eq(d["earnings_blind"], True)
+        eq(d["reporters"], [])
+        saved = json.load(open(os.path.join(tmp, "earnings.json")))
+        eq(saved["earnings_blind"], True, "the blind flag reaches the file")
+        rep = {"ideas": [], "results": []}
+        blk = e.build_results_block(rep, saved, set(), _ECFG)
+        eq(blk["results_block"], [])
+        t = load("send_telegram")
+        out = t.fmt_results_block({"earnings_blind": True}, "india")
+        true(any("unreachable" in x for x in out),
+             "the report must say the feeds were blind")
+        held = e.build_results_block(
+            {"ideas": [], "results": [], "holdings_review": []},
+            {"reporters": [{"ticker": "HELD.NS", "reaction_date": "2026-10-26",
+                            "rel_ret_pct": 3.0}]}, {"HELD.NS"}, _ECFG)
+        eq([x["ticker"] for x in held["results_unaddressed"]], ["HELD.NS"],
+           "a held company's result may never pass without a line")
+
+
+@test
+def lifecycle_cache_bypassed_for_fresh_reporters():
+    import json
+    import tempfile
+    lc = load("lifecycle")
+    with tempfile.TemporaryDirectory() as tmp:
+        lc.OUT = tmp
+        lc.CACHE = os.path.join(tmp, "lifecycle_cache.json")
+        json.dump({"AAA.NS": {"cached": True}, "BBB.NS": {"cached": True}},
+                  open(lc.CACHE, "w"))
+        json.dump({"reporters": [{"ticker": "BBB.NS", "material": True,
+                                  "rel_atr": 2.0}]},
+                  open(os.path.join(tmp, "earnings.json"), "w"))
+        built = []
+        lc.dossier = lambda tk: built.append(tk) or {"fresh": True}
+        lc.select = lambda limit: ["AAA.NS", "BBB.NS"]
+        lc.sector_medians = getattr(lc, "sector_medians", None)
+        eq(lc.fresh_reporters(), {"BBB.NS"})
+        eq(lc.material_reporters(), ["BBB.NS"])
+        try:
+            lc.build(10)
+        except Exception:                 # the tail of build() needs real data
+            pass
+        eq(built, ["BBB.NS"],
+           "the reporter is rebuilt; the unrelated name stays cached")
+
+
+@test
+def calls_setup_column_defaults_to_general():
+    import sqlite3
+    import tempfile
+    tr = load("tracker")
+    with tempfile.TemporaryDirectory() as tmp:
+        tr.DB = os.path.join(tmp, "calls.db")
+        old = sqlite3.connect(tr.DB)
+        old.executescript(
+            "CREATE TABLE calls (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "pub_date TEXT, section TEXT, ticker TEXT, status TEXT);"
+            "INSERT INTO calls (pub_date, section, ticker, status) "
+            "VALUES ('2026-09-01','trade','OLD.NS','WON');")
+        old.commit()
+        old.close()
+        conn = tr.db()
+        row = conn.execute("SELECT setup FROM calls").fetchone()
+        eq(row[0], "general", "pre-existing rows become 'general'")
+        cols = [c[1] for c in conn.execute("PRAGMA table_info(calls)")]
+        true("setup" in cols)
+        conn.close()
+        tr.db().close()                   # a second migration is a no-op
+
+
+@test
+def scorecard_splits_by_setup():
+    sc = load("scorecard")
+    calls = [
+        {"setup": "post_earnings", "close_date": "2026-10-20",
+         "status": "WON", "r_multiple": 2.0},
+        {"setup": "post_earnings", "close_date": "2026-10-21",
+         "status": "LOST", "r_multiple": -1.0},
+        {"setup": "post_earnings", "close_date": None, "status": "PENDING",
+         "r_multiple": None},
+        {"setup": None, "close_date": "2026-10-19", "status": "LOST",
+         "r_multiple": -1.0},
+        {"setup": "general", "close_date": "2026-10-18", "status": "WON",
+         "r_multiple": 1.0},
+    ]
+    out = sc.split_by_setup(calls)
+    eq(sorted(out), ["general", "post_earnings"],
+       "a missing setup counts as general")
+    eq(out["post_earnings"]["calls"], 3)
+    eq(out["post_earnings"]["closed"], 2)
+    eq(out["post_earnings"]["hit_rate_pct"], 50.0)
+    eq(out["post_earnings"]["avg_r"], 0.5)
+    eq(out["general"]["closed"], 2)
+    true(out["post_earnings"]["sample_small"], "2 closed calls is noise")
+    t = load("send_telegram")
+    line = " ".join(t.fmt_setup_lines({"by_setup": out}))
+    true("sample too small" in line, line)
+    eq(t.fmt_setup_lines({"by_setup": {"post_earnings": {"closed": 0}}}), [],
+       "no line until there is a closed call")
+
+
+@test
+def prompts_state_the_l6_override_and_no_chase_rule():
+    for name in ("daily", "us"):
+        txt = " ".join(open(os.path.join(
+            SCRIPTS, f"analyst_prompt_{name}.md"), encoding="utf-8").read().split())
+        true("replaces L6 for this setup only" in txt,
+             f"{name} prompt must scope L6")
+        true("no entry on the reaction day" in txt.lower(),
+             f"{name} prompt must forbid chasing the jump")
+        true("out/earnings.json" in txt, f"{name} prompt must list the input")
+        true('"setup"' in txt, f"{name} prompt must ask for a setup")
+    weekly = " ".join(open(os.path.join(
+        SCRIPTS, "analyst_prompt_weekly.md"), encoding="utf-8").read().split())
+    true("post_earnings" in weekly and "L6" in weekly,
+         "the weekly review must judge L6 against post_earnings results")
+    true("Do NOT re-add a blanket wait" in weekly)
+
+
 # ---------------------------------------------------------------- runner
 def main() -> int:
     global _TMP, _TMP2

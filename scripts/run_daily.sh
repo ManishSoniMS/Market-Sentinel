@@ -84,6 +84,12 @@ python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed
 # 2) quantitative screen + market context (the slow step, ~5–10 min)
 python3 scripts/screener.py >>"$LOG" 2>&1 || fail "screener failed"
 
+# 2.2) who reported in the last few sessions and how the price reacted. Runs
+#      BEFORE lifecycle so fresh reporters get a rebuilt dossier. Failure
+#      only warns; the scan marks itself blind and the report says so.
+python3 scripts/earnings.py scan >>"$LOG" 2>&1 || \
+  echo "[warn] earnings scan failed" | tee -a "$LOG"
+
 # 2.5) past/present dossiers for everything the analyst will judge today.
 #      Cached ~20h, so this is cheap on most days.
 python3 scripts/lifecycle.py build >>"$LOG" 2>&1 || \
@@ -114,6 +120,7 @@ done
 # 3.5) deterministic cost/tax enrichment — adds breakeven & net numbers,
 #      drops ideas whose net edge is dust
 python3 scripts/costs.py enrich >>"$LOG" 2>&1 || fail "cost enrichment failed"
+python3 scripts/earnings.py enrich >>"$LOG" 2>&1 || echo "[warn] results block failed" | tee -a "$LOG"
 python3 scripts/ipo.py enrich   >>"$LOG" 2>&1 || echo "[warn] ipo enrich failed" | tee -a "$LOG"
 python3 scripts/plan.py enrich  >>"$LOG" 2>&1 || echo "[warn] deployment math failed" | tee -a "$LOG"
 

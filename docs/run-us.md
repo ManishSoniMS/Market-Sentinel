@@ -188,6 +188,16 @@ print, so no new entry is allowed within three days of earnings unless the
 thesis *is* the earnings event — and the card must state whether the print is
 before or after the bell.
 
+**Fresh results are measured, not guessed.** Before the dossiers are built,
+`earnings.py scan` reads the Nasdaq earnings calendar for the last sessions
+(it records whether each release came before or after the bell), measures the
+price reaction against the S&P 500, and writes `out/earnings.json`; the US
+report then carries a 📊 RESULTS JUST OUT block after your US holdings. The
+`post_earnings` setup works the same way as in India: no entry on the reaction
+day, a pullback entry in sessions 2-10, stop below the reaction-day low, and
+the S&P 500 regime (not India's) decides whether it is allowed at half size.
+See [Reports](reports.md#results-just-out).
+
 ---
 
 ## Regimes are per market
@@ -261,6 +271,7 @@ Worth ten minutes in the app.
 | `tzdata present: false`                   | The timezone database is missing. The built-in DST rule is used, tested and correct — but install it: `apt install -y tzdata`. |
 | Ran at the wrong hour                     | Check both cron slots are installed. `crontab -l                                                                               | grep run_us` should show two lines, 17:30 and 18:30. |
 | No US ideas, ever                         | Likely correct — see above. Check the `WHY NO US IDEAS TONIGHT` block for the named reason per candidate.                      |
+| Block says results feeds were unreachable | `earnings.py scan` found no source. Run `python3 scripts/earnings.py scan` and read its error lines; the run continues without the block. |
 | US ideas rejected for "no lifecycle data" | `lifecycle.py build` failed or was skipped. Run `python3 scripts/lifecycle.py show` to see coverage.                           |
 | Report overwrote the India one            | Should be impossible: separate report files and a test asserting the India run never touches `report_us.json`. File a bug.     |
 

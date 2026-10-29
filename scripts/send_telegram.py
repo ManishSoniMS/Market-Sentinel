@@ -292,6 +292,79 @@ def fmt_idea(i: dict, n: int) -> str:
 
 
 
+
+# ------------------------------------------------------ RESULTS JUST OUT
+_STANCE_ICON = {"WATCH": "👀", "SETUP": "🎯", "QUALITY CONCERN": "⚠️",
+                "NEGATIVE": "🔻", "—": "—"}
+
+
+def _pct(x) -> str:
+    return "n/m" if x is None else f"{x:+.0f}%"
+
+
+def fmt_setup_lines(sc: dict) -> list:
+    """The post_earnings line of the weekly review: shown once there is at
+    least one closed call, and honest about sample size below 20."""
+    st = (sc.get("by_setup") or {}).get("post_earnings")
+    if not st or not st.get("closed"):
+        return []
+    hit = "n/a" if st["hit_rate_pct"] is None else f"{st['hit_rate_pct']}%"
+    r = "n/a" if st["avg_r"] is None else f"{st['avg_r']}R"
+    small = " — sample too small to conclude anything" if st.get(
+        "sample_small") else ""
+    return [f"\n<b>📊 Post-earnings setup</b> {st['closed']} closed "
+            f"(✅{st['wins']}), hit {hit}, avg {r}{small}"]
+
+
+def fmt_results_block(rep: dict, market: str) -> list:
+    """The "RESULTS JUST OUT" lines for one market, from the computed
+    rep["results_block"] (earnings.py enrich). Growth, stance and reaction
+    are Python's; the analyst supplied only the raw quarter values.
+
+    Also says so when the earnings feeds were blind, and never lets a held
+    company's result pass without a line."""
+    def mine(tk: str) -> bool:
+        india = tk.endswith((".NS", ".BO"))
+        return india if market == "india" else not india
+
+    lines = [x for x in rep.get("results_block") or [] if mine(x["ticker"])]
+    miss = [x for x in rep.get("results_unaddressed") or [] if mine(x["ticker"])]
+    out = []
+    if rep.get("earnings_blind"):
+        out.append("\n⚠️ <i>Results feeds were unreachable today — fresh "
+                   "results may be missing from this report.</i>")
+    if not lines and not miss:
+        return out
+    out.append("\n📊 <b>RESULTS JUST OUT</b>")
+    for x in lines:
+        src = ("operations" if x.get("profit_from") in ("operations", None)
+               else str(x["profit_from"]))
+        head = (f"<b>{esc(x['ticker'])}</b> — {esc(x.get('quarter') or 'result')}: "
+                f"revenue {_pct(x.get('revenue_growth_pct'))}, op. profit "
+                f"{_pct(x.get('op_profit_growth_pct'))}, PAT "
+                f"{_pct(x.get('pat_growth_pct'))} (from {esc(src)})")
+        if x.get("reacted") and x.get("ret_pct") is not None:
+            head += (f" · reacted {x['ret_pct']:+.1f}% ({x['ret_atr']:+.1f} "
+                     f"ATR, vol {x.get('volume_x') or '?'}×, vs index "
+                     f"{x['rel_ret_pct']:+.1f}%) · day "
+                     f"{x.get('sessions_since', '?')} since result")
+        else:
+            head += " · price has not reacted yet"
+        head += f" → {_STANCE_ICON.get(x['stance'], '')} <b>{esc(x['stance'])}</b>"
+        if x["stance"] == "WATCH":
+            head += " <i>(do not chase the jump; a pullback entry is sought)</i>"
+        if x["stance"] == "QUALITY CONCERN" and x.get("quality_reason"):
+            head += f" <i>({esc(x['quality_reason'])})</i>"
+        if x.get("held"):
+            head += " 💼 <i>you hold this</i>"
+        out.append(head)
+    for m in miss:
+        out.append(f"⚠️ <b>{esc(m['ticker'])}</b> — you hold this and it just "
+                   f"reported; this report has no review of the result. "
+                   f"Check it before the open.")
+    return out
+
+
 def fmt_ipo_block() -> list:
     """IPO section for the daily message. Affordability leads, because an
     excellent issue you cannot size is not an opportunity."""
@@ -744,7 +817,7 @@ def daily() -> None:
             f"{c} {v:,.0f}" for c, v in wal["balances"].items()))
     hr = rep.get("holdings_review") or []
     if hr:
-        V = {"HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪"}
+        V = {"HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪", "REVIEW": "🔎"}
         head.append("\n💼 <b>YOUR HOLDINGS</b>")
         for h in hr:
             line = (f"{V.get(h.get('verdict'),'•')} <b>{esc(h['ticker'])}</b> "
@@ -754,6 +827,7 @@ def daily() -> None:
             head.append(line)
     if rep.get("portfolio_note"):
         head.append(f"📐 {esc(rep['portfolio_note'])}")
+    head += fmt_results_block(rep, "india")
     ideas = rep.get("ideas", [])
     fn = rep.get("funnel") or {}
     STAGE = {"regime": "market trend", "lesson": "learned lesson",
@@ -761,6 +835,7 @@ def daily() -> None:
              "valuation": "too expensive", "geometry": "no sane levels",
              "news": "news risk", "other": "other"}
     GATE = {"classification": "label vs horizon", "geometry": "unreachable levels",
+            "post_earnings": "post-earnings rules not met",
             "stop_cap": "stop too wide", "net_rr": "weak reward after costs",
             "net_edge": "profit too small after tax", "portfolio_full": "book full",
             "other": "other"}
@@ -864,7 +939,7 @@ def us_daily() -> None:
 
     hr = rep.get("holdings_review") or []
     if hr:
-        V = {"HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪"}
+        V = {"HOLD": "✅", "TRIM": "✂️", "EXIT": "🚪", "REVIEW": "🔎"}
         head.append("\n💼 <b>YOUR US HOLDINGS</b>")
         for h in hr:
             line = (f"{V.get(h.get('verdict'), '•')} <b>{esc(h['ticker'])}</b> "
@@ -874,6 +949,7 @@ def us_daily() -> None:
             head.append(line)
             if h.get("thesis_still_intact"):
                 head.append(f"│ <i>{esc(h['thesis_still_intact'])}</i>")
+    head += fmt_results_block(rep, "us")
 
     ideas = rep.get("ideas") or []
     if not ideas:
@@ -1304,6 +1380,7 @@ def weekly() -> None:
                    is not None else "")
                 + (f"{at['expectancy_r']}R" if at["expectancy_r"] is not None
                    else "n/a") + "</i>")
+    msg += fmt_setup_lines(sc)
     msg.append("\n<b>📈 Performance by market</b> "
                "<i>(each judged in its own arena)</i>")
     for seg, (icon, label) in SEG_META.items():
