@@ -245,6 +245,18 @@ irrelevant at this scale.
 | Whether those levels are sane       | `costs.py`                   | Must be unarguable                            |
 | Fees, tax, position sizing, FX      | `plan.py`                    | Must be exact                                 |
 | Grading past calls                  | `tracker.py`, `scorecard.py` | Must be immune to optimism                    |
+| Fetching the IPO offer document     | `ipo_doc.py`                 | The company's own RHP, not a web summary      |
+| Reading it and quoting facts        | Claude                       | Needs language understanding; page + quote    |
+| Checking quotes, units, P/E, markup | `ipo_doc.py`                 | Must be unarguable; a bad quote is unverified |
+
+IPOs follow the same split. Python downloads the offer document and indexes
+it; the analyst reads the listed pages and writes each fact with its page and
+an exact quote; Python then confirms the quote is on that page and the number
+is in the quote before the fact counts. Web figures are compared with the
+document and may raise a question, never overrule it. An `APPLY` is allowed
+only when the document was read and the issue split, latest profit and
+revenue, EPS and the peer table are all verified; otherwise it becomes
+`NEUTRAL` with the reason, and the log keeps both verdicts.
 
 The boundary is enforced in `CLAUDE.md`, which the headless process reads
 every invocation: *"Python owns all arithmetic: fees, tax, position sizing,
@@ -266,6 +278,7 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 | `intl.py`             | Route cost comparison by amount, AMFI NAV premium checks on India-listed global ETFs, crossover analysis.                                                                                                                                                                                                |
 | `compliance.py`       | Daily foreign-asset snapshots (peak value cannot be reconstructed later), LRS remittance log, Schedule FA figures.                                                                                                                                                                                       |
 | `ipo.py`              | Mainboard IPO affordability, allotment probability, net-of-tax listing gain, expected value.                                                                                                                                                                                                             |
+| `ipo_doc.py`          | Downloads each live issue's RHP, locates its standard sections, checks every analyst fact against the page it cites, converts units to ₹ crore, computes P/E and pre-IPO markup, and caps an unverified `APPLY` at `NEUTRAL`.                                                                           |
 | `market_calendar.py`  | NSE/NYSE open/closed, the US session in IST, and the DST-aware slot gate. NYSE holidays are **computed from rules**, not read from a list.                                                                                                                                                               |
 | `send_telegram.py`    | Renders each report type; chunks on line boundaries so HTML tags never split; non-zero exit on delivery failure.                                                                                                                                                                                         |
 | `state.py`, `sync.sh` | Text dumps of the databases, AES-256 encryption of the holdings dump, push/pull against a private git repo.                                                                                                                                                                                              |

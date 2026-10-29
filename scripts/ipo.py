@@ -15,7 +15,10 @@ NOT be left to a language model:
     is shown for what it is
   * sanity checks on every number Claude reports
 
-  ipo.py enrich    validate + compute -> out/ipo.json
+  ipo.py docs      fetch each live issue's RHP, extract pages, find sections
+                   -> out/ipo_docs/<slug>/ (see ipo_doc.py); never blocks
+  ipo.py enrich    validate + compute -> out/ipo.json (checks every analyst
+                   fact against the offer document first)
   ipo.py calendar  best-effort seed of upcoming IPOs (NSE/BSE often block;
                    failure is fine, Claude's web search is the real source)
   ipo.py check     print the affordability table for your current portfolio
@@ -412,6 +415,26 @@ def assess(ipo: dict, capital: float, wallet: float | None,
             "concentration_note": conc}
 
 
+def log_record(i: dict) -> dict:
+    """What was known and said at the time, so a listing outcome can later be
+    judged against it: the analyst's verdict AND the gated one, with the full
+    fact sheet and every check."""
+    return {
+        "logged_on": dt.date.today().isoformat(),
+        "name": i.get("name"),
+        "close_date": i.get("close_date"),
+        "listing_date": i.get("listing_date"),
+        "price_band_high": i.get("price_band_high"),
+        "verdict": i.get("verdict"),
+        "verdict_analyst": i.get("verdict_analyst", i.get("verdict")),
+        "verdict_final": i.get("verdict_final"),
+        "gmp_at_call": i.get("gmp"),
+        "pe_at_upper_band": i.get("pe_at_upper_band"),
+        "affordable": i.get("affordable"),
+        "doc_check": i.get("doc_check"),
+    }
+
+
 # ---------------------------------------------------------------- enrich
 def enrich() -> None:
     src = os.path.join(OUT, "ipo_analysis.json")
@@ -430,6 +453,7 @@ def enrich() -> None:
     out = []
 
     for ipo in data.get("ipos", []):
+        _doc_check(ipo)
         problems = sanity(ipo)
         if "missing price band or lot size" in problems:
             ipo["data_problems"] = problems
@@ -516,18 +540,7 @@ def enrich() -> None:
             key = (i.get("name"), i.get("close_date"))
             if key in seen or not i.get("name"):
                 continue
-            f.write(json.dumps({
-                "logged_on": dt.date.today().isoformat(),
-                "name": i.get("name"),
-                "close_date": i.get("close_date"),
-                "listing_date": i.get("listing_date"),
-                "price_band_high": i.get("price_band_high"),
-                "verdict": i.get("verdict"),
-                "verdict_final": i.get("verdict_final"),
-                "gmp_at_call": i.get("gmp"),
-                "pe_at_upper_band": i.get("pe_at_upper_band"),
-                "affordable": i.get("affordable"),
-            }) + "\n")
+            f.write(json.dumps(log_record(i)) + "\n")
 
     print(f"[ipo] {len(out)} IPO(s) analysed | your capital ₹{capital:,.0f} | "
           f"max lot ₹{max_lot_cost:,.0f} ({mode})")
@@ -538,6 +551,40 @@ def enrich() -> None:
               f"-> {i['verdict_final']}")
         for p in i.get("data_problems", []):
             print(f"      ⚠️  {p}")
+
+
+# ------------------------------------------------------------------ docs
+def docs() -> None:
+    """Download and index the offer document of every live issue."""
+    _load_script("ipo_doc").run_docs()
+
+
+def _doc_check(ipo: dict) -> None:
+    """Verify one issue against its offer document and gate its verdict.
+
+    Any failure here is recorded and the issue is treated as 'document not
+    read' (APPLY capped at NEUTRAL). It must never stop the 07:15 delivery."""
+    original = ipo.get("verdict")
+    try:
+        mod = _load_script("ipo_doc")
+        slug = mod.find_slug(ipo.get("name", ""))
+        status = mod.load_status(slug)
+        pages = mod.load_pages(slug)
+        ipo["doc_check"] = mod.check_ipo(
+            ipo, status, pages,
+            float(IPO_CFG.get("pre_ipo_markup_flag_pct", 25)))
+    except Exception as e:  # noqa: BLE001
+        # even the module failing to import must leave the verdict capped
+        reason = None
+        if str(original or "").upper().startswith("APPLY"):
+            ipo["verdict_analyst"], ipo["verdict"] = original, "NEUTRAL"
+            reason = "cannot apply: offer document not read (check_failed)"
+        ipo["doc_check"] = {
+            "doc_status": "check_failed", "error": str(e)[:120],
+            "facts": {}, "peers": [], "checks": [], "pre_ipo": [],
+            "web_vs_doc": [], "risks": [], "facts_total": 0,
+            "facts_verified": 0, "differs": 0, "verdict_original": original,
+            "verdict_gated": ipo.get("verdict"), "gate_reason": reason}
 
 
 # --------------------------------------------------------------- calendar
@@ -609,4 +656,5 @@ def check() -> None:
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "enrich"
-    {"enrich": enrich, "calendar": calendar, "check": check}[cmd]()
+    {"enrich": enrich, "calendar": calendar, "check": check,
+     "docs": docs}[cmd]()

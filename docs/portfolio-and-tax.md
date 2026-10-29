@@ -90,6 +90,7 @@ start of each run. Only messages from your own chat id are accepted.
 | `/ipo applied NAME AMOUNT`               | Record an application (blocks the IPO budget)        |
 | `/ipo released NAME`                     | Funds unblocked: not allotted, or refunded           |
 | `/ipo allotted NAME QTY PRICE`           | Allotted: closes the application and registers a buy |
+| `/ipo doc NAME URL`                      | Supply the offer document when it cannot be found    |
 | `/help`                                  | The command list                                     |
 
 Each `/buy` and `/sell` returns a confirmation with its transaction ID, the
@@ -149,6 +150,10 @@ days, so open applications are tracked in `data/ipo_applications.json`:
 /ipo released TESTCO                  not allotted: budget is free again
 /ipo allotted TESTCO 55 271           allotted: closes it AND registers the buy
 ```
+
+`/ipo doc NAME URL` hands the next run an offer document it could not find
+itself. The URL may be the RHP PDF or the SEBI page that frames it; it is stored
+in `data/ipo_doc_urls.json`. See [IPO cards](reports.md#ipo-cards).
 
 `/ipo allotted` goes through the ordinary buy path with purpose `ipo`, so FIFO
 lots, fees, tax and the wallet stay correct. An application whose release date

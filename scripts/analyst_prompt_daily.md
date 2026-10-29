@@ -13,6 +13,9 @@ quantitative shortlist, and market context are provided in the input files.
 - out/open_calls.json     : currently open/pending calls from previous days
 - out/market_status.json  : which markets are open today
 - out/ipo_raw.json        : best-effort IPO feed (often empty — use WebSearch)
+- out/ipo_docs/index.json : live IPOs whose offer document (RHP) Python
+                            downloaded; each entry names a folder holding
+                            pages.json and sections.json (see TASK IPO)
 - out/intl.json           : global-exposure route costs + live ETF premiums.
                             If a ticker's premium is UNKNOWN, treat that
                             ticker as UNAVAILABLE today (code drops it) and
@@ -206,6 +209,36 @@ Find current Indian mainboard IPOs with WebSearch (Chittorgarh, NSE/BSE
 announcements, Moneycontrol, Economic Times). Ignore SME issues unless
 config says otherwise — their lots run past Rs 1 lakh.
 
+OFFER DOCUMENT FIRST. Python has already downloaded the company's own
+RHP (or DRHP) where it could. For each live IPO, look it up in
+out/ipo_docs/index.json. When status is "ok", the folder
+out/ipo_docs/<slug>/ holds:
+  pages/<N>.txt  the text of PDF page N (open these with the Read tool;
+                 pages.json holds the same text but is one huge line)
+  sections.json  where the sections you need start, and any addenda
+Read the pages listed in sections.json with the Read tool (Basis for Offer
+Price, Objects of the Offer, The Offer, restated financials, Capital
+Structure, Risk Factors, litigation, related parties). Read any addendum
+too: it can change the price band. Then:
+
+* Put every document fact in the "doc" block of your output as
+  {"value": N, "unit": "<unit exactly as the document states it>",
+   "page": <N of pages/N.txt>, "quote": "<characters copied from that page>"}.
+  The quote must be copied exactly and must contain the value. Python checks
+  both; a fact that fails the check is shown as unverified and cannot
+  support an APPLY.
+* Record the unit the document uses ("INR million", "Rs lakh", "crore").
+  NEVER convert units, and never compute a P/E, margin, markup, sum or
+  percentage: Python does all of it. Put the document's own EPS in
+  eps_basic and leave P/E to Python.
+* THEN search the web for the same facts. Put each web value in "doc.web"
+  with its source, for comparison only. The verdict is formed from the
+  document. A web figure may raise a question; it may never overrule the
+  document.
+* If status is not "ok" (or the issue is absent from the index), say so by
+  leaving "doc" out, research the issue by WebSearch as before, and expect
+  Python to cap your verdict at NEUTRAL.
+
 For EACH live mainboard IPO, research and report:
 
 1. ISSUE STRUCTURE — total size, and the FRESH ISSUE vs OFFER FOR SALE
@@ -283,10 +316,43 @@ Write your IPO findings to out/ipo_analysis.json (Write tool) in this shape:
       "red_flags": "<=40 words, or 'none found'",
       "thesis": "<=80 words: the actual case for or against",
       "verdict": "APPLY (LONG TERM)|APPLY (LISTING GAIN)|NEUTRAL|AVOID",
-      "what_would_change_it": "<=20 words"
+      "what_would_change_it": "<=20 words",
+      "doc": {
+        "latest_fy": "FY26",
+        "periods": ["FY24", "FY25", "FY26"],
+        "facts": {
+          "price_band_low": {"value": 0, "unit": "INR", "page": 0, "quote": ""},
+          "price_band_high": {}, "lot_size": {},
+          "total_issue": {}, "fresh_issue": {}, "ofs": {},
+          "ofs_sellers": {"value": "names", "page": 0, "quote": ""},
+          "open_date": {}, "close_date": {}, "allotment_date": {},
+          "listing_date": {},
+          "split_retail_pct": {}, "split_qib_pct": {}, "split_nii_pct": {},
+          "object.1": {"label": "Capex", "value": 0, "unit": "INR million",
+                        "page": 0, "quote": ""},
+          "gcp_amount": {},
+          "revenue.FY26": {}, "ebitda.FY26": {}, "pat.FY26": {},
+          "net_worth.FY26": {}, "borrowings.FY26": {}, "cfo.FY26": {},
+          "eps_basic": {}, "ronw_pct": {}, "nav_per_share": {},
+          "promoter_pre_pct": {}, "promoter_post_pct": {}, "pledged_pct": {},
+          "litigation_count": {}, "litigation_amount": {},
+          "contingent_liabilities": {}
+        },
+        "peers": [{"name": "Peer Ltd", "eps": 0, "pe": 0, "ronw": 0,
+                   "page": 0, "quote": "the table row, copied exactly"}],
+        "pre_ipo_issues": [{"date": "YYYY-MM-DD", "shares": 0, "price": 0,
+                            "page": 0, "quote": ""}],
+        "risks": [{"text": "<=20 words", "page": 0, "quote": ""}],
+        "web": {"pat.FY26": {"value": 0, "unit": "crore", "source": ""}}
+      }
     }
   ]
 }
+Include a fact only if you read it in the document; omit the rest. Repeat
+revenue/ebitda/pat/net_worth/borrowings/cfo for every period you list.
+"risks" = the 3 most material risk factors. "pre_ipo_issues" = every issue or
+transfer of shares in the last 12 months with the price paid (Capital
+Structure). "web" keys use the same names as "facts".
 If no mainboard IPO is live or opening within 3 days, write {"ipos": []}.
 
 # HARD CONSTRAINTS

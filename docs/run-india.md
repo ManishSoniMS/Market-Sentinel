@@ -135,6 +135,7 @@ Everything in the pipeline except the US-specific prompt. Specifically:
 | Risk X-ray          | `risk.py analyse`                       | `out/risk.json`                                 |
 | FA snapshot         | `compliance.py snapshot`                | daily peak-value record                         |
 | IPO calendar        | `ipo.py calendar`                       | `out/ipo_raw.json`                              |
+| IPO offer documents | `ipo.py docs`                           | `out/ipo_docs/<slug>/` (RHP, pages, sections)   |
 | Route costs         | `intl.py analyse`                       | `out/intl.json`                                 |
 | Call evaluation     | `tracker.py evaluate`                   | grades yesterday's calls                        |
 | Quant screen        | `screener.py`                           | `out/shortlist.json`, `out/market_context.json` |
@@ -160,7 +161,11 @@ Everything in the pipeline except the US-specific prompt. Specifically:
   regime. Retail cash-market shorts in India must be squared off the same
   day, so these always carry the 15:20 IST deadline and `risk_tier: HIGH`.
 - **IPO analysis** whenever a mainboard issue is open or opens within three
-  days.
+  days. It is judged from the company's own offer document: `ipo.py docs`
+  downloads the RHP before the analyst starts, the analyst quotes facts with
+  page numbers, and `ipo.py enrich` checks every quote afterwards. Two cards
+  per issue follow the main report ([IPO cards](reports.md#ipo-cards)). A
+  missing document never stops the run; the verdict is capped at `NEUTRAL`.
 
 Hard exclusions, enforced in the prompt: no F&O, no leverage, no penny stocks
 (under ₹50), no MCX instruments, no multi-day equity shorts.

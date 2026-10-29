@@ -265,11 +265,14 @@ COMMANDS = [
                 "last day of the preceding month); off returns to live spot.",
          example="/fx 88.50"),
     dict(command="ipo", group="IPO",
-         args="[applied NAME AMT | released NAME | allotted NAME QTY PRICE]",
+         args="[applied NAME AMT | released NAME | allotted NAME QTY PRICE "
+              "| doc NAME URL]",
          summary="IPO applications and the budget they hold",
          detail="/ipo lists open applications. applied records one and "
                 "blocks the budget; released frees it; allotted closes it "
-                "and books the shares with purpose ipo. A mistaken "
+                "and books the shares with purpose ipo. doc NAME URL gives "
+                "the next run the offer document (RHP PDF, or the SEBI page "
+                "that frames it) when it cannot be found itself. A mistaken "
                 "application is removed with /delete I<id>.",
          example="/ipo allotted TESTCO 55 271"),
     dict(command="alias", group="Prices", args="TICKER YAHOOSYM",
@@ -1061,9 +1064,19 @@ def handle_ipo(text: str) -> str:
                   "use /alias.</i>")
         return reply
 
+    if sub == "doc":
+        if len(parts) < 4 or not parts[-1].lower().startswith(
+                ("http://", "https://")):
+            return "Usage: <code>/ipo doc NAME URL</code> (URL must be http/https)"
+        name = " ".join(parts[2:-1])
+        e = ipo._load_script("ipo_doc").set_override(name, parts[-1])
+        return (f"📄 Stored the offer-document link for <b>{name}</b>. The "
+                f"next daily run downloads it ({e['added']}).")
+
     return ("Usage: <code>/ipo</code> · <code>/ipo applied NAME AMOUNT</code>"
             " · <code>/ipo released NAME</code> · "
-            "<code>/ipo allotted NAME QTY PRICE</code>")
+            "<code>/ipo allotted NAME QTY PRICE</code> · "
+            "<code>/ipo doc NAME URL</code>")
 
 
 # ------------------------------------------------------------ FIFO engine

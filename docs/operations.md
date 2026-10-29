@@ -101,6 +101,7 @@ pgrep crond || crond
 | `SECRET LEAK: .env is tracked by git`  | `git rm --cached .env`, commit, **and rotate the bot token in @BotFather** — the old one is in history. `.gitignore` does not untrack an already-committed file. |
 | `device role not set`                  | `echo writer > data/device_role` on the phone, `reader` on a laptop.                                                                                             |
 | `STATE_PASSPHRASE missing`             | Add it to `.env`. Without it the portfolio dump cannot be encrypted, so backup is incomplete.                                                                    |
+| Card says `Offer document not read` | `ipo.py docs` could not find or read the RHP (`not_found`, `download_failed`, `not_a_pdf`, `text_extraction_failed`; the reason is on the card and in `out/ipo_docs/<slug>/status.json`). Send `/ipo doc <NAME> <URL>` and it is picked up on the next run. `text_extraction_failed` usually means `pypdf` is missing: `pip install -r requirements.txt`. The verdict is capped at `NEUTRAL` until then. |
 | Ledger exists but is empty             | `portfolio.py poll` has not run since you messaged the bot. Run it now — Telegram drops unread updates after ~24h.                                               |
 
 ---
@@ -313,6 +314,11 @@ universes, prunes logs and rewrites the lessons file.
 
 US holidays need nothing — they are computed from rules. See
 [US market run](run-us.md#the-nyse-calendar-computes-itself).
+
+**Offer documents** (`out/ipo_docs/`) clean up after themselves: each issue's
+folder, PDF included, is deleted 7 days after its listing date. Extracting a
+500-page RHP takes about 20-30 seconds on a laptop and longer on the phone; the
+step runs before the analyst and its failure never stops the run.
 
 **When a new Claude model family ships:** one line in `config.yaml`. The
 existing value is an alias that already tracks the newest release within its

@@ -288,6 +288,50 @@ Only for mainboard issues, open or opening within three days.
 └ Funds blocked via ASBA: ₹14,905 for ~5-7 days
 ```
 
+### The offer-document check
+
+Every IPO is judged from the company's own **RHP** (the final prospectus filed
+just before the issue opens), found through the SEBI public-issue filings.
+Python downloads it and indexes the sections that matter; the analyst reads
+those pages and writes each fact with its **page** (the PDF page index in
+`pages.json`, not the number printed on the page), the **unit the document
+states** and an **exact quote**. Python then checks that the quote is on that
+page and the number is in the quote. A fact that fails shows as `⚠️ unverified`.
+Units are converted to ₹ crore by Python; P/E, margins and the pre-IPO markup
+are computed by Python too.
+
+Two messages follow the main report for each issue. Message 1 is the decision
+summary:
+
+```
+🏛 Example Industries Ltd — NEUTRAL (SIZEABLE)
+Analyst said APPLY (LISTING GAIN); cannot apply: peer_table not verified against the offer document
+📄 Checked against RHP dated 2026-10-19 · 21/24 facts verified · 2 differ from web
+├ Band ₹258–271 · lot 55 = ₹14,905 · closes 2026-10-29 · lists 2026-11-03
+├ Issue ₹712 Cr: fresh ₹0 / OFS ₹712 (100% to selling shareholders)
+├ P/E at upper band 40.69 (EPS ₹6.66, RHP p.112) vs peers 31.2–63
+├ PAT ₹87.9 → 109.7 → 116.8 Cr · margin 22% → 23% → 21%
+├ Pre-IPO: shares issued at ₹180 in Mar 2026 → 50.6% markup to you
+├ 🚩 <top red flag> · <second>
+└ Would change if: <one fact>
+```
+
+Message 2 is the fact sheet: every fact with `✅ verified (p.N)` or
+`⚠️ unverified (reason)`, the official peer table, the consistency checks
+(fresh + OFS = issue size; PAT margin; lot cost = lot × upper band), every
+**document-vs-web** difference with both values (money within 5%, lot size and
+band exact), and GMP last with its usual warning.
+
+**The verdict gate fails closed.** An `APPLY` stands only if the document was
+read and these are verified: the fresh/OFS split, latest-year revenue and PAT,
+EPS and the peer table. Otherwise it becomes `NEUTRAL` with
+`cannot apply: <fact> not verified against the offer document`, and
+`data/ipo_log.jsonl` records both verdicts. When no document could be read,
+message 1 opens with `⚠️ Offer document not read (<reason>) — verdict capped at
+NEUTRAL` and the command to supply it, `/ipo doc <NAME> <URL>`. If only the
+DRHP exists, the card says `figures from the DRHP …; the final RHP may differ`.
+Web figures can raise a question; they never overrule the document.
+
 **The affordability gate is absolute.** Python sizes one lot (always at the
 upper band, which is what a cut-off bid blocks) against your IPO budget, not a
 share of the trading book. Quality never overrides it; an issue that fails is

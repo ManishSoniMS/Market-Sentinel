@@ -72,6 +72,8 @@ python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk analysis 
 python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || echo "[warn] FA snapshot failed" | tee -a "$LOG"
 rm -f out/ipo_analysis.json out/ipo.json
 python3 scripts/ipo.py calendar     >>"$LOG" 2>&1 || true
+# offer documents for live issues (RHP -> pages.json); never blocks the run
+python3 scripts/ipo.py docs         >>"$LOG" 2>&1 || echo "[warn] ipo document fetch failed" | tee -a "$LOG"
 python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl analysis failed" | tee -a "$LOG"
 
 # 1) evaluate yesterday's calls + export open positions for the analyst

@@ -80,7 +80,8 @@ python3 scripts/attribution.py report        # follow-through, MAE, P&L split
 python3 scripts/scorecard.py                 # weekly performance
 python3 scripts/intl.py routes 50000         # cheapest global route
 python3 scripts/intl.py premium              # ETF premium vs NAV
-python3 scripts/ipo.py enrich             # IPO block for the report
+python3 scripts/ipo.py docs                  # download each live issue's RHP, find its sections
+python3 scripts/ipo.py enrich             # check analyst facts against the RHP, then the IPO block
 python3 scripts/ipo.py check                 # IPO budget, wallet, open applications
 python3 scripts/ipo.py calendar              # live mainboard issues
 ```
@@ -94,6 +95,8 @@ Full command list: [portfolio-and-tax.md](portfolio-and-tax.md#every-telegram-co
 /ipo applied <NAME> <AMOUNT>       record an application (blocks the budget)
 /ipo released <NAME>               funds unblocked (not allotted, or refunded)
 /ipo allotted <NAME> <QTY> <PRICE> allotted: closes it AND registers a /buy [ipo]
+/ipo doc <NAME> <URL>              supply the offer document (RHP PDF, or the SEBI page that
+                                   frames it) when it cannot be found; used on the next run
 ```
 
 Trades, cash and prices (full detail in the
@@ -208,7 +211,8 @@ market-sentinel/
 │   ├── risk.py                factor, correlation, VaR, stress
 │   ├── intl.py                global route costs + ETF premiums
 │   ├── compliance.py          Schedule FA + LRS tracking
-│   ├── ipo.py                 IPO affordability + expected value
+│   ├── ipo.py                 IPO affordability + expected value; `docs` and `enrich` drive ipo_doc.py
+│   ├── ipo_doc.py             offer-document fetch, section finder, quote check, units, verdict gate
 │   ├── market_calendar.py     NSE/NYSE calendars + the US slot gate
 │   ├── send_telegram.py       rendering + chunked delivery
 │   ├── state.py               database dumps + encryption
@@ -223,7 +227,8 @@ market-sentinel/
 │   ├── compliance.db          FA peak values (synced, encrypted)
 │   ├── lessons.md             active lessons, max 10 (synced)
 │   ├── funnel.jsonl           per-day funnel history
-│   ├── ipo_log.jsonl          IPO verdicts for later review
+│   ├── ipo_log.jsonl          IPO verdicts, fact sheets and checks for later review
+│   ├── ipo_doc_urls.json      offer-document links you sent with /ipo doc (gitignored with data/)
 │   ├── nse_holidays.csv       maintain each January
 │   ├── us_holidays.csv        optional — NYSE is computed from rules
 │   ├── us_early_close.csv     optional — also computed
@@ -399,6 +404,8 @@ ipo:
   assumed_capital_inr: 25000    # fallback if portfolio.json is missing
   min_days_before_close: 1
   analyse_sme: false            # SME lots are ~₹1.2L, out of range
+  pre_ipo_markup_flag_pct: 25   # shares issued in the last 12 months this far below
+                                # the upper band are flagged on the card
   use_gmp_as_sentiment_only: true
 ```
 
@@ -433,6 +440,8 @@ All regenerable; none backed up.
 | `closed_this_week.json`    | tracker         | post-mortem input                                                               |
 | `market_status.json`       | market_calendar | open/closed flags, US session in IST                                            |
 | `ipo_raw.json`, `ipo.json` | ipo             | the feed and the computed analysis                                              |
+| `ipo_docs/<slug>/`         | ipo_doc         | the RHP, `pages.json` and `pages/<N>.txt`, `sections.json`, `status.json`; deleted 7 days after listing |
+| `ipo_docs/index.json`      | ipo_doc         | which live issues have a document, for the analyst                              |
 | `report.json`              | Claude          | the India research output                                                       |
 | `report_us.json`           | Claude          | the US research output                                                          |
 | `week_ahead.json`          | Claude          | Sunday calendar and levels                                                      |

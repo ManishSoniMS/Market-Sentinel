@@ -2232,6 +2232,387 @@ def docs_check_github_anchor_rule():
     eq(a2, {"dup", "dup-1"}, "repeated headings get -1 suffixes")
 
 
+
+# =====================================================================
+#  IPO offer document — fetch, quote-check, units, gate, card
+# =====================================================================
+_DOC_PAGES = {
+    "3": ("THE OFFER  Total Offer size INR 7,120 million. Fresh Issue INR "
+          "1,000 million; Offer for Sale INR 6,120 million."),
+    "4": ("Revenue from operations  5,000.5  5,500.2  6,000.0 INR million\n"
+          "Profit after tax  877.0  1,097.0  1,168.0 INR million"),
+    "5": "Basic EPS (INR)  6.66",
+    "6": "Peer One Limited  8.10  31.2  14.5",
+    "7": "Price Band: INR 258 to INR 271 per Equity Share. Lot size 55.",
+    "8": "On 12 March 2026 we issued 1,000,000 shares at INR 180 per share.",
+}
+
+
+def _fx(**over):
+    """A complete, fully verifiable analyst block against _DOC_PAGES."""
+    f = lambda v, unit, pg, q: {"value": v, "unit": unit, "page": pg,  # noqa: E731
+                                "quote": q}
+    facts = {
+        "total_issue": f(7120, "INR million", 3, "Total Offer size INR 7,120 million"),
+        "fresh_issue": f(1000, "INR million", 3, "Fresh Issue INR 1,000 million"),
+        "ofs": f(6120, "INR million", 3, "Offer for Sale INR 6,120 million"),
+        "revenue.FY26": f(6000.0, "INR million", 4, "Revenue from operations 5,000.5 5,500.2 6,000.0"),
+        "pat.FY26": f(1168.0, "INR million", 4, "Profit after tax 877.0 1,097.0 1,168.0"),
+        "eps_basic": f(6.66, "INR", 5, "Basic EPS (INR) 6.66"),
+        "price_band_high": f(271, "INR", 7, "Price Band: INR 258 to INR 271"),
+        "lot_size": f(55, "shares", 7, "Lot size 55"),
+    }
+    facts.update(over)
+    return {"name": "TestCo", "verdict": "APPLY (LISTING GAIN)",
+            "price_band_low": 258, "price_band_high": 271, "lot_size": 55,
+            "open_date": "2026-10-27", "pe_at_upper_band": 99.0,
+            "doc": {"latest_fy": "FY26", "periods": ["FY26"], "facts": facts,
+                    "peers": [{"name": "Peer One Limited", "eps": 8.10,
+                               "pe": 31.2, "ronw": 14.5, "page": 6,
+                               "quote": "Peer One Limited 8.10 31.2 14.5"}]}}
+
+
+_OK = {"status": "ok", "doc_type": "RHP", "doc_date": "2026-10-19"}
+
+
+@test
+def ipo_quote_check_catches_a_number_not_on_the_page():
+    d = load("ipo_doc")
+    pages = {"4": "Profit after tax 877.0 1,097.0 119.2"}
+    wrong_quote = d.verify_fact("pat.FY26", {
+        "value": 116.8, "unit": "INR million", "page": 4,
+        "quote": "Profit after tax 877.0 1,097.0 116.8"}, pages)
+    eq(wrong_quote["status"], "unverified", "invented quote must fail")
+    eq(wrong_quote["reason"], "quote not found on p.4")
+    wrong_value = d.verify_fact("pat.FY26", {
+        "value": 116.8, "unit": "crore", "page": 4,
+        "quote": "Profit after tax 877.0 1,097.0 119.2"}, pages)
+    eq(wrong_value["status"], "unverified", "value 116.8 vs page 119.2")
+    true("does not appear in the quote" in wrong_value["reason"])
+    nopage = d.verify_fact("pat.FY26", {
+        "value": 1, "unit": "crore", "page": 99, "quote": "x"}, pages)
+    eq(nopage["status"], "unverified", "a page that is not in the PDF")
+
+
+@test
+def ipo_quote_check_ignores_formatting():
+    d = load("ipo_doc")
+    pages = {"4": "Profit   after\ntax   1,168.00\n INR million",
+             "9": "Net worth  Rs. 1,16,800  lakh"}
+    a = d.verify_fact("pat.FY26", {
+        "value": 1168, "unit": "INR million", "page": 4,
+        "quote": "Profit after tax 1,168.00 INR\nmillion"}, pages)
+    eq(a["status"], "verified", a.get("reason"))
+    close(a["value_cr"], 116.8, 1e-6)
+    b = d.verify_fact("net_worth.FY26", {
+        "value": 116800, "unit": "Rs lakh", "page": 9,
+        "quote": "Net worth Rs. 1,16,800 lakh"}, pages)
+    eq(b["status"], "verified", "Indian digit grouping must not matter")
+    close(b["value_cr"], 1168.0, 1e-6)
+    c = d.verify_fact("pat.FY26", {
+        "value": 116.80, "unit": "crore", "page": 4,
+        "quote": "tax 1,168.00"}, pages)
+    eq(c["status"], "unverified", "1,168.00 is not 116.80")
+
+
+@test
+def ipo_units_convert_million_lakh_crore():
+    d = load("ipo_doc")
+    close(d.to_crore(1168, "INR million"), 116.8, 1e-6)
+    close(d.to_crore(1168, "₹ million"), 116.8, 1e-6)
+    close(d.to_crore(11680, "Rs lakh"), 116.8, 1e-6)
+    close(d.to_crore(116.8, "crore"), 116.8, 1e-6)
+    close(d.to_crore(1168000000, "INR"), 116.8, 1e-6)
+    eq(d.to_crore(1168, "furlongs"), None, "unknown unit")
+    eq(d.to_crore(1168, None), None, "missing unit")
+    pages = {"4": "Profit after tax 1,168"}
+    v = d.verify_fact("pat.FY26", {"value": 1168, "unit": "widgets",
+                                   "page": 4, "quote": "Profit after tax 1,168"},
+                      pages)
+    eq(v["status"], "unverified", "an unknown unit must not be guessed")
+    v = d.verify_fact("pat.FY26", {"value": 1168, "page": 4,
+                                   "quote": "Profit after tax 1,168"}, pages)
+    eq(v["status"], "unverified", "a missing unit must not be guessed")
+
+
+@test
+def ipo_pe_is_computed_by_python():
+    d = load("ipo_doc")
+    close(d.pe_at_upper_band(271, 6.66), 40.69, 0.005)
+    eq(d.pe_at_upper_band(271, 0), None, "no divide-by-zero, no negative EPS")
+    eq(d.pe_at_upper_band(271, -2.0), None)
+    ipo = _fx()
+    dc = d.check_ipo(ipo, _OK, _DOC_PAGES)
+    close(ipo["pe_at_upper_band"], 40.69, 0.005,
+          "the analyst's own P/E (99.0) must be ignored")
+    close(dc["pe_at_upper_band"], 40.69, 0.005)
+    eq(dc["pe_analyst"], 99.0, "what the analyst said is kept for the log")
+
+
+@test
+def ipo_fresh_plus_ofs_must_equal_issue_size():
+    d = load("ipo_doc")
+    ok = d.check_ipo(_fx(), _OK, _DOC_PAGES)
+    c = next(x for x in ok["checks"] if x["name"].startswith("fresh"))
+    eq(c["status"], "pass", c)
+    bad = _fx(ofs={"value": 5000, "unit": "INR million", "page": 3,
+                   "quote": "Fresh Issue INR 1,000 million"})
+    bad["doc"]["facts"]["ofs"]["quote"] = "Offer for Sale INR 6,120 million"
+    bad["doc"]["facts"]["ofs"]["value"] = 6120
+    bad["doc"]["facts"]["total_issue"] = {
+        "value": 8000, "unit": "INR million", "page": 3,
+        "quote": "Total Offer size INR 7,120 million"}
+    # 8000 is not in the quote -> unverified -> the check cannot run at all
+    r = d.check_ipo(bad, _OK, _DOC_PAGES)
+    c = next(x for x in r["checks"] if x["name"].startswith("fresh"))
+    eq(c["status"], "n/a", "an unverified input is not a pass")
+    pages = dict(_DOC_PAGES)
+    pages["3"] = ("Total Offer size INR 8,000 million. Fresh Issue INR 1,000 "
+                  "million; Offer for Sale INR 6,120 million.")
+    bad["doc"]["facts"]["total_issue"] = {
+        "value": 8000, "unit": "INR million", "page": 3,
+        "quote": "Total Offer size INR 8,000 million"}
+    r = d.check_ipo(bad, _OK, pages)
+    c = next(x for x in r["checks"] if x["name"].startswith("fresh"))
+    eq(c["status"], "fail", "1,000 + 6,120 != 8,000")
+
+
+@test
+def ipo_pre_ipo_markup_is_flagged():
+    d = load("ipo_doc")
+    pages = {"8": "On 12 March 2026 we issued shares at INR 180 per share."}
+    issue = {"date": "2026-03-12", "shares": 1000000, "price": 180,
+             "page": 8, "quote": "we issued shares at INR 180 per share"}
+    out = d.pre_ipo_flags([issue], 271, "2026-10-27", pages, 25)
+    eq(len(out), 1)
+    close(out[0]["markup_pct"], 50.6, 0.05)
+    true(out[0]["flag"], "a 50.6% markup must be flagged")
+    old = dict(issue, date="2025-01-10")
+    eq(d.pre_ipo_flags([old], 271, "2026-10-27", pages, 25), [],
+       "an issue older than 12 months is not a pre-IPO placement")
+    fake = dict(issue, price=150)
+    eq(d.pre_ipo_flags([fake], 271, "2026-10-27", pages, 25), [],
+       "a price that is not in the quote is not trusted")
+    mild = d.pre_ipo_flags([issue], 200, "2026-10-27", pages, 25)
+    eq(mild[0]["flag"], False, "11% markup is below the 25% threshold")
+
+
+@test
+def ipo_apply_is_downgraded_without_the_document():
+    d = load("ipo_doc")
+    ipo = _fx()
+    dc = d.check_ipo(ipo, {"status": "not_found"}, {})
+    eq(ipo["verdict"], "NEUTRAL")
+    eq(ipo["verdict_analyst"], "APPLY (LISTING GAIN)",
+       "what was overruled must stay visible")
+    eq(dc["verdict_original"], "APPLY (LISTING GAIN)")
+    eq(dc["verdict_gated"], "NEUTRAL")
+    true("offer document not read" in dc["gate_reason"])
+    rec = load("ipo").log_record(dict(ipo, doc_check=dc))
+    eq(rec["verdict_analyst"], "APPLY (LISTING GAIN)",
+       "the log must show the original verdict")
+    eq(rec["verdict"], "NEUTRAL")
+    avoid = _fx()
+    avoid["verdict"] = "AVOID"
+    d.check_ipo(avoid, {"status": "not_found"}, {})
+    eq(avoid["verdict"], "AVOID", "a cap only ever lowers an APPLY")
+
+
+@test
+def ipo_apply_is_downgraded_when_key_fact_unverified():
+    d = load("ipo_doc")
+    good = _fx()
+    d.check_ipo(good, _OK, _DOC_PAGES)
+    eq(good["verdict"], "APPLY (LISTING GAIN)",
+       "control: with everything verified the verdict stands")
+    bad = _fx(**{"pat.FY26": {"value": 1190.0, "unit": "INR million",
+                              "page": 4, "quote": "Profit after tax 1,190.0"}})
+    dc = d.check_ipo(bad, _OK, _DOC_PAGES)
+    eq(bad["verdict"], "NEUTRAL")
+    eq(dc["gate_reason"],
+       "cannot apply: pat.FY26 not verified against the offer document")
+    peerless = _fx()
+    peerless["doc"]["peers"] = []
+    dc = d.check_ipo(peerless, _OK, _DOC_PAGES)
+    eq(dc["gate_reason"],
+       "cannot apply: peer_table not verified against the offer document")
+
+
+@test
+def ipo_web_vs_document_difference_is_reported_with_both_values():
+    d = load("ipo_doc")
+    ipo = _fx()
+    ipo["doc"]["web"] = {
+        "pat.FY26": {"value": 140.0, "unit": "crore", "source": "BlogX"},
+        "revenue.FY26": {"value": 601.0, "unit": "crore", "source": "BlogY"},
+        "lot_size": {"value": 56, "source": "BlogZ"},
+        "ebitda.FY26": {"value": 90, "unit": "crore", "source": "BlogW"},
+    }
+    dc = d.check_ipo(ipo, _OK, _DOC_PAGES)
+    by = {r["key"]: r for r in dc["web_vs_doc"]}
+    eq(by["pat.FY26"]["status"], "differs")
+    eq(by["pat.FY26"]["document"], "₹116.8 Cr")
+    eq(by["pat.FY26"]["web"], "₹140 Cr", "both values must be shown")
+    eq(by["revenue.FY26"]["status"], "match", "601 vs 600 is inside 5%")
+    eq(by["lot_size"]["status"], "differs", "lot size is exact: 55 vs 56")
+    eq(by["ebitda.FY26"]["status"], "web only", "no document value to compare")
+    eq(dc["differs"], 2)
+    t = load("send_telegram")
+    ipo["doc_check"] = dc
+    card = t.fmt_ipo_card2(ipo)
+    true("BlogX" in card and "140" in card and "116.8" in card,
+         "the fact sheet must show document and web side by side")
+
+
+@test
+def ipo_card_states_which_document_and_date():
+    d = load("ipo_doc")
+    t = load("send_telegram")
+    rhp = _fx()
+    rhp["doc_check"] = d.check_ipo(rhp, _OK, _DOC_PAGES)
+    card = t.fmt_ipo_card1(rhp)
+    true("RHP dated 2026-10-19" in card, card)
+    true("final RHP may differ" not in card)
+    true("facts verified" in card and "differ from web" in card)
+    drhp = _fx()
+    st = {"status": "ok", "doc_type": "DRHP", "doc_date": "2026-03-02"}
+    drhp["doc_check"] = d.check_ipo(drhp, st, _DOC_PAGES)
+    card = t.fmt_ipo_card1(drhp)
+    true("DRHP dated 2026-03-02" in card, card)
+    true("final RHP may differ" in card, card)
+    eq(drhp["verdict"], "APPLY (LISTING GAIN)",
+       "a DRHP read and verified is allowed to support APPLY")
+
+
+@test
+def ipo_doc_failure_never_blocks_the_daily_run():
+    d = load("ipo_doc")
+    t = load("send_telegram")
+    for reason in d.FAIL_REASONS + ("check_failed",):
+        ipo = _fx()
+        dc = d.check_ipo(ipo, {"status": reason}, {})
+        ipo["doc_check"] = dc
+        eq(ipo["verdict"], "NEUTRAL", reason)
+        c1, c2 = t.fmt_ipo_card1(ipo), t.fmt_ipo_card2(ipo)
+        true("Offer document not read" in c1, f"{reason}: {c1}")
+        true("capped at NEUTRAL" in c1 and "/ipo doc" in c1, reason)
+        true("nothing below is verified" in c2, reason)
+    # a malformed analyst block degrades to 'unverified', never an exception
+    junk = _fx()
+    junk["doc"] = {"facts": ["not", "a", "dict"], "peers": "nope",
+                   "web": [1], "risks": [5], "pre_ipo_issues": [None]}
+    d.check_ipo(junk, _OK, _DOC_PAGES)
+    junk2 = _fx()
+    junk2["doc"] = "garbage"
+    d.check_ipo(junk2, _OK, _DOC_PAGES)
+    eq(junk2["verdict"], "NEUTRAL", "no usable facts means no APPLY")
+    junk3 = _fx()
+    junk3["doc"]["facts"] = {"pat.FY26": 5, "eps_basic": None,
+                             "total_issue": {"value": "x"}}
+    d.check_ipo(junk3, _OK, _DOC_PAGES)
+
+
+@test
+def ipo_section_finder_locates_standard_headings():
+    d = load("ipo_doc")
+    pages = {
+        "1": "Red Herring Prospectus",
+        "2": ("TABLE OF CONTENTS\nBASIS FOR OFFER PRICE 112\nOBJECTS OF THE "
+              "OFFER 98\nCAPITAL STRUCTURE 60\nRISK FACTORS 24\n"),
+        "3": "see Objects of the Offer on page 98 for the use of proceeds",
+        "5": "  5\nSECTION IV - PARTICULARS\nOBJECTS  OF  THE   OFFER\nThe Offer...",
+        "6": "Fresh Issue funds capex.",
+        "7": "basis for offer price\nThe price band is based on...",
+        "8": "Body text that mentions the Basis for Offer Price in passing.",
+    }
+    f = d.find_sections(pages)
+    eq(f["objects"]["start"], 5, "spacing and a section prefix must not matter")
+    eq(f["basis"]["start"], 7, "case must not matter")
+    true(2 not in f["basis"]["pages"], "the contents page is not the section")
+    true(3 != f["objects"]["start"], "a cross-reference is not a heading")
+    true("litigation" not in f, "no heading means no page, not a guess")
+    eq(f["objects"]["pages"][0], 5)
+
+
+@test
+def ipo_download_retries_a_flaky_connection():
+    import tempfile
+    d = load("ipo_doc")
+
+    class Resp:
+        ok, content = True, b"%PDF-1.7 body"
+
+    calls = {"n": 0}
+
+    def flaky(url, session=None, timeout=0):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise OSError("IncompleteRead")
+        return Resp()
+
+    d._get = flaky
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "x", "rhp.pdf")
+        eq(d.download_pdf("u", dest, pause=0), "ok", "third attempt works")
+        eq(calls["n"], 3)
+        true(os.path.exists(dest) and not os.path.exists(dest + ".part"))
+        calls["n"] = -99
+        eq(d.download_pdf("u", dest + "2", pause=0), "download_failed",
+           "persistent failure is a status, not an exception")
+        Resp.content = b"<html>blocked</html>"
+        calls["n"] = 5
+        eq(d.download_pdf("u", dest + "3", pause=0), "not_a_pdf")
+        true(not os.path.exists(dest + "3"), "a non-PDF is never saved")
+
+
+@test
+def ipo_document_is_found_under_any_spelling_of_the_name():
+    import json
+    import tempfile
+    d = load("ipo_doc")
+    for a, b in (("BLS Polymers Ltd", "BLS Polymers Limited"),
+                 ("M.K. Sons Fine Jewels Ltd", "M. K. Sons Fine Jewels Limited"),
+                 ("Bombay Coated & Special Steels Ltd",
+                  "Bombay Coated and Special Steels Limited")):
+        eq(d.match_key(a), d.match_key(b), f"{a} vs {b}")
+    true(d.match_key("Alpha Ltd") != d.match_key("Alpha Beta Ltd"))
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "bls-polymers-limited"))
+        json.dump({"name": "BLS Polymers Limited", "status": "ok"}, open(
+            os.path.join(tmp, "bls-polymers-limited", "status.json"), "w"))
+        eq(d.find_slug("BLS Polymers Ltd", tmp), "bls-polymers-limited",
+           "the analyst's spelling must still reach the downloaded document")
+        eq(d.find_slug("Unknown Co Ltd", tmp), "unknown-co-ltd")
+
+
+@test
+def ipo_doc_override_and_cleanup_are_local_and_safe():
+    import datetime as dt
+    import json
+    import tempfile
+    d = load("ipo_doc")
+    with tempfile.TemporaryDirectory() as tmp:
+        d.URLS_PATH = os.path.join(tmp, "ipo_doc_urls.json")
+        e = d.set_override("Test Co Ltd", "https://example.test/rhp.pdf")
+        eq(e["url"], "https://example.test/rhp.pdf")
+        eq(d._override_for("Test Co Ltd"), "https://example.test/rhp.pdf")
+        eq(d._override_for("TEST CO LIMITED"), "https://example.test/rhp.pdf",
+           "'Ltd' vs 'Limited' must still find the owner's link")
+        eq(d._override_for("Other Co"), None)
+        root = os.path.join(tmp, "docs")
+        for slug, after in (("old-co", "2026-01-01"), ("live-co", "2999-01-01")):
+            os.makedirs(os.path.join(root, slug))
+            open(os.path.join(root, slug, "rhp.pdf"), "wb").write(b"%PDF-")
+            json.dump({"status": "ok", "delete_after": after},
+                      open(os.path.join(root, slug, "status.json"), "w"))
+        gone = d.cleanup(dt.date(2026, 10, 29), root)
+        eq(gone, ["old-co"], "7 days after listing the PDF goes")
+        true(os.path.isdir(os.path.join(root, "live-co")))
+    pf = load("portfolio")
+    true(any(c["command"] == "ipo" and "doc NAME URL" in c["args"]
+             for c in pf.COMMANDS), "/ipo doc must be in the command registry")
+
+
 # ---------------------------------------------------------------- runner
 def main() -> int:
     global _TMP, _TMP2

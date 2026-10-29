@@ -335,6 +335,12 @@ def fmt_ipo_block() -> list:
         lines.append(
             f"\n{V.get(fv, '•')} <b>{esc(i.get('name', '?'))}</b> — "
             f"<b>{esc(fv)}</b>")
+        if i.get("doc_check"):
+            # the two IPO cards sent after this report carry the detail
+            if i.get("affordability_reason"):
+                lines.append(f"└ {esc(i['affordability_reason'])} "
+                             f"<i>Full card follows.</i>")
+            continue
         lines.append(
             f"├ ₹{i.get('price_band_low', '?')}–{i.get('price_band_high', '?')}"
             f" | lot {i.get('lot_size', '?')} = <b>₹"
@@ -409,6 +415,277 @@ def fmt_ipo_block() -> list:
         lines.append(f"└ Funds blocked via ASBA: ₹{i.get('funds_blocked_inr', 0):,} "
                      f"for ~5-7 days")
     return lines
+
+
+
+# ------------------------------------------------------- IPO offer-doc card
+_DOC_REASON = {
+    "not_found": "no RHP or DRHP could be found",
+    "download_failed": "the download failed",
+    "not_a_pdf": "the link did not return a PDF",
+    "text_extraction_failed": "no text could be extracted from the PDF",
+    "check_failed": "the document check itself failed",
+}
+
+
+def _cr_txt(x) -> str:
+    try:
+        return f"{float(x):,.1f}".rstrip("0").rstrip(".")
+    except (TypeError, ValueError):
+        return "?"
+
+
+def _fv(f: dict, money: bool = False) -> str:
+    """A verified fact's value for display; money is shown in Rs crore."""
+    if money and f.get("value_cr") is not None:
+        return f"₹{_cr_txt(f['value_cr'])} Cr"
+    return f"{f.get('value')}"
+
+
+def _mark(f: dict) -> str:
+    if f.get("status") == "verified":
+        return f"✅ verified (p.{f.get('page')})"
+    return f"⚠️ unverified ({esc(f.get('reason') or 'no reason')})"
+
+
+def _month(iso) -> str:
+    try:
+        import datetime as _dt
+        return _dt.date.fromisoformat(str(iso)).strftime("%b %Y")
+    except ValueError:
+        return str(iso)
+
+
+def _doc_read(dc: dict) -> bool:
+    return dc.get("doc_status") in ("ok", "ok_drhp")
+
+
+def fmt_ipo_card1(i: dict) -> str:
+    """Message 1: the decision summary, readable in 30 seconds. Every figure
+    here is the offer document's, or is labelled as not."""
+    dc = i.get("doc_check") or {}
+    facts = dc.get("facts") or {}
+    ok = _doc_read(dc)
+    verdict = i.get("verdict", "?")
+    lines = [f"🏛 <b>{esc(i.get('name', '?'))}</b> — <b>{esc(verdict)}</b> "
+             f"({esc(i.get('affordability') or i.get('verdict_final', '?'))})"]
+    if dc.get("gate_reason"):
+        lines.append(f"<i>Analyst said {esc(dc.get('verdict_original'))}; "
+                     f"{esc(dc['gate_reason'])}</i>")
+    if not ok:
+        why = _DOC_REASON.get(dc.get("doc_status"),
+                              dc.get("doc_status") or "unknown")
+        lines.append(f"⚠️ Offer document not read ({esc(why)}) — verdict "
+                     f"capped at NEUTRAL. Send /ipo doc {esc(i.get('name', '?'))}"
+                     f" &lt;URL&gt; to supply it.")
+    else:
+        kind, date = dc.get("doc_type") or "RHP", dc.get("doc_date") or "?"
+        head = (f"Checked against {kind} dated {esc(date)}"
+                if kind == "RHP" else
+                f"Figures from the DRHP dated {esc(date)}; the final RHP "
+                f"may differ")
+        lines.append(f"📄 {head} · {dc.get('facts_verified', 0)}/"
+                     f"{dc.get('facts_total', 0)} facts verified · "
+                     f"{dc.get('differs', 0)} differ from web")
+    lot_cost = i.get("lot_cost_inr")
+    lines.append(
+        f"├ Band ₹{i.get('price_band_low', '?')}–{i.get('price_band_high', '?')}"
+        f" · lot {i.get('lot_size', '?')} = ₹{lot_cost or 0:,} · closes "
+        f"{esc(i.get('close_date', '?'))} · lists "
+        f"{esc(i.get('listing_date') or '?')}")
+
+    def good(k):
+        f = facts.get(k)
+        return f if f and f.get("status") == "verified" else None
+
+    tot, fr, ofs = good("total_issue"), good("fresh_issue"), good("ofs")
+    if tot and fr and ofs:
+        pct = round(100 * ofs["value_cr"] / tot["value_cr"]) if tot["value_cr"] else 0
+        lines.append(f"├ Issue ₹{_cr_txt(tot['value_cr'])} Cr: fresh "
+                     f"₹{_cr_txt(fr['value_cr'])} / OFS "
+                     f"₹{_cr_txt(ofs['value_cr'])} ({pct}% to selling "
+                     f"shareholders)")
+    elif i.get("issue_size_cr") is not None:
+        lines.append(f"├ Issue ₹{_cr_txt(i.get('issue_size_cr'))} Cr: fresh "
+                     f"₹{_cr_txt(i.get('fresh_issue_cr'))} / OFS "
+                     f"₹{_cr_txt(i.get('ofs_cr'))} <i>(web, unverified)</i>")
+    pe, eps = dc.get("pe_at_upper_band"), good("eps_basic")
+    pe_peers = [p["pe"] for p in dc.get("peers") or []
+                if p.get("status") == "verified" and p.get("pe") is not None]
+    if pe is not None and eps:
+        rng = (f"{min(pe_peers):g}–{max(pe_peers):g}" if pe_peers
+               else "table not verified")
+        lines.append(f"├ P/E at upper band <b>{pe}</b> (EPS ₹{eps['value']}, "
+                     f"{kind_or(dc)} p.{eps['page']}) vs peers {rng}")
+    elif i.get("pe_at_upper_band"):
+        lines.append(f"├ P/E {i['pe_at_upper_band']} <i>(web figure, not "
+                     f"checked against the document)</i>")
+    pats = [(p, facts[f"pat.{p}"]) for p in dc.get("periods") or []
+            if good(f"pat.{p}")]
+    if pats:
+        txt = " → ".join(_cr_txt(f["value_cr"]) for _p, f in pats)
+        mg = next((c for c in dc.get("checks") or []
+                   if c.get("name", "").startswith("PAT margin")), {})
+        m = " → ".join(f"{v:g}%" for _p, v in mg.get("margins") or [])
+        lines.append(f"├ PAT ₹{txt} Cr" + (f" · margin {m}" if m else ""))
+    for pr in dc.get("pre_ipo") or []:
+        if pr.get("flag"):
+            lines.append(f"├ Pre-IPO: shares issued at ₹{pr['price']:g} in "
+                         f"{_month(pr['date'])} → <b>{pr['markup_pct']:g}% "
+                         f"markup</b> to you")
+            break
+    flags = [r["text"] for r in dc.get("risks") or []
+             if r.get("status") == "verified"][:2]
+    if not flags and i.get("red_flags") and \
+            str(i["red_flags"]).lower() != "none found":
+        flags = [i["red_flags"]]
+    if flags:
+        lines.append("├ 🚩 " + " · ".join(esc(x) for x in flags))
+    lines.append(f"└ Would change if: "
+                 f"{esc(i.get('what_would_change_it') or 'n/a')}")
+    return "\n".join(lines)
+
+
+def kind_or(dc: dict) -> str:
+    return dc.get("doc_type") or "RHP"
+
+
+_FACT_GROUPS = (
+    ("Issue", ("price_band_low", "price_band_high", "lot_size", "total_issue",
+               "fresh_issue", "ofs", "ofs_sellers", "open_date", "close_date",
+               "allotment_date", "listing_date", "split_retail_pct",
+               "split_qib_pct", "split_nii_pct")),
+    ("Per share", ("eps_basic", "ronw_pct", "nav_per_share")),
+    ("Ownership", ("promoter_pre_pct", "promoter_post_pct", "pledged_pct")),
+    ("Legal", ("litigation_count", "litigation_amount",
+               "contingent_liabilities")),
+)
+_LABEL = {
+    "price_band_low": "Price band low", "price_band_high": "Price band high",
+    "lot_size": "Lot size", "total_issue": "Total issue",
+    "fresh_issue": "Fresh issue", "ofs": "Offer for sale",
+    "ofs_sellers": "OFS sellers", "open_date": "Opens",
+    "close_date": "Closes", "allotment_date": "Allotment",
+    "listing_date": "Listing", "split_retail_pct": "Retail share %",
+    "split_qib_pct": "QIB share %", "split_nii_pct": "NII share %",
+    "eps_basic": "EPS (basic, latest FY)", "ronw_pct": "RoNW %",
+    "nav_per_share": "NAV per share", "promoter_pre_pct": "Promoter pre-issue %",
+    "promoter_post_pct": "Promoter post-issue %", "pledged_pct": "Pledged %",
+    "litigation_count": "Litigation cases", "litigation_amount": "Litigation ₹",
+    "contingent_liabilities": "Contingent liabilities",
+    "gcp_amount": "General corporate purposes",
+}
+
+
+def fmt_ipo_card2(i: dict) -> str:
+    """Message 2: the fact sheet. Every fact with its verification mark,
+    then the checks, every document-vs-web difference, GMP last."""
+    dc = i.get("doc_check") or {}
+    facts = dict(dc.get("facts") or {})
+    title = f"📋 <b>{esc(i.get('name', '?'))} — fact sheet</b>"
+    if not _doc_read(dc):
+        why = _DOC_REASON.get(dc.get("doc_status"), dc.get("doc_status"))
+        lines = [title, f"<i>No offer document was read ({esc(why)}); nothing "
+                        f"below is verified.</i>"]
+    else:
+        lines = [title]
+
+    def row(label, f, money=None):
+        money = classify_money(f) if money is None else money
+        lines.append(f"├ {esc(label)}: {esc(_fv(f, money))} {_mark(f)}")
+
+    def classify_money(f):
+        return f.get("value_cr") is not None
+
+    used = set()
+    for grp, keys in _FACT_GROUPS:
+        got = [k for k in keys if k in facts]
+        if not got:
+            continue
+        lines.append(f"\n<b>{grp}</b>")
+        for k in got:
+            used.add(k)
+            row(_LABEL.get(k, k), facts[k])
+    objs = [k for k in facts if k.startswith("object.") or k == "gcp_amount"]
+    if objs:
+        lines.append("\n<b>Use of money</b>")
+        for k in sorted(objs):
+            used.add(k)
+            row(facts[k].get("label") or _LABEL.get(k, k), facts[k])
+    fin = [k for k in facts if k not in used and "." in k]
+    if fin:
+        lines.append("\n<b>Financials</b>")
+        for k in sorted(fin):
+            used.add(k)
+            metric, _, per = k.partition(".")
+            row(f"{metric.replace('_', ' ')} {per}", facts[k])
+    if dc.get("peers"):
+        lines.append("\n<b>Peer table (Basis for Offer Price)</b>")
+        for p in dc["peers"]:
+            ok = p.get("status") == "verified"
+            lines.append(
+                f"├ {esc(p.get('name'))}: EPS {p.get('eps', '–')} · P/E "
+                f"{p.get('pe', '–')} · RoNW {p.get('ronw', '–')} "
+                + (f"✅ verified (p.{p.get('page')})" if ok else
+                   f"⚠️ unverified ({esc(p.get('reason'))})"))
+    for pr in dc.get("pre_ipo") or []:
+        lines.append(f"├ Pre-IPO issue {esc(pr['date'])}: ₹{pr['price']:g} → "
+                     f"{pr['markup_pct']:g}% markup at the upper band "
+                     f"(p.{pr['page']})" + (" 🚩" if pr.get("flag") else ""))
+    if dc.get("risks"):
+        lines.append("\n<b>Material risks</b>")
+        for r in dc["risks"]:
+            lines.append(f"├ {esc(r['text'])} "
+                         + (f"✅ (p.{r.get('page')})"
+                            if r.get("status") == "verified" else "⚠️ unverified"))
+    if dc.get("checks"):
+        lines.append("\n<b>Consistency checks</b>")
+        for c in dc["checks"]:
+            m = {"pass": "✅ pass", "fail": "❌ FAIL", "n/a": "➖ not checkable"}
+            lines.append(f"├ {esc(c['name'])}: {m.get(c['status'], c['status'])}"
+                         f" — {esc(c.get('detail', ''))}")
+    if dc.get("pe_at_upper_band") is not None:
+        lines.append(f"├ P/E at upper band (computed by Python): "
+                     f"{dc['pe_at_upper_band']}")
+    diffs = [d for d in dc.get("web_vs_doc") or [] if d["status"] != "match"]
+    if diffs:
+        lines.append("\n<b>Document vs web</b>")
+        for d in diffs:
+            if d["status"] == "differs":
+                lines.append(f"├ ⚠️ {esc(d['key'])}: document "
+                             f"{esc(d.get('document'))} vs web "
+                             f"{esc(d.get('web'))} ({esc(d.get('source'))})")
+            else:
+                lines.append(f"├ 🌐 {esc(d['key'])}: web only — "
+                             f"{esc(d.get('web'))} ({esc(d.get('source'))})")
+    for o in dc.get("overrides") or []:
+        lines.append(f"├ Document overrides web — {esc(o)}")
+    if i.get("gmp") is not None:
+        lines.append(f"\n🌫 GMP ₹{i['gmp']} — source: "
+                     f"{esc(i.get('gmp_source') or 'not stated')}")
+        lines.append("<i>GMP is unofficial, unregulated and often "
+                     "manipulated — treat as weak sentiment, never a "
+                     "target.</i>")
+    return "\n".join(lines)
+
+
+def fmt_ipo_cards() -> list:
+    """Two messages per live IPO that went through the document check."""
+    path = os.path.join(OUT, "ipo.json")
+    try:
+        with open(path) as f:
+            ipos = json.load(f).get("ipos") or []
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for i in ipos:
+        if not i.get("doc_check"):
+            continue
+        try:
+            out += [fmt_ipo_card1(i), fmt_ipo_card2(i)]
+        except Exception as e:  # noqa: BLE001
+            print(f"[telegram] IPO card for {i.get('name')} failed: {e}")
+    return out
 
 
 def daily() -> None:
@@ -536,6 +813,10 @@ def daily() -> None:
               "above). Run: python3 scripts/send_telegram.py test")
         sys.exit(1)
     print("[telegram] daily sent ✅")
+    # IPO cards go separately and never fail the report that already landed
+    for card in fmt_ipo_cards():
+        if not send(card):
+            print("[telegram] ⚠️ an IPO card was not delivered")
 
 
 

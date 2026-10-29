@@ -74,6 +74,10 @@ ipo:
   assumed_capital_inr: 25000    # fallback if portfolio.json is missing
   min_days_before_close: 1      # ignore issues closing today (no time to act)
   analyse_sme: false            # SME lots are ~Rs 1.2L — far out of range
+  # Shares issued in the 12 months before the issue at a price this far below
+  # the upper band are flagged on the card (the markup a retail buyer pays
+  # over the insider). A flag informs; it does not change the verdict.
+  pre_ipo_markup_flag_pct: 25
   # GMP (grey market premium) is UNOFFICIAL and UNREGULATED. It is treated
   # as one weak sentiment input, never as a price target. See the analyst
   # prompt for the rules that govern how it may be used.
