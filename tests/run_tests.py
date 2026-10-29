@@ -1195,6 +1195,7 @@ def critical_tests_depend_only_on_code():
     survive the third time.
     """
     import inspect
+    SUBPROCESS_FIXTURE_TESTS = {"docs_gate_exits_clean_when_headless"}
     FORBIDDEN = (
         ('join(ROOT, "data"', "reads a data file"),
         ("load_holidays(", "reads a holiday CSV"),
@@ -1215,6 +1216,9 @@ def critical_tests_depend_only_on_code():
         if "mc.load_holidays = lambda" in src:
             src = src.replace("load_holidays(", "")
         for needle, why in FORBIDDEN:
+            # runs the hook script against a temp-dir fixture, never real data
+            if needle == "subprocess" and name in SUBPROCESS_FIXTURE_TESTS:
+                continue
             if needle in src:
                 offenders.append(f"{name}: {why} ({needle})")
     eq(offenders, [],
@@ -2105,6 +2109,127 @@ def set_menu_payload_is_valid():
         true(c["command"] not in seen, "duplicate menu entry")
         seen.add(c["command"])
     eq(seen, {c["command"] for c in pf.COMMANDS})
+
+
+# =====================================================================
+#  docs sync — CLAUDE.md modes, headless safety, docs_check.py
+# =====================================================================
+RUN_SCRIPTS = ("run_daily.sh", "run_us.sh", "run_weekly.sh")
+
+
+@advisory
+def docs_links_and_anchors_resolve():
+    dc = load("docs_check")
+    probs = dc.check_links(dc.md_files(ROOT))
+    eq(probs, [], "broken doc links/anchors")
+
+
+@advisory
+def docs_cover_every_config_key():
+    dc = load("docs_check")
+    ref = open(os.path.join(ROOT, "docs", "reference.md")).read()
+    eq(dc.check_config_keys(ref), [], "config keys missing from reference.md")
+
+
+@advisory
+def docs_cover_every_script_and_subcommand():
+    dc = load("docs_check")
+    ref = open(os.path.join(ROOT, "docs", "reference.md")).read()
+    eq(dc.check_scripts(ref) + dc.check_telegram_commands(), [],
+       "scripts/subcommands/Telegram commands missing from the docs")
+
+
+@advisory
+def docs_have_no_hard_coded_test_counts():
+    dc = load("docs_check")
+    eq(dc.check_counts(dc.md_files(ROOT)), [], "hard-coded test counts")
+
+
+@test
+def run_scripts_mark_themselves_headless():
+    import re as _re
+    for name in RUN_SCRIPTS:
+        src = open(os.path.join(SCRIPTS, name)).read()
+        m = _re.search(r"^export MS_HEADLESS=1\s*$", src, _re.M)
+        true(m, f"{name} must export MS_HEADLESS=1")
+        true(m.start() < src.index("claude -p"),
+             f"{name}: MS_HEADLESS must be set before the first claude call")
+
+
+@test
+def analyst_never_gets_edit_or_bash():
+    import re as _re
+    for name in RUN_SCRIPTS:
+        src = open(os.path.join(SCRIPTS, name)).read()
+        grants = _re.findall(r'--allowedTools\s+"([^"]*)"', src)
+        true(grants, f"{name} has no --allowedTools (analyst would be "
+                     f"unrestricted)")
+        for g in grants:
+            names = {_re.split(r"[(\s]", t.strip())[0] for t in g.split(",")}
+            bad = names & {"Edit", "MultiEdit", "Bash", "NotebookEdit"}
+            eq(bad, set(), f"{name} grants the analyst {sorted(bad)}")
+        true("--dangerously-skip-permissions" not in src,
+             f"{name} bypasses permissions")
+
+
+@test
+def claude_md_has_both_parts_and_the_mode_switch():
+    src = open(os.path.join(ROOT, "CLAUDE.md")).read()
+    true("## Which part applies to you" in src, "mode switch missing")
+    true("MS_HEADLESS=1" in src, "switch must name MS_HEADLESS=1")
+    true("## Part A" in src and "## Part B" in src, "both parts required")
+    a = src[src.index("## Part A"):src.index("## Part B")]
+    true("Never edit code, config" in a,
+         "Part A must still forbid editing code, config and the database")
+    true("SQLite database" in a, "Part A must name the database")
+    true(len(src.splitlines()) <= 220,
+         "CLAUDE.md is loaded on every cron run; keep it under ~220 lines")
+
+
+@test
+def docs_gate_exits_clean_when_headless():
+    """The analyst must never be blocked by the docs hook, even with docs
+    that are deliberately broken. Also proves the hook is not simply a no-op:
+    the same fixture blocks (exit 2) in a development session, and the loop
+    guard lets the second identical stop through."""
+    import shutil
+    import subprocess
+    import tempfile
+    gate = os.path.join(SCRIPTS, "hooks", "docs_gate.sh")
+    with tempfile.TemporaryDirectory() as t:
+        os.makedirs(os.path.join(t, "scripts"))
+        os.makedirs(os.path.join(t, "docs"))
+        shutil.copy(os.path.join(SCRIPTS, "docs_check.py"),
+                    os.path.join(t, "scripts", "docs_check.py"))
+        open(os.path.join(t, "docs", "broken.md"), "w").write(
+            "# Broken\n\n[gone](nowhere.md) and [bad](#no-such-anchor)\n")
+        stamp = os.path.join(t, "stamp")
+        base = {k: v for k, v in os.environ.items() if k != "MS_HEADLESS"}
+        base.update(MS_DOCS_ROOT=t, MS_DOCS_STAMP=stamp)
+
+        def run(extra):
+            return subprocess.run(["bash", gate], env={**base, **extra},
+                                  capture_output=True, text=True)
+
+        r = run({"MS_HEADLESS": "1"})
+        eq(r.returncode, 0, "headless run must never be blocked")
+        r = run({})
+        eq(r.returncode, 2, "development session must be sent back to fix")
+        true("nowhere.md" in r.stderr, "reason must list the drift")
+        r = run({})
+        eq(r.returncode, 0, "same drift twice must not loop forever")
+
+
+@test
+def docs_check_github_anchor_rule():
+    dc = load("docs_check")
+    a = dc.anchors_of("## Part 1 \u2014 Prepare\n")
+    true("part-1--prepare" in a, f"em dash leaves two hyphens, got {a}")
+    true("part-1-prepare" not in a, "hyphens must not be collapsed")
+    true("a-b-c" in dc.anchors_of("## `A` *b* [c](x.md)\n"),
+         "markdown formatting is stripped from the slug")
+    a2 = dc.anchors_of("# Dup\n\n# Dup\n")
+    eq(a2, {"dup", "dup-1"}, "repeated headings get -1 suffixes")
 
 
 # ---------------------------------------------------------------- runner

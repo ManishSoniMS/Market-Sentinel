@@ -4,6 +4,9 @@
 # scorecard + week-ahead + self-maintenance (model & universe refresh)
 # ============================================================
 set -uo pipefail
+# Tells CLAUDE.md (and the docs Stop hook) that this is the headless ANALYST,
+# not a development session. Must be set before any `claude` call.
+export MS_HEADLESS=1
 cd "$(dirname "$0")/.."
 # activate venv if present (cron does NOT source .bashrc)
 [ -f .venv/bin/activate ] && source .venv/bin/activate

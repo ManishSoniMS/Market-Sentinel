@@ -379,7 +379,7 @@ of damage; each produced plausible, wrong output.
 
 So robustness here means making wrong answers loud:
 
-- **83 self-tests** run before anything expensive, in both run scripts and in
+- **The self-test suite** runs before anything expensive, in both run scripts and in
   the doctor. No network, no dependencies, and they never touch real data.
 - **Two severity tiers.** *Critical* failures (wrong arithmetic, broken
   delivery) stop the run and publish nothing. *Advisory* failures (setup,

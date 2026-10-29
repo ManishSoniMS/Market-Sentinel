@@ -160,6 +160,26 @@ half-written history.
 
 ---
 
+## Keeping the docs in step
+
+```bash
+python3 scripts/docs_check.py          # prints file:line — problem — fix; exit 1 on drift
+bash scripts/install_hooks.sh          # optional: pre-commit runs docs_check + critical tests
+```
+
+`docs_check.py` verifies links and anchors (GitHub slug rule: each space is
+one hyphen, so `## Part 1 — Prepare` is `#part-1--prepare`), that every
+`config.yaml` key, script, CLI subcommand and Telegram command is documented,
+that no doc hard-codes a test count, and that the current `ruleset_version`
+appears in a changelog. `docs/prompts/` is excluded.
+
+In a Claude Code development session a `Stop` hook
+(`.claude/settings.json` → `scripts/hooks/docs_gate.sh`) sends the session back
+to fix drift before it can finish. The cron analyst sets `MS_HEADLESS=1`, which
+makes the hook exit immediately; `CLAUDE.md` Part A also forbids it editing
+anything but its output files. The pre-commit hook is not installed
+automatically; remove it with `rm .git/hooks/pre-commit`.
+
 ## The self-test suite
 
 ```bash
@@ -168,7 +188,7 @@ python3 tests/run_tests.py plan       # only tests whose name matches
 python3 tests/run_tests.py -v         # show every passing test
 ```
 
-83 tests, zero dependencies (no pytest to install on a phone), no network,
+The suite has zero dependencies (no pytest to install on a phone), no network,
 and they never touch your real data — anything needing a database builds a
 throwaway one in a temp directory.
 

@@ -36,7 +36,7 @@ Without `--force`, a weekend or NSE holiday exits cleanly here with
 **2. The self-test (~2 seconds)**
 
 ```
-83/83 passed
+N/N passed
 ```
 
 If a **critical** test fails the run stops and nothing is published — the

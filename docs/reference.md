@@ -25,10 +25,12 @@ bash scripts/run_weekly.sh             # scorecard + week ahead, safe any day
 ### Check health
 
 ```bash
-python3 tests/run_tests.py             # 83 self-tests, ~2s
+python3 tests/run_tests.py             # the self-test suite, ~2s
 python3 tests/run_tests.py plan        # only matching tests
 python3 tests/run_tests.py -v          # show passes too
 bash scripts/doctor.sh                 # every requirement + exact fixes
+python3 scripts/docs_check.py          # docs drift: links, config keys, commands
+bash scripts/install_hooks.sh          # optional pre-commit hook
 ```
 
 ### Calendars
@@ -43,6 +45,7 @@ python3 scripts/market_calendar.py us_gate   # would this moment run?
 ### Portfolio and money
 
 ```bash
+python3 scripts/portfolio.py show            # open positions in the terminal
 python3 scripts/portfolio.py poll            # read Telegram commands
 python3 scripts/portfolio.py check           # full ledger diagnostic
 python3 scripts/portfolio.py export          # → out/portfolio.json
@@ -77,6 +80,7 @@ python3 scripts/attribution.py report        # follow-through, MAE, P&L split
 python3 scripts/scorecard.py                 # weekly performance
 python3 scripts/intl.py routes 50000         # cheapest global route
 python3 scripts/intl.py premium              # ETF premium vs NAV
+python3 scripts/ipo.py enrich             # IPO block for the report
 python3 scripts/ipo.py check                 # IPO budget, wallet, open applications
 python3 scripts/ipo.py calendar              # live mainboard issues
 ```
@@ -90,6 +94,21 @@ Full command list: [portfolio-and-tax.md](portfolio-and-tax.md#every-telegram-co
 /ipo applied <NAME> <AMOUNT>       record an application (blocks the budget)
 /ipo released <NAME>               funds unblocked (not allotted, or refunded)
 /ipo allotted <NAME> <QTY> <PRICE> allotted: closes it AND registers a /buy [ipo]
+```
+
+Trades, cash and prices (full detail in the
+[command table](portfolio-and-tax.md#every-telegram-command)):
+
+```
+/buy TICKER QTY PRICE [purpose] [date]   register a purchase
+/sell TICKER QTY PRICE [date]            register a sale (FIFO matched)
+/holdings                                positions, P&L, tax timing
+/wallet                                  cash balance and this FY's tax position
+/deposit AMOUNT [usd]                    add cash to the wallet
+/withdraw AMOUNT [usd]                   record a withdrawal
+/fx [RATE|off]                           USD/INR rate used for US trades
+/alias TICKER YAHOOSYM                   fix a broken price feed
+/price TICKER VALUE                      manual price when no feed exists
 ```
 
 `/list`, `/delete ID [confirm]`, `/restore ID`, `/undo` and `/help [command|cli]`
@@ -129,6 +148,7 @@ python3 scripts/send_telegram.py resend      # re-deliver the last report
 
 bash scripts/sync.sh push                    # dump, encrypt, commit, push
 bash scripts/sync.sh pull                    # fetch and rebuild databases
+python3 scripts/state.py dump              # write the encrypted dumps
 python3 scripts/state.py status              # what is dumped, when
 python3 scripts/state.py restore --force     # overwrite local DBs from dumps
 python3 scripts/state.py telegram            # mail yourself the dumps
@@ -145,7 +165,8 @@ bash cron/setup_cron.sh                       # install the schedule
 market-sentinel/
 ├── README.md                  landing page
 ├── HARDENING.md               what is still wrong, ranked
-├── CLAUDE.md                  rules the headless analyst reads every run
+├── CLAUDE.md                  Part A: analyst rules; Part B: development rules + docs contract
+├── .claude/settings.json      Stop hook: docs must be in step before a session ends
 ├── CHANGELOG-v*.md            what changed, and which bug it fixed
 ├── config.yaml                every rate, cap, threshold and gate
 ├── requirements.txt
@@ -168,6 +189,9 @@ market-sentinel/
 │   ├── run_weekly.sh          Sunday orchestrator
 │   ├── doctor.sh              diagnostics
 │   ├── sync.sh                state push/pull
+│   ├── docs_check.py          docs drift detector (links, config keys, commands)
+│   ├── install_hooks.sh       optional git pre-commit hook (docs + critical tests)
+│   ├── hooks/docs_gate.sh     Claude Code Stop hook behind docs_check.py
 │   │
 │   ├── analyst_prompt_daily.md    the India research contract
 │   ├── analyst_prompt_us.md       the US research contract
@@ -190,7 +214,7 @@ market-sentinel/
 │   ├── state.py               database dumps + encryption
 │   └── fetch_universe.py      rebuild screening universes
 │
-├── tests/run_tests.py         83 self-tests, no deps, no network
+├── tests/run_tests.py         the self-tests, no deps, no network
 ├── cron/setup_cron.sh         schedule installer
 │
 ├── data/
@@ -289,6 +313,7 @@ costs:
     brokerage_min_inr: 5
     stt_delivery_pct: 0.1
     stamp_buy_pct: 0.015
+    stamp_intraday_buy_pct: 0.003
     stt_intraday_sell_pct: 0.025
     exchange_txn_pct: 0.00297
     sebi_ipft_pct: 0.0002
@@ -331,11 +356,32 @@ intl:
     brokerage_pct: 0.25             # ← VERIFY in INDmoney; some report $0
     fx_markup_pct: 1.0              # ← VERIFY; the dominant cost
     wire_fee_inr: 0
-  rates: ...                        # LTCG/STCG, TCS, holding periods
-  compliance: ...                   # FA thresholds
+    fractional_shares: true         # any rupee amount is investable
+    min_investment_inr: 100
+    brokerage_cap_usd: 35
+    withdrawal_fee_usd: 0           # custodian wire fee may still apply
+  min_test_amount: 2000             # smallest first LRS remittance worth testing
+  rates:                            # route-cost inputs
+    etf_expense_ratio_pct: 0.6
+    observed_etf_premium_pct: 18.0
+    fof_expense_ratio_pct: 1.0
+    fof_min_sip_inr: 100
+    swift_fee_inr: 1000             # legacy bank-wire path
+    tcs_pct: 2.0                    # creditable in the ITR
+    tcs_threshold_inr: 1000000
+    us_etf_expense_ratio_pct: 0.05
+    lrs_sensible_min_inr: 50000     # legacy wire path only
+    gift_min_inr: 430000
+    gift_expense_pct: 0.5
+  compliance:                       # Schedule FA / LRS
+    schedule_fa_required: true
+    itr_due_date: "2027-07-31"
+    remind_from_date: "2027-04-01"
+    lrs_annual_limit_usd: 250000
   max_acceptable_premium_pct: 2.0   # ETF premium above this is dropped
   block_unknown_premium: true       # v3.9: unmeasurable premium is dropped too
-  etf_watchlist: ...                # tickers whose NAV premium is tracked
+  etf_watchlist: ...                # {ticker, name, nav_name}: NAV premium tracked;
+                                    # nav_name must appear in AMFI's NAVAll.txt
 ```
 
 ### IPO

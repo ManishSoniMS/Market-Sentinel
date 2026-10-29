@@ -167,9 +167,8 @@ This names the exact fault if it fails, rather than failing silently.
 ## Part 5 — First test run
 
 Run these in order and read the output of each.
-
 ```bash
-python3 tests/run_tests.py     # 1. ~2 seconds. Expect "83/83 passed".
+python3 tests/run_tests.py     # 1. ~2 seconds. Expect every test to pass.
 bash scripts/doctor.sh         # 2. every requirement, with exact fixes
 python3 scripts/screener.py    # 3. ~5–10 min on the phone
 python3 scripts/tracker.py export

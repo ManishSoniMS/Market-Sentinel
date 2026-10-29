@@ -66,7 +66,7 @@ Already set up and just want to see it work?
 
 ```bash
 cd ~/market-sentinel
-python3 tests/run_tests.py       # 83 self-tests, ~2 seconds. Must be green.
+python3 tests/run_tests.py       # the self-test suite, ~2 seconds. Must be green.
 bash scripts/doctor.sh           # checks every requirement, prints exact fixes
 bash scripts/run_daily.sh --force   # India briefing now, ignoring the calendar
 bash scripts/run_us.sh --force      # US briefing now, ignoring the clock
@@ -133,7 +133,7 @@ market-sentinel/
 ├── config.yaml            every rate, cap, threshold and gate
 ├── docs/                  the guides linked above
 ├── scripts/               the pipeline (see docs/reference.md for the map)
-├── tests/run_tests.py     83 self-tests, no dependencies, no network
+├── tests/run_tests.py     self-tests, no dependencies, no network
 ├── data/                  SQLite ledgers, universes, lessons
 └── out/                   generated reports, logs, JSON handoffs
 ```
