@@ -10,6 +10,7 @@ export MS_HEADLESS=1
 cd "$(dirname "$0")/.."
 # activate venv if present (cron does NOT source .bashrc)
 [ -f .venv/bin/activate ] && source .venv/bin/activate
+source scripts/lib_usage.sh        # per-stage and per-Claude-call usage log
 # Safe to run ANY day, any time — the scorecard always covers the trailing
 # 7 days and lessons cover calls closed since the last run.
 MODEL="$(grep '^model:' config.yaml | awk '{print $2}' | tr -d '"')"
@@ -20,11 +21,13 @@ fail() {
   echo "[FAIL] $1" | tee -a "$LOG"
   echo "── last 25 log lines (the real error is usually here): ──"
   tail -n 25 "$LOG"
-  python3 scripts/send_telegram.py error "$1" || true
+  stage send_telegram_error python3 scripts/send_telegram.py error "$1" || true
+  usage_end weekly fail
   exit 1
 }
 
 echo "=== Market Sentinel weekly $(date) ===" | tee "$LOG"
+usage_begin weekly
 
 # self-check first: a broken script must fail in seconds, not after the
 # scorecard has written half a report. Advisory (setup/hygiene) warnings are
@@ -47,48 +50,61 @@ fi
 # a model ALIAS (e.g. "sonnet"), new model releases in that family are
 # picked up automatically — best reasoning, no code change.
 claude update >>"$LOG" 2>&1 || echo "[warn] claude update failed" | tee -a "$LOG"
-python3 scripts/fetch_universe.py >>"$LOG" 2>&1 \
+stage fetch_universe python3 scripts/fetch_universe.py >>"$LOG" 2>&1 \
   || echo "[warn] universe refresh failed, using cache" | tee -a "$LOG"
 
 # --- scorecard --------------------------------------------------------
-python3 scripts/portfolio.py poll   >>"$LOG" 2>&1 || true
-python3 scripts/portfolio.py export >>"$LOG" 2>&1 || true
-python3 scripts/tracker.py repair   >>"$LOG" 2>&1 || true
-python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
-python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
-python3 scripts/tracker.py export_closed >>"$LOG" 2>&1 || fail "tracker export_closed failed"
-python3 scripts/screener.py         >>"$LOG" 2>&1 \
+stage portfolio_poll python3 scripts/portfolio.py poll   >>"$LOG" 2>&1 || true
+stage portfolio_export python3 scripts/portfolio.py export >>"$LOG" 2>&1 || true
+stage tracker_repair python3 scripts/tracker.py repair   >>"$LOG" 2>&1 || true
+stage tracker_evaluate python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
+stage tracker_export python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
+stage tracker_export_closed python3 scripts/tracker.py export_closed >>"$LOG" 2>&1 || fail "tracker export_closed failed"
+stage screener python3 scripts/screener.py         >>"$LOG" 2>&1 \
   || echo "[warn] context refresh failed" | tee -a "$LOG"
-python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk analysis failed" | tee -a "$LOG"
-python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl analysis failed" | tee -a "$LOG"
-python3 scripts/attribution.py report >>"$LOG" 2>&1 || echo "[warn] attribution failed" | tee -a "$LOG"
-python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || true
-python3 scripts/compliance.py status   >>"$LOG" 2>&1 || echo "[warn] compliance failed" | tee -a "$LOG"
-python3 scripts/lifecycle.py build  >>"$LOG" 2>&1 \
+stage risk_analyse python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk analysis failed" | tee -a "$LOG"
+stage intl_analyse python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl analysis failed" | tee -a "$LOG"
+stage attribution_report python3 scripts/attribution.py report >>"$LOG" 2>&1 || echo "[warn] attribution failed" | tee -a "$LOG"
+stage compliance_snapshot python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || true
+stage compliance_status python3 scripts/compliance.py status   >>"$LOG" 2>&1 || echo "[warn] compliance failed" | tee -a "$LOG"
+stage lifecycle_build python3 scripts/lifecycle.py build  >>"$LOG" 2>&1 \
   || echo "[warn] lifecycle build failed" | tee -a "$LOG"
-python3 scripts/scorecard.py        >>"$LOG" 2>&1 || fail "scorecard failed"
+# whole-universe dossiers for the value screen (7-day cache, resumable, slow:
+# ~440 names). Daily runs reuse them; failure only means value runs on
+# today's dossiers.
+stage lifecycle_universe python3 scripts/lifecycle.py universe >>"$LOG" 2>&1 \
+  || echo "[warn] universe dossier build failed" | tee -a "$LOG"
+stage value python3 scripts/value.py            >>"$LOG" 2>&1 \
+  || echo "[warn] value screen failed" | tee -a "$LOG"
+stage lessons_check python3 scripts/lessons.py check    >>"$LOG" 2>&1 || true
+stage scorecard python3 scripts/scorecard.py        >>"$LOG" 2>&1 || fail "scorecard failed"
 
 # --- week ahead (Claude) ----------------------------------------------
+MAXT="$(usage_turns weekly 30)"
+CJSON="out/claude_last.json"
 for M in $MODEL $FALLBACKS; do
-  echo "[claude] trying model: $M" | tee -a "$LOG"
+  echo "[claude] trying model: $M (--max-turns $MAXT)" | tee -a "$LOG"
   rm -f out/week_ahead.json
   claude -p "Follow the instructions in scripts/analyst_prompt_weekly.md exactly." \
     --model "$M" \
     --allowedTools "WebSearch,WebFetch,Read,Write" \
-    --max-turns 30 \
-    >>"$LOG" 2>&1
+    --max-turns "$MAXT" \
+    --output-format json \
+    >"$CJSON" 2>>"$LOG"
+  cat "$CJSON" >>"$LOG" 2>/dev/null
+  usage_claude "$M" "$CJSON" "$MAXT"
   [ -s out/week_ahead.json ] && { echo "[claude] success with $M" | tee -a "$LOG"; break; }
   echo "[claude] model $M failed — falling back" | tee -a "$LOG"
 done
 
 # --- send ---------------------------------------------------------------
-python3 scripts/send_telegram.py weekly >>"$LOG" 2>&1 || fail "telegram send failed"
+stage send_telegram_weekly python3 scripts/send_telegram.py weekly >>"$LOG" 2>&1 || fail "telegram send failed"
 
 mkdir -p data && touch data/.last_weekly
 
 # weekly: sync state + send an off-site backup copy to Telegram
 bash scripts/sync.sh push >>"$LOG" 2>&1 || echo "[warn] state sync failed" | tee -a "$LOG"
-python3 scripts/state.py telegram >>"$LOG" 2>&1 || true
+stage state_telegram python3 scripts/state.py telegram >>"$LOG" 2>&1 || true
 
 # housekeeping: keep last 30 logs
 ls -1t out/run_*.log 2>/dev/null | tail -n +31 | xargs -r rm -f

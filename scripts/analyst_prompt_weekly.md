@@ -18,6 +18,15 @@ figures.
                                flags. USE these numbers; never recompute them.
 - data/lessons.md            : current lessons file (may not exist yet)
 
+# RESEARCH CACHE (the runs share research)
+Before you WebSearch a ticker, check out/research_cache/<TICKER>.json (the
+ticker with characters other than letters, digits, dot, dash and underscore
+replaced by underscore). A note younger than research_cache_hours (see
+config.yaml, default 18) holds `as_of`, `summary`, `key_facts` and `sources`
+from an earlier run: reuse it and search only for news after its `as_of`.
+After researching a ticker, write or refresh that file in the same format.
+These notes are the only extra files you may write besides your outputs.
+
 # PRIORITY: the user's REAL holdings and their FUTURE opportunities carry
 # EQUAL weight. Spend comparable research effort on both. Existing money at
 # risk is not a footnote to new ideas, and new ideas are not an afterthought
@@ -103,6 +112,13 @@ least 20): if they hold up, say so in L6; if they do not, tighten the setup's
 window, and cite the evidence count. Below 20 closed calls, write nothing
 about it beyond "post_earnings: N closed, sample too small".
 
+# VALUE BOOK (context, not a task)
+Python screens the whole universe for value ideas (out/value.json) and
+tracks each staged buy against NIFTY 50 (scorecard.json `value_book`). The
+Sunday run builds the whole-universe dossiers it needs; you do not. When you
+write lessons, remember value ideas are judged against the index over 3, 6
+and 12 months, not by hit rate on a target.
+
 # TASK 1 — POST-MORTEM (do this first)
 For each call in closed_this_week.json (winners AND losers), use WebSearch
 to understand what actually happened: was the thesis wrong, the timing
@@ -110,9 +126,21 @@ wrong, the stop too tight (direction eventually right), the entry zone
 never sensible, or the regime hostile? Then rewrite data/lessons.md (Write
 tool) with:
 - At most 10 ACTIVE lessons, most valuable first. Each lesson: one line,
-  concrete and testable, with evidence count and date, e.g.
-  "L3 [2026-07-12, 3 cases]: momentum entries within 3 days of earnings
-   stopped out 3/3 times — avoid."
+  concrete and testable, with evidence count, date AND the regime state(s)
+  it was learned in (BEARISH, NEUTRAL, RECOVERY, BULLISH; join several with
+  "/"), e.g.
+  "L3 [2026-07-12, 3 cases, BEARISH]: momentum entries within 3 days of
+   earnings stopped out 3/3 times — avoid."
+  The state is the market state (regimes.<market>.state in
+  out/market_context.json at the time of those calls; each closed call
+  records its own state). A lesson applies ONLY in the states it names. A
+  lesson learned in a falling market must not keep blocking a rising one:
+  if new evidence shows it fails in RECOVERY or BULLISH, narrow its states
+  instead of leaving it global. Every lesson on the file today that has no
+  state MUST get one this week; a lesson with no state is treated as
+  applying everywhere, which is how L2 and L10 kept the system out of the
+  November 2026 rebound. `python3 scripts/lessons.py check` (Python) lists
+  what is unscoped or stale; you may not skip it.
 - Merge/strengthen existing lessons when new evidence supports them; DELETE
   lessons contradicted by new evidence or older than 8 weeks without
   re-confirmation. Never let superstition accumulate.

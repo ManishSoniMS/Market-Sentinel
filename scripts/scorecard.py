@@ -68,6 +68,59 @@ def split_by_setup(calls: list, min_sample: int = 20) -> dict:
     return out
 
 
+def compare_near_misses(published: list, near: list,
+                        min_sample: int = 20) -> dict:
+    """Do ideas the gates rejected (near-misses, paper-tracked) do better
+    than the ones the system published? Only a closed sample of at least
+    `min_sample` near-misses can say a gate is too strict; below that the
+    verdict stays silent about direction, because a few calls are noise."""
+    def stats(rows):
+        closed = [c for c in rows if c.get("close_date")
+                  and c.get("status") in ("WON", "LOST")]
+        rs = [c["r_multiple"] for c in closed
+              if c.get("r_multiple") is not None]
+        won = [c for c in closed if c["status"] == "WON"]
+        return {"calls": len(rows), "closed": len(closed),
+                "hit_rate_pct": round(100 * len(won) / len(closed), 1)
+                if closed else None,
+                "avg_r": round(sum(rs) / len(rs), 2) if rs else None}
+    p, n = stats(published), stats(near)
+    out = {"published": p, "near_miss": n, "min_sample": min_sample,
+           "gate_may_be_too_strict": False}
+    if n["closed"] < min_sample:
+        out["verdict"] = (f"near-misses: {n['closed']} closed call(s) - "
+                          f"sample too small to judge the gates (needs "
+                          f"{min_sample})")
+    elif p["avg_r"] is None or n["avg_r"] is None:
+        out["verdict"] = "near-misses: not enough R-multiples to compare"
+    elif n["avg_r"] > p["avg_r"]:
+        out["gate_may_be_too_strict"] = True
+        out["verdict"] = (f"near-misses beat published ideas over "
+                          f"{n['closed']} closed calls (avg R "
+                          f"{n['avg_r']:+.2f} vs {p['avg_r']:+.2f}): a quality "
+                          f"gate may be too strict - check which one failed "
+                          f"most")
+    else:
+        out["verdict"] = (f"near-misses did not beat published ideas over "
+                          f"{n['closed']} closed calls (avg R "
+                          f"{n['avg_r']:+.2f} vs {p['avg_r']:+.2f}): the "
+                          f"gates look right")
+    return out
+
+
+def _value_book() -> list:
+    """Filled value tranches vs NIFTY since fill (tracker.py owns it)."""
+    try:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "tracker", os.path.join(ROOT, "scripts", "tracker.py"))
+        tr = ilu.module_from_spec(spec)
+        spec.loader.exec_module(tr)
+        return tr.value_book()
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def bench_perf(symbol: str, since: str) -> dict:
     hist = yf.download(symbol, start=since, interval="1d",
                        progress=False, auto_adjust=True)
@@ -92,7 +145,12 @@ def main() -> None:
     inception = inception["v"] if inception else dt.date.today().isoformat()
     week_ago = (dt.date.today() - dt.timedelta(days=7)).isoformat()
 
-    all_calls = [dict(r) for r in conn.execute("SELECT * FROM calls")]
+    every_call = [dict(r) for r in conn.execute("SELECT * FROM calls")]
+    # Near-misses are paper calls reported separately below; they must never
+    # leak into the published record or the model portfolio.
+    all_calls = [c for c in every_call
+                 if (c.get("tier") or "published") == "published"]
+    near_calls = [c for c in every_call if c.get("tier") == "near_miss"]
     EPOCH = CFG.get("ruleset_version", "v1")
     epoch_calls = [c for c in all_calls
                    if (c.get("ruleset_version") or "v1") == EPOCH]
@@ -338,6 +396,8 @@ def main() -> None:
         "fast_stopouts": fast_stopouts,
         "segments": segments,
         "by_setup": split_by_setup(all_calls),
+        "near_misses": compare_near_misses(all_calls, near_calls),
+        "value_book": _value_book(),
         "model_week_pct": model_week,
         "model_inception_pct": model_inception,
         "benchmarks": benchmarks,

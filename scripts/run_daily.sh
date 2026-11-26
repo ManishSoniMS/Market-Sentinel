@@ -11,6 +11,7 @@ cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 # activate venv if present (cron does NOT source .bashrc)
 [ -f .venv/bin/activate ] && source .venv/bin/activate
+source scripts/lib_usage.sh        # per-stage and per-Claude-call usage log
 MODEL="$(grep '^model:' config.yaml | awk '{print $2}' | tr -d '"')"
 FALLBACKS="$(grep '^model_fallbacks:' config.yaml | cut -d\" -f2)"
 LOG="out/run_$(date +%F).log"
@@ -20,11 +21,13 @@ fail() {
   echo "── last 25 log lines (the real error is usually here): ──"
   tail -n 25 "$LOG"
   echo "──────────── run: bash scripts/doctor.sh ────────────────"
-  python3 scripts/send_telegram.py error "$1" || true
+  stage send_telegram_error python3 scripts/send_telegram.py error "$1" || true
+  usage_end india fail
   exit 1
 }
 
 echo "=== Market Sentinel daily $(date) ===" | tee "$LOG"
+usage_begin india
 
 # 0-) self-check: a broken script must fail HERE, in two seconds, not after
 #     ten minutes of screening and an LLM call. Money maths is tested too.
@@ -48,14 +51,14 @@ fi
 # 0) market calendar gate: skip entirely on NSE holidays/weekends
 #    (override for testing: bash scripts/run_daily.sh --force)
 if [ "${1:-}" != "--force" ]; then
-  python3 scripts/market_calendar.py gate >>"$LOG" 2>&1
+  stage market_calendar_gate python3 scripts/market_calendar.py gate >>"$LOG" 2>&1
   GATE=$?
   if [ "$GATE" -eq 3 ]; then
     echo "[calendar] NSE closed today (holiday/weekend) — skipping run." | tee -a "$LOG"
     exit 0
   fi
 else
-  python3 scripts/market_calendar.py status >>"$LOG" 2>&1 || true
+  stage market_calendar_status python3 scripts/market_calendar.py status >>"$LOG" 2>&1 || true
 fi
 
 # preflight: is claude installed and authenticated? (fast, no tools)
@@ -66,47 +69,77 @@ if ! claude -p "Reply with exactly: OK" --model haiku --max-turns 1 \
 fi
 
 # 0.5) read any Telegram portfolio commands you sent, then export holdings
-python3 scripts/portfolio.py poll   >>"$LOG" 2>&1 || echo "[warn] portfolio poll failed" | tee -a "$LOG"
-python3 scripts/portfolio.py export >>"$LOG" 2>&1 || echo "[warn] portfolio export failed" | tee -a "$LOG"
-python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk analysis failed" | tee -a "$LOG"
-python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || echo "[warn] FA snapshot failed" | tee -a "$LOG"
+stage portfolio_poll python3 scripts/portfolio.py poll   >>"$LOG" 2>&1 || echo "[warn] portfolio poll failed" | tee -a "$LOG"
+stage portfolio_export python3 scripts/portfolio.py export >>"$LOG" 2>&1 || echo "[warn] portfolio export failed" | tee -a "$LOG"
+stage plan_capital python3 scripts/plan.py capital     >>"$LOG" 2>&1 || echo "[warn] planning capital failed" | tee -a "$LOG"
+stage risk_analyse python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk analysis failed" | tee -a "$LOG"
+stage compliance_snapshot python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || echo "[warn] FA snapshot failed" | tee -a "$LOG"
 rm -f out/ipo_analysis.json out/ipo.json
-python3 scripts/ipo.py calendar     >>"$LOG" 2>&1 || true
+stage ipo_calendar python3 scripts/ipo.py calendar     >>"$LOG" 2>&1 || true
 # offer documents for live issues (RHP -> pages.json); never blocks the run
-python3 scripts/ipo.py docs         >>"$LOG" 2>&1 || echo "[warn] ipo document fetch failed" | tee -a "$LOG"
-python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl analysis failed" | tee -a "$LOG"
+stage ipo_docs python3 scripts/ipo.py docs         >>"$LOG" 2>&1 || echo "[warn] ipo document fetch failed" | tee -a "$LOG"
+stage intl_analyse python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl analysis failed" | tee -a "$LOG"
 
 # 1) evaluate yesterday's calls + export open positions for the analyst
-python3 scripts/tracker.py repair   >>"$LOG" 2>&1 || true
-python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
-python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
+stage tracker_repair python3 scripts/tracker.py repair   >>"$LOG" 2>&1 || true
+stage tracker_evaluate python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
+stage tracker_export python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
 
 # 2) quantitative screen + market context (the slow step, ~5–10 min)
-python3 scripts/screener.py >>"$LOG" 2>&1 || fail "screener failed"
+stage screener python3 scripts/screener.py --markets india >>"$LOG" 2>&1 || fail "screener failed"
 
 # 2.2) who reported in the last few sessions and how the price reacted. Runs
 #      BEFORE lifecycle so fresh reporters get a rebuilt dossier. Failure
 #      only warns; the scan marks itself blind and the report says so.
-python3 scripts/earnings.py scan >>"$LOG" 2>&1 || \
+stage earnings_scan python3 scripts/earnings.py scan >>"$LOG" 2>&1 || \
   echo "[warn] earnings scan failed" | tee -a "$LOG"
 
 # 2.5) past/present dossiers for everything the analyst will judge today.
 #      Cached ~20h, so this is cheap on most days.
-python3 scripts/lifecycle.py build >>"$LOG" 2>&1 || \
+stage lifecycle_build python3 scripts/lifecycle.py build >>"$LOG" 2>&1 || \
   echo "[warn] lifecycle build failed — analyst will flag data gaps" | tee -a "$LOG"
+
+# 2.6) value screen over the Sunday whole-universe dossiers plus today's
+#      fresher ones -> out/value.json. Never blocks the run.
+stage value python3 scripts/value.py >>"$LOG" 2>&1 || \
+  echo "[warn] value screen failed — no value candidates today" | tee -a "$LOG"
+
+# 2.7) pre-gate, analyst brief, research-cache housekeeping, lite decision.
+#      Every step is best-effort and fails toward the FULL run: a failed
+#      pre-gate means the analyst sees every candidate, a failed brief means
+#      the analyst opens the full files, as before.
+python3 scripts/research.py prune >>"$LOG" 2>&1 || true
+stage pregate python3 scripts/pregate.py india >>"$LOG" 2>&1 || \
+  echo "[warn] pre-gate failed — analyst sees every candidate" | tee -a "$LOG"
+rm -f out/analyst_brief.json out/lite_run.json
+MAXT="$(usage_turns india 40)"
+PROMPT="Follow the instructions in scripts/analyst_prompt_daily.md exactly."
+if python3 scripts/brief.py lite india >>"$LOG" 2>&1; then
+  MAXT="$(python3 -c "import yaml;print(int(yaml.safe_load(open('config.yaml')).get('lite_max_turns',12)))")"
+  PROMPT="$PROMPT This is a LITE RUN: follow the section 'LITE RUN' of that prompt."
+  echo "[lite] quiet day: holdings-only analyst run, --max-turns $MAXT" | tee -a "$LOG"
+fi
+echo "[claude] --max-turns $MAXT" | tee -a "$LOG"
 
 # 3) Claude deep analysis (headless, on your Pro subscription).
 #    Allowed tools: web search/fetch for news & valuation checks,
 #    Read for input files, Write to produce out/report.json.
+#    --output-format json: stdout is one JSON object (turns, tokens, cost) that
+#    usage.py logs; the report itself is still the FILE the prompt writes, and
+#    success is still decided by that file.
 ANALYSIS_OK=0
+CJSON="out/claude_last.json"
 for M in $MODEL $FALLBACKS; do
   echo "[claude] trying model: $M" | tee -a "$LOG"
   rm -f out/report.json
-  claude -p "Follow the instructions in scripts/analyst_prompt_daily.md exactly." \
+  claude -p "$PROMPT" \
     --model "$M" \
     --allowedTools "WebSearch,WebFetch,Read,Write" \
-    --max-turns 40 \
-    >>"$LOG" 2>&1
+    --max-turns "$MAXT" \
+    --output-format json \
+    >"$CJSON" 2>>"$LOG"
+  cat "$CJSON" >>"$LOG" 2>/dev/null
+  usage_claude "$M" "$CJSON" "$MAXT"
   if [ -s out/report.json ] && \
      python3 -c "import json;json.load(open('out/report.json'))" 2>/dev/null; then
     echo "[claude] success with model: $M" | tee -a "$LOG"
@@ -119,14 +152,17 @@ done
 
 # 3.5) deterministic cost/tax enrichment — adds breakeven & net numbers,
 #      drops ideas whose net edge is dust
-python3 scripts/costs.py enrich >>"$LOG" 2>&1 || fail "cost enrichment failed"
-python3 scripts/earnings.py enrich >>"$LOG" 2>&1 || echo "[warn] results block failed" | tee -a "$LOG"
-python3 scripts/ipo.py enrich   >>"$LOG" 2>&1 || echo "[warn] ipo enrich failed" | tee -a "$LOG"
-python3 scripts/plan.py enrich  >>"$LOG" 2>&1 || echo "[warn] deployment math failed" | tee -a "$LOG"
+stage costs_enrich python3 scripts/costs.py enrich >>"$LOG" 2>&1 || fail "cost enrichment failed"
+stage earnings_enrich python3 scripts/earnings.py enrich >>"$LOG" 2>&1 || echo "[warn] results block failed" | tee -a "$LOG"
+stage ipo_enrich python3 scripts/ipo.py enrich   >>"$LOG" 2>&1 || echo "[warn] ipo enrich failed" | tee -a "$LOG"
+stage plan_enrich python3 scripts/plan.py enrich  >>"$LOG" 2>&1 || echo "[warn] deployment math failed" | tee -a "$LOG"
 
 # 4) log today's calls, then send
-python3 scripts/tracker.py log >>"$LOG" 2>&1 || fail "tracker log failed"
-python3 scripts/send_telegram.py daily >>"$LOG" 2>&1 || fail "telegram send failed"
+stage tracker_log python3 scripts/tracker.py log >>"$LOG" 2>&1 || fail "tracker log failed"
+stage send_telegram_daily python3 scripts/send_telegram.py daily >>"$LOG" 2>&1 || fail "telegram send failed"
+
+# the weekly catch-up below logs itself as its own run
+usage_end india ok
 
 # weekly catch-up: if the Sunday run was missed (phone off etc), run it now
 LAST_WEEKLY_FILE="data/.last_weekly"

@@ -6,6 +6,7 @@ Formats report/scorecard JSON into Telegram messages and sends them.
   send_telegram.py weekly    out/scorecard.json + out/week_ahead.json
   send_telegram.py error "message"
 """
+import datetime as dt
 import html
 import json
 import os
@@ -159,7 +160,171 @@ def _durability_of(ticker) -> dict | None:
     return d if d.get("score") is not None else None
 
 
+def inr(x) -> str:
+    """Rupees with Indian digit grouping: 150000 -> 1,50,000."""
+    try:
+        n = int(round(float(x)))
+    except (TypeError, ValueError):
+        return "?"
+    sign, d = ("-" if n < 0 else ""), str(abs(n))
+    if len(d) > 3:
+        head, tail = d[:-3], d[-3:]
+        parts = []
+        while len(head) > 2:
+            parts.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            parts.insert(0, head)
+        d = ",".join(parts + [tail])
+    return f"{sign}\u20b9{d}"
+
+
+def fmt_capital_line(rep: dict) -> list:
+    """One line with the planning capital, so no two parts of a report can
+    disagree about how much money the owner has. All numbers are Python's
+    (plan.effective_capital); this only formats."""
+    cap = rep.get("capital")
+    if not cap:
+        try:
+            with open(os.path.join(OUT, "capital.json")) as f:
+                cap = json.load(f)
+        except Exception:  # noqa: BLE001
+            return []
+    if not cap.get("capital_inr"):
+        return []
+    how = {"config": "from config", "wallet": "from wallet + portfolio",
+           "portfolio": "from portfolio value",
+           "fallback": "assumed"}.get(cap.get("source"), "")
+    parts = [f"\U0001F4BC Planning capital {inr(cap['capital_inr'])} ({how})",
+             f"invested {inr(cap.get('invested_inr', 0))}"]
+    if cap.get("cash_inr") is not None:
+        parts.append(f"cash {inr(cap['cash_inr'])}")
+    parts.append(f"unallocated {inr(cap.get('unallocated_inr', 0))}")
+    lines = [" \u00b7 ".join(parts)]
+    if cap.get("source") in ("portfolio", "fallback"):
+        lines.append(
+            f"<i>Planning capital = portfolio value "
+            f"({inr(cap['capital_inr'])}). Set capital.investable_inr in "
+            f"config.yaml to plan with your real budget.</i>")
+    return lines
+
+
+def _short_levels(i: dict) -> str:
+    cur = "\u20b9" if i.get("currency", "INR") == "INR" else "$"
+    z = i.get("entry_zone") or []
+    lo = z[0] if z else "?"
+    hi = z[1] if len(z) > 1 else lo
+    zone = f"{cur}{lo}" if lo == hi else f"{cur}{lo}\u2013{hi}"
+    net = i.get("net_target_pct")
+    return (f"{esc(i.get('ticker'))} \u00b7 {esc(i.get('action', 'BUY'))} "
+            f"{zone} \u00b7 "
+            + (f"SL {i.get('stop_loss')}" if i.get("stop_loss") is not None
+               else "no stop") + " \u00b7 "
+            f"T {i.get('target_1', '?')}"
+            + (f" \u00b7 net {net:+.1f}%" if isinstance(net, (int, float))
+               else ""))
+
+
+def fmt_your_call(rep: dict) -> list:
+    """Ideas that failed a QUALITY gate, shown but never endorsed. Owner's
+    choice: the system would not take these; here is the one rule each
+    failed. Empty in strict mode (costs.py leaves the list empty)."""
+    nms = rep.get("near_misses") or []
+    if not nms:
+        return []
+    lines = ["\n\U0001F5F3 <b>YOUR CALL \u2014 the system would NOT take "
+             "these, here is why</b>"]
+    for k, nm in enumerate(nms):
+        mark = "\u2514" if k == len(nms) - 1 else "\u251c"
+        lines.append(f"{mark} {_short_levels(nm)} \u00b7 failed: "
+                     f"{esc(nm.get('failed_rule', ''))}")
+    lines.append("<i>Not endorsed, tracked as paper calls. "
+                 "<code>/card TICKER</code> for the full card.</i>")
+    return lines
+
+
+def fmt_value_card(i: dict) -> str:
+    """The value card. Every number is Python's (costs.price_value_idea);
+    the words (why cheap, trap check, moat, management, thesis-break) are
+    the analyst's."""
+    v = i.get("value") or {}
+    dg = v.get("durability")
+    lines = [f"\n\U0001F48E <b>VALUE \u00b7 {esc(i.get('ticker'))}</b>"
+             + (f" \u00b7 durability {dg}/100" if dg is not None else "")
+             + (f" \u2014 {esc(i.get('name'))}" if i.get("name") else "")]
+    if v.get("price") is not None:
+        sec = (f", sector {v['sector_pe']}" if v.get("sector_pe")
+               else " (sector median unavailable)")
+        lines.append(
+            f"\u251c Price {inr(v['price'])} \u00b7 fair value "
+            f"{inr(v['fair_low'])}\u2013{inr(v['fair_high'])} "
+            f"(own median P/E {v.get('own_median_pe')}{sec})")
+        if v.get("adjusted"):
+            o = v.get("original_fair") or {}
+            lines.append(
+                f"\u251c <i>Analyst adjusted the range (system's own: "
+                f"{inr(o.get('low'))}\u2013{inr(o.get('high'))}): "
+                f"{esc(v.get('adjust_reason', ''))}</i>")
+        lines.append(
+            f"\u251c Upside to midpoint {v['upside_pct']:+.0f}% \u00b7 after "
+            f"LTCG tax \u2248 {v['after_tax_upside_pct']:+.0f}% \u00b7 "
+            f"horizon 1\u20133 years")
+    trap = str(i.get("trap_risk") or "").lower()
+    lines.append(f"\u251c Why it's cheap: {esc(i.get('why_cheap', '?'))} "
+                 f"\u00b7 Trap risk: {esc(trap or '?')}"
+                 + (f" \u2014 {esc(i['trap_reason'])}"
+                    if i.get("trap_reason") else ""))
+    if i.get("moat") or i.get("management"):
+        lines.append(f"\u251c Moat: {esc(i.get('moat', '?'))} \u00b7 "
+                     f"Management: {esc(i.get('management', '?'))}")
+    tr = v.get("tranches") or []
+    if tr:
+        parts = []
+        for t in tr:
+            if t.get("drop_pct", 0) == 0:
+                parts.append(f"{inr(t['amount_inr'])} now")
+            else:
+                parts.append(f"{inr(t['amount_inr'])} at {inr(t['level'])} "
+                             f"(\u2212{t['drop_pct']:g}%)")
+        lines.append(f"\u251c Buy in {len(tr)} parts: " + " \u00b7 ".join(parts)
+                     + f" \u2014 each part also fires after "
+                       f"{v.get('tranche_days', 30)} days, whichever comes "
+                       f"first")
+    lines.append(f"\u251c Exit if: {esc(i.get('thesis_break', '?'))}")
+    if i.get("value_cap_flag"):
+        lines.append(f"\u251c \u2696\ufe0f <i>{esc(i['value_cap_flag'])}</i>")
+    ia = v.get("index_alt") or {}
+    er = ia.get("expense_ratio_pct")
+    lines.append(
+        f"\u2514 Index alternative: NIFTY 50 index fund, same "
+        f"{inr(ia.get('amount_inr', v.get('planned_inr', 0)))} in "
+        f"{ia.get('tranches', len(tr) or 3)} parts"
+        + (f" (expense ratio {er:g}%)" if isinstance(er, (int, float))
+           else "")
+        + ". One stock adds company risk; the index is the lowest-risk way "
+          "to own a recovery.")
+    if i.get("thesis"):
+        lines.append(f"\U0001F4CC {esc(i['thesis'])}")
+    return "\n".join(lines)
+
+
+def fmt_rebalance_lines() -> list:
+    """Metals have no fair value, so the only honest instrument is a target
+    weight. Python writes the lines (value.py); shown only past the band."""
+    try:
+        with open(os.path.join(OUT, "value.json")) as f:
+            rows = json.load(f).get("rebalance") or []
+    except Exception:  # noqa: BLE001
+        return []
+    if not rows:
+        return []
+    return (["\n\u2696\ufe0f <b>REBALANCE</b>"]
+            + [f"\u2514 {esc(r.get('line', ''))}" for r in rows])
+
+
 def fmt_idea(i: dict, n: int) -> str:
+    if str(i.get("section")) == "value":
+        return fmt_value_card(i)
     # Every field here is read DEFENSIVELY on purpose: a missing key must
     # degrade one line of one card, never kill the 07:15 delivery.
     section = str(i.get("section") or "trade")
@@ -225,6 +390,17 @@ def fmt_idea(i: dict, n: int) -> str:
             f"{m['at_target_profit_inr']:,}</b> net | at stop "
             f"−₹{abs(m['at_stop_loss_inr']):,}"
         )
+    ki = i.get("keep_it")
+    if ki:
+        wk = ki["days"] / 7
+        span = (f"~{wk:.0f} weeks" if ki["days"] >= 10 else
+                f"{ki['days']} days") if ki["days"] < 330 else \
+            f"~{ki['days'] / 365:.1f} years"
+        lines.append(
+            f"\U0001F3E6 Or keep it: {inr(ki['amount_inr'])} in a liquid "
+            f"fund for {span} \u2248 +{inr(ki['after_tax_inr'])} after tax")
+    if i.get("alloc_flag"):
+        lines.append(f"\u2696\ufe0f <i>{esc(i['alloc_flag'])}</i>")
     lc = i.get("lifecycle")
     if isinstance(lc, dict):
         past, pres, fut = (lc.get("past") or {}, lc.get("present") or {},
@@ -761,6 +937,36 @@ def fmt_ipo_cards() -> list:
     return out
 
 
+LITE_TEXT = "lite run \u2014 nothing needed full research today"
+
+
+def lite_lines(kind: str) -> list:
+    """Said on top of a lite report so it is never mistaken for a full one.
+    Python writes out/lite_run.json before the run (brief.py lite), so the
+    line appears even if the analyst forgets to mention it."""
+    try:
+        with open(os.path.join(OUT, "lite_run.json")) as f:
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        return []
+    if d.get("kind") != kind or d.get("date") != dt.date.today().isoformat():
+        return []
+    why = "; ".join(d.get("reasons") or [])
+    return [f"\n\U0001FAB6 <b>{esc(LITE_TEXT)}</b>"
+            + (f"\n<i>{esc(why)}</i>" if why else "")]
+
+
+def usage_lines() -> list:
+    """The weekly review's one resource line, from out/usage.jsonl."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import usage
+        ln = usage.line(5)
+    except Exception:  # noqa: BLE001
+        return []
+    return [ln] if ln else []
+
+
 def daily() -> None:
     with open(os.path.join(OUT, "report.json")) as f:
         rep = json.load(f)
@@ -768,6 +974,7 @@ def daily() -> None:
         f"📡 <b>MARKET SENTINEL — {esc(rep['date'])}</b>",
         f"\n🌐 <b>Regime:</b> {esc(rep.get('regime',''))}",
     ]
+    head[1:1] = fmt_capital_line(rep)
     for a in rep.get("exit_alerts", []):
         head.append(
             f"\n🚨 <b>EXIT ALERT — {esc(a['ticker'])}</b>: {esc(a['reason'])}"
@@ -785,6 +992,7 @@ def daily() -> None:
                 f"{gov['cap']} — over the limit, so this is a pruning phase: "
                 f"exits first, no new slots.")
     head += health_warning_lines()
+    head += lite_lines("india")
     try:
         with open(os.path.join(OUT, "market_context.json")) as f:
             _dq = json.load(f).get("data_quality", {})
@@ -828,15 +1036,18 @@ def daily() -> None:
     if rep.get("portfolio_note"):
         head.append(f"📐 {esc(rep['portfolio_note'])}")
     head += fmt_results_block(rep, "india")
+    head += fmt_rebalance_lines()
     ideas = rep.get("ideas", [])
     fn = rep.get("funnel") or {}
     STAGE = {"regime": "market trend", "lesson": "learned lesson",
              "theme_cap": "theme full", "catalyst": "waiting on event",
              "valuation": "too expensive", "geometry": "no sane levels",
              "news": "news risk", "other": "other"}
-    GATE = {"classification": "label vs horizon", "geometry": "unreachable levels",
+    GATE = {"pre_gate": "no setup could pass at this volatility",
+            "classification": "label vs horizon", "geometry": "unreachable levels",
             "post_earnings": "post-earnings rules not met",
-            "stop_cap": "stop too wide", "net_rr": "weak reward after costs",
+            "stop_cap": "stop too wide", "value": "value rules not met",
+            "net_rr": "weak reward after costs",
             "net_edge": "profit too small after tax", "portfolio_full": "book full",
             "other": "other"}
     if fn and not ideas:
@@ -872,6 +1083,7 @@ def daily() -> None:
             "position. Watchlist below."
         )
     body = [fmt_idea(i, n + 1) for n, i in enumerate(ideas)]
+    body += fmt_your_call(rep)
     tail = fmt_ipo_block()
     if rep.get("watchlist"):
         tail.append("\n👀 <b>Watchlist:</b>")
@@ -927,6 +1139,8 @@ def us_daily() -> None:
         head.append("⏱ <i>Early close today (13:00 ET) — short session, "
                     "thinner afternoon liquidity.</i>")
     head += health_warning_lines()
+    head += lite_lines("us")
+    head[1:1] = fmt_capital_line(rep)
     head.append(f"\n🌐 <b>US tape:</b> {esc(rep.get('us_regime', ''))}")
     if rep.get("macro_today"):
         head.append(f"📅 <b>Today:</b> {esc(rep['macro_today'])}")
@@ -968,6 +1182,7 @@ def us_daily() -> None:
                     "A 2% cost floor means staying out is often correct.")
 
     body = [fmt_idea(i, n + 1) for n, i in enumerate(ideas)]
+    body += fmt_your_call(rep)
     tail = fmt_intl_block()
     tail += fmt_compliance_block()
     if rep.get("watchlist"):
@@ -1120,6 +1335,93 @@ def fmt_attribution_block() -> list:
 
 
 
+def fmt_diagnose_block() -> list:
+    """Weekly: why is the portfolio at a loss? Numbers are Python's
+    (attribution.diagnose); this only formats the three-line summary."""
+    try:
+        with open(os.path.join(OUT, "attribution.json")) as f:
+            d = (json.load(f).get("diagnose") or {})
+    except Exception:  # noqa: BLE001
+        return []
+    if not d.get("rows"):
+        return []
+    try:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "attribution", os.path.join(ROOT, "scripts", "attribution.py"))
+        att = ilu.module_from_spec(spec)
+        spec.loader.exec_module(att)
+        summary = att.diagnose_summary(d)
+    except Exception:  # noqa: BLE001
+        return []
+    lines = ["\n\U0001F50E <b>WHY THE PORTFOLIO IS WHERE IT IS</b> "
+             "<i>(market vs picks)</i>"]
+    for k, ln in enumerate(summary):
+        lines.append(("\u2514 " if k == len(summary) - 1 else "\u251c ")
+                     + esc(ln))
+    lines.append("<i>/diagnose for every holding.</i>")
+    return lines
+
+
+def fmt_value_book_block() -> list:
+    """Weekly: each filled value tranche against NIFTY 50 since its fill.
+    Judged on return vs the index, never on a hit rate."""
+    try:
+        with open(os.path.join(OUT, "scorecard.json")) as f:
+            rows = json.load(f).get("value_book") or []
+    except Exception:  # noqa: BLE001
+        return []
+    if not rows:
+        return []
+    lines = ["\n\U0001F48E <b>VALUE BOOK</b> <i>(return since each tranche "
+             "filled, vs NIFTY 50)</i>"]
+    for k, r in enumerate(rows):
+        mark = "\u2514" if k == len(rows) - 1 else "\u251c"
+        ret = (f"{r['return_pct']:+.1f}%" if r.get("return_pct") is not None
+               else "n/a")
+        nf = (f"{r['nifty_pct']:+.1f}%" if r.get("nifty_pct") is not None
+              else "n/a")
+        lines.append(f"{mark} {esc(r['ticker'])} part {r['tranche']} "
+                     f"(filled {esc(r['fill_date'])}): {ret} vs NIFTY {nf}")
+    return lines
+
+
+def fmt_regime_state_block() -> list:
+    """Weekly: day-one-red by the regime state each call was published into,
+    which is how the 0.25 vs 0.5 ATR patient-entry change is judged."""
+    try:
+        with open(os.path.join(OUT, "attribution.json")) as f:
+            by = ((json.load(f).get("entry_timing") or {})
+                  .get("by_regime_state") or {})
+    except Exception:  # noqa: BLE001
+        return []
+    if not by:
+        return []
+    lines = ["\n\U0001F9ED <b>DAY-ONE RED BY REGIME STATE</b>"]
+    items = list(by.items())
+    for k, (name, st) in enumerate(items):
+        n = st.get("calls_measured", 0)
+        small = " (sample small)" if n < 20 else ""
+        mark = "\u2514" if k == len(items) - 1 else "\u251c"
+        lines.append(f"{mark} {esc(str(name))}: <b>{st.get('pct_red_on_day1')}"
+                     f"%</b> red on day one over {n} call(s){small}")
+    return lines
+
+
+def fmt_near_miss_block() -> list:
+    """Weekly: did the ideas the gates rejected beat the published ones?"""
+    try:
+        with open(os.path.join(OUT, "scorecard.json")) as f:
+            nm = json.load(f).get("near_misses") or {}
+    except Exception:  # noqa: BLE001
+        return []
+    if not nm.get("verdict") or not (nm.get("near_miss") or {}).get("calls"):
+        return []
+    mark = "\u26a0\ufe0f " if nm.get("gate_may_be_too_strict") else ""
+    return ["\n\U0001F5F3 <b>YOUR CALL ideas, tracked</b>",
+            f"\u2514 {mark}{esc(nm['verdict'])}"]
+
+
 def fmt_compliance_block() -> list:
     """Schedule FA obligations — only shown once foreign assets exist."""
     path = os.path.join(OUT, "compliance.json")
@@ -1169,6 +1471,7 @@ def weekly() -> None:
         sc = json.load(f)
     msg = [f"📊 <b>WEEKLY REVIEW — w/e {esc(sc['week_ending'])}</b>"]
     msg += health_warning_lines()
+    msg += usage_lines()
 
     # ============ PART 1: YOUR REAL MONEY ============
     pf = sc.get("portfolio")
@@ -1272,11 +1575,18 @@ def weekly() -> None:
                     msg.append(
                         f"└ 🌡 {esc(s['scenario'])}: "
                         f"{s['portfolio_pct']:+.2f}% "
-                        f"(₹{s['portfolio_amt']:+,.0f})")
+                        f"(₹{s['portfolio_amt']:+,.0f}"
+                        + (f", {s['capital_pct']:+.1f}% of your planning "
+                           f"capital" if s.get("capital_pct") is not None
+                           else "") + ")")
             except Exception:  # noqa: BLE001
                 pass
 
     msg += fmt_attribution_block()
+    msg += fmt_diagnose_block()
+    msg += fmt_near_miss_block()
+    msg += fmt_regime_state_block()
+    msg += fmt_value_book_block()
     msg += fmt_intl_block()
     msg += fmt_compliance_block()
 
@@ -1287,7 +1597,8 @@ def weekly() -> None:
                  "theme_cap": "theme limits", "catalyst": "waiting on events",
                  "valuation": "valuation", "geometry": "no sane levels",
                  "news": "news risk", "other": "other"}
-        GATE = {"classification": "label vs horizon",
+        GATE = {"pre_gate": "no setup could pass at this volatility",
+                "classification": "label vs horizon",
                 "geometry": "unreachable levels", "stop_cap": "stop too wide",
                 "net_rr": "weak reward after costs",
                 "net_edge": "profit too small after tax",

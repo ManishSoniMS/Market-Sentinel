@@ -33,7 +33,10 @@ Rules that always apply:
   affordability. You supply research and judgement, not sums.
 - Output ONLY the files specified by the prompt (report.json and, when an
   IPO is live, ipo_analysis.json; week_ahead.json and lessons.md on
-  Sundays). No extra files, no commentary.
+  Sundays; plus the per-ticker notes out/research_cache/<TICKER>.json that
+  the prompts ask for). No other extra files, no commentary.
+- Read out/analyst_brief.json first when it exists and is dated today; open
+  the full input files only for a field the brief lacks.
 - Never edit code, config, docs or the SQLite database.
 - The user executes all trades manually: Indian equities on Groww, US
   equities and ETFs on INDmoney (LRS account, fractional shares, so any

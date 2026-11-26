@@ -5,6 +5,7 @@ Portfolio ledger — YOUR real holdings, registered over Telegram.
   portfolio.py poll      read new Telegram messages, execute commands, reply
   portfolio.py export    write out/portfolio.json (input for the analyst)
   portfolio.py show      print holdings table to stdout
+  portfolio.py listen    long-poll Telegram and answer within seconds
 
 Design notes
 ------------
@@ -24,6 +25,8 @@ Telegram commands
   /undo                      void the most recent trade and its cash row
   /restore ID                un-void; IDs are T12 trade, C5 cash, I3 IPO
   /ipo [applied NAME AMT | released NAME | allotted NAME QTY PRICE]
+  /des /fa /rv /gp /hp /eqs /wei /most /eco /ern /n /port /dvd /ask
+                             Sentinel Terminal (scripts/terminal.py)
   /help
 """
 import datetime as dt
@@ -223,7 +226,8 @@ def set_meta(key: str, value: str) -> None:
 # ONE list drives /help, /help <command>, the Telegram "/" menu and the
 # drift test. HELP used to be a hand-written string and had already fallen
 # behind the real command set; a command that is not here fails a test.
-GROUPS = ["Trades", "Cash & wallet", "IPO", "Prices", "Corrections", "Help"]
+GROUPS = ["Trades", "Cash & wallet", "IPO", "Analysis", "Terminal", "Prices",
+          "Corrections", "Help"]
 
 COMMANDS = [
     dict(command="buy", group="Trades",
@@ -275,6 +279,19 @@ COMMANDS = [
                 "that frames it) when it cannot be found itself. A mistaken "
                 "application is removed with /delete I<id>.",
          example="/ipo allotted TESTCO 55 271"),
+    dict(command="diagnose", group="Analysis", args="",
+         summary="Why is my portfolio at a loss?",
+         detail="Per holding: the market's share of the P&L (beta times the "
+                "benchmark over the same holding window) and the pick's "
+                "share, then a three-line summary. Rupee parts add up to "
+                "the total.",
+         example="/diagnose"),
+    dict(command="card", group="Analysis", args="TICKER",
+         summary="Full idea card from today's report",
+         detail="Renders the card for a ticker from today's India or US "
+                "report. An idea the system did not endorse (YOUR CALL) is "
+                "marked NOT ENDORSED with the rule it failed.",
+         example="/card TEJASNET.NS"),
     dict(command="alias", group="Prices", args="TICKER YAHOOSYM",
          summary="Fix a broken price feed",
          detail="Maps your ticker to the symbol Yahoo actually serves.",
@@ -307,6 +324,81 @@ COMMANDS = [
          detail="No confirm step: it shows what it removed and /restore "
                 "reverses it. Refused if later sales depend on the trade.",
          example="/undo"),
+    dict(command="des", group="Terminal", args="TICKER",
+         summary="Description: price, range, P/E, results date, holding",
+         detail="Name, sector, market cap, price, 52-week range, P/E, P/B, "
+                "dividend yield, next results date and your holding. Cache "
+                "first; the reply says how old the data is.",
+         example="/des RELIANCE"),
+    dict(command="fa", group="Terminal", args="TICKER",
+         summary="Financials: 4-5 year table and durability score",
+         detail="Revenue, net income, margins and operating cash flow by "
+                "year, ROE, debt/equity and the durability components.",
+         example="/fa HDFCBANK"),
+    dict(command="rv", group="Terminal", args="TICKER",
+         summary="Relative value against same-industry names",
+         detail="Same-industry names in the universe ranked by P/E with P/B, "
+                "ROE and growth; shows where the ticker sits.",
+         example="/rv HDFCBANK"),
+    dict(command="gp", group="Terminal", args="TICKER [3m|6m|1y]",
+         summary="Price chart with 20/50/200-day averages and levels",
+         detail="Sends a small chart image. Without matplotlib it replies "
+                "with the averages and the nearest support and resistance as "
+                "text.",
+         example="/gp RELIANCE 3m"),
+    dict(command="hp", group="Terminal", args="TICKER",
+         summary="Last 10 sessions: close, change, volume vs average",
+         detail="Ten sessions of closes with the daily change and volume "
+                "against its 20-day average.",
+         example="/hp TCS"),
+    dict(command="eqs", group="Terminal",
+         args="[value|quality|momentum|dividend|near52wlow|results]",
+         summary="Screens over the universe",
+         detail="value is the value.py screen; quality, dividend and "
+                "near52wlow read dossiers and the price cache; momentum is "
+                "the shortlist; results is earnings.json. No argument lists "
+                "the screens.",
+         example="/eqs value"),
+    dict(command="wei", group="Terminal", args="",
+         summary="World indices, FX, commodities, BTC and regimes",
+         detail="Indices, USD/INR, gold, silver, crude, BTC and the regime "
+                "state with breadth for India and the US.",
+         example="/wei"),
+    dict(command="most", group="Terminal", args="",
+         summary="Top gainers, losers and volume spikes",
+         detail="From the price cache of the last morning scan, per market.",
+         example="/most"),
+    dict(command="eco", group="Terminal", args="",
+         summary="This week's economic and results calendar",
+         detail="The Sunday week-ahead calendar plus results due within "
+                "seven days; holdings are marked.",
+         example="/eco"),
+    dict(command="ern", group="Terminal", args="TICKER",
+         summary="Last results, price reaction and computed stance",
+         detail="Growth figures and stance from the latest report, and the "
+                "price reaction from earnings.json.",
+         example="/ern KEC"),
+    dict(command="n", group="Terminal", args="TICKER",
+         summary="Cached headlines that mention the company",
+         detail="Searches the headlines the morning run already fetched; no "
+                "new request.",
+         example="/n HDFCBANK"),
+    dict(command="port", group="Terminal", args="",
+         summary="Portfolio risk: contribution vs weight, VaR, stress tests",
+         detail="From risk.json: volatility, VaR, risk contribution against "
+                "weight, factor shares and scenario losses.",
+         example="/port"),
+    dict(command="dvd", group="Terminal", args="TICKER",
+         summary="Dividend history and yield",
+         detail="Yield from the dossier, history from yfinance on a cache "
+                "miss (cached a week).",
+         example="/dvd ITC"),
+    dict(command="ask", group="Terminal", args="TICKER question",
+         summary="One short Claude answer (off by default, capped daily)",
+         detail="The only terminal command that uses Claude and therefore "
+                "Pro usage. Off unless terminal.ask_enabled is true; capped "
+                "by terminal.ask_daily_limit.",
+         example="/ask INFY why did it fall today"),
     dict(command="help", aliases=["start"], group="Help",
          args="[command|cli]", summary="This list, or detail for one command",
          detail="/help lists every command by group; /help delete shows one; "
@@ -344,6 +436,14 @@ CLI_COMMANDS = [
          summary="Ledger and price-resolution diagnostic"),
     dict(cmd="python3 scripts/portfolio.py set-menu", changes="sends",
          summary="Push the command menu to Telegram (re-run when commands change)"),
+    dict(cmd="python3 scripts/portfolio.py listen", changes="data",
+         summary="Answer Telegram commands within seconds (writer device)"),
+    dict(cmd="python3 scripts/terminal.py des|fa|rv|gp|hp|eqs|wei|most|eco|ern|n|port|dvd",
+         changes="", summary="Terminal commands from a shell"),
+    dict(cmd="python3 scripts/attribution.py diagnose", changes="",
+         summary="Why the portfolio is at a loss: market vs picks"),
+    dict(cmd="python3 scripts/plan.py capital", changes="data",
+         summary="Write out/capital.json (the one planning-capital number)"),
     dict(cmd="python3 scripts/lifecycle.py show", changes="",
          summary="Ranked durability table"),
     dict(cmd="python3 scripts/send_telegram.py test|resend", changes="sends",
@@ -435,8 +535,21 @@ def handle(text: str) -> str:
     if low in ("help", "/start"):
         return render_help()
 
+    tr = _terminal().answer(text)
+    if tr is not None:
+        return tr.text
+
     if low.startswith("/holdings") or low.startswith("/portfolio"):
         return holdings_message()
+
+    if first == "/diagnose":
+        return diagnose_message()
+
+    if first == "/card":
+        parts = text.split()
+        if len(parts) < 2:
+            return "Usage: <code>/card TICKER</code> (from today's report)"
+        return card_message(parts[1])
 
     if first == "/list":
         rest = text.split(None, 1)
@@ -994,6 +1107,99 @@ def cli_restore(tok: str) -> str:
     return plain(restore_entry(tok))
 
 
+def _load_script(name: str):
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location(
+        name, os.path.join(ROOT, "scripts", f"{name}.py"))
+    mod = ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_TERMINAL = None
+
+
+def _terminal():
+    """scripts/terminal.py, loaded once. Kept lazy so a broken terminal file
+    can never stop /buy and /sell from working."""
+    global _TERMINAL
+    if _TERMINAL is None:
+        _TERMINAL = _load_script("terminal")
+    return _TERMINAL
+
+
+def handle_rich(text: str, writer: bool = True):
+    """(reply_text, photo_path_or_None). A terminal command may carry a chart;
+    everything else is handle(). A reader device never reaches the ledger
+    handlers: only the read-only terminal commands and /help run there."""
+    try:
+        tr = _terminal().answer(text)
+    except Exception as e:  # noqa: BLE001
+        return f"Terminal unavailable: {html.escape(str(e)[:160])}", None
+    if tr is not None:
+        return tr.text, tr.photo
+    if not writer:
+        first = (text or "").strip().lower().split()[:1]
+        if first and first[0].split("@")[0] in ("/help", "/start"):
+            return handle(text), None
+        return READER_MSG, None
+    return handle(text), None
+
+
+def diagnose_message() -> str:
+    """/diagnose: every number comes from attribution.diagnose (Python)."""
+    try:
+        att = _load_script("attribution")
+        d = att.diagnose(print_out=False)
+        if not d.get("rows"):
+            return "No holdings registered yet, nothing to diagnose."
+        return att.diagnose_text(d, html=True)
+    except Exception as e:  # noqa: BLE001
+        return f"Diagnose failed: {html.escape(str(e)[:200])}"
+
+
+def card_for(ticker: str, reports: list) -> tuple:
+    """(idea, near_miss_or_None) for a ticker across today's reports."""
+    key = ticker.strip().upper()
+
+    def hit(t):
+        t = (t or "").upper()
+        return t == key or t.split(".")[0] == key.split(".")[0]
+    for rep in reports:
+        for i in rep.get("ideas") or []:
+            if hit(i.get("ticker")):
+                return i, None
+        for nm in rep.get("near_misses") or []:
+            if hit(nm.get("ticker")):
+                return (nm.get("idea") or nm), nm
+    return None, None
+
+
+def card_message(ticker: str) -> str:
+    """/card TICKER: the full idea card from today's report data. A
+    near-miss is marked NOT ENDORSED with the rule it failed."""
+    reports = []
+    for name in ("report.json", "report_us.json"):
+        try:
+            with open(os.path.join(OUT, name)) as f:
+                reports.append(json.load(f))
+        except Exception:  # noqa: BLE001
+            continue
+    if not reports:
+        return "No report on disk yet. Run a daily report first."
+    idea, nm = card_for(ticker, reports)
+    if idea is None:
+        return (f"{html.escape(ticker.upper())} is not in today's reports "
+                f"(neither endorsed nor in YOUR CALL).")
+    st = _load_script("send_telegram")
+    card = st.fmt_idea(idea, 1)
+    if nm:
+        card = (f"\u26d4 <b>NOT ENDORSED</b> \u2014 the system would not take "
+                f"this. Failed: {html.escape(str(nm.get('failed_rule', '')))}"
+                f"\n{card}")
+    return card
+
+
 def handle_ipo(text: str) -> str:
     """/ipo [applied NAME AMT | released NAME | allotted NAME QTY PRICE]
 
@@ -1416,32 +1622,215 @@ def send(text: str) -> None:
             print(f"[portfolio] reply failed: {e}")
 
 
-def poll() -> None:
-    conn = db()
-    row = conn.execute("SELECT v FROM pmeta WHERE k='offset'").fetchone()
-    offset = int(row["v"]) if row else 0
+def send_photo(path: str, caption: str = "") -> None:
     try:
-        r = requests.get(f"{API}/getUpdates",
-                         params={"offset": offset + 1, "timeout": 10},
-                         timeout=30)
-        updates = r.json().get("result", [])
+        with open(path, "rb") as fh:
+            requests.post(f"{API}/sendPhoto",
+                          data={"chat_id": CHAT, "caption": caption[:1000],
+                                "parse_mode": "HTML"},
+                          files={"photo": fh}, timeout=60)
     except Exception as e:  # noqa: BLE001
-        print(f"[portfolio] poll failed: {e}")
-        return
+        print(f"[portfolio] photo failed: {e}")
+
+
+def deliver(text: str, photo: str | None = None) -> None:
+    """Text, or a photo with the text as its caption when it fits (Telegram
+    captions stop at 1024 characters; longer text follows as a message)."""
+    if photo and os.path.exists(photo):
+        if len(text) <= 1000:
+            send_photo(photo, text)
+            return
+        send_photo(photo)
+    send(text)
+
+
+# ------------------------------------------------------------ update lock
+# Two consumers of getUpdates lose messages (each one acknowledges what the
+# other never saw). One flock-ed file makes `poll` and `listen` exclusive;
+# the OS drops the lock when the holder dies, so a crash cannot wedge it.
+LOCK_FILE = os.path.join(OUT, "telegram_consumer.lock")
+
+
+def acquire_consumer_lock(mode: str):
+    """An open, locked file object, or None when another consumer holds it."""
+    try:
+        import fcntl
+    except ImportError:               # no flock (Windows): single user anyway
+        return open(os.devnull)
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    fh = open(LOCK_FILE, "a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{mode} pid={os.getpid()} "
+             f"{dt.datetime.now().isoformat(timespec='seconds')}\n")
+    fh.flush()
+    return fh
+
+
+def release_consumer_lock(fh) -> None:
+    try:
+        fh.close()                    # closing drops the flock
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def in_listen_hours(now: dt.datetime | None = None, spec: str | None = None
+                    ) -> bool:
+    """True when `now` (IST wall clock) is inside "HH:MM-HH:MM"."""
+    spec = spec or str((CFG.get("terminal") or {}).get(
+        "listen_hours", "07:00-23:30"))
+    if now is None:
+        try:
+            from zoneinfo import ZoneInfo
+            now = dt.datetime.now(ZoneInfo(CFG.get("timezone", "Asia/Kolkata")))
+        except Exception:  # noqa: BLE001
+            now = dt.datetime.now()
+    try:
+        a, b = spec.split("-")
+        h1, m1 = (int(x) for x in a.split(":"))
+        h2, m2 = (int(x) for x in b.split(":"))
+    except Exception:  # noqa: BLE001
+        return True                   # unreadable window: do not go deaf
+    cur = now.hour * 60 + now.minute
+    lo, hi = h1 * 60 + m1, h2 * 60 + m2
+    return lo <= cur < hi if lo <= hi else (cur >= lo or cur < hi)
+
+
+def _handle_updates(updates: list, offset: int, writer: bool) -> tuple:
+    """Answer each message from the owner; returns (offset, handled)."""
     handled = 0
     for u in updates:
         offset = max(offset, u["update_id"])
         msg = u.get("message") or u.get("edited_message") or {}
         if str(msg.get("chat", {}).get("id")) != CHAT:
-            continue          # ignore anyone who is not you
-        reply = handle(msg.get("text", ""))
-        if reply:
-            send(reply)
+            continue                  # ignore anyone who is not you
+        text, photo = handle_rich(msg.get("text", ""), writer)
+        if text:
+            deliver(text, photo)
             handled += 1
-    conn.execute("INSERT OR REPLACE INTO pmeta VALUES ('offset', ?)",
-                 (str(offset),))
-    conn.commit()
-    print(f"[portfolio] {len(updates)} updates, {handled} commands handled")
+    return offset, handled
+
+
+def poll() -> None:
+    lock = acquire_consumer_lock("poll")
+    if lock is None:
+        print("[portfolio] listener holds the update lock, poll skipped")
+        return
+    try:
+        conn = db()
+        row = conn.execute("SELECT v FROM pmeta WHERE k='offset'").fetchone()
+        offset = int(row["v"]) if row else 0
+        try:
+            r = requests.get(f"{API}/getUpdates",
+                             params={"offset": offset + 1, "timeout": 10},
+                             timeout=30)
+            updates = r.json().get("result", [])
+        except Exception as e:  # noqa: BLE001
+            print(f"[portfolio] poll failed: {e}")
+            return
+        offset, handled = _handle_updates(updates, offset, True)
+        conn.execute("INSERT OR REPLACE INTO pmeta VALUES ('offset', ?)",
+                     (str(offset),))
+        conn.commit()
+        print(f"[portfolio] {len(updates)} updates, {handled} commands handled")
+    finally:
+        release_consumer_lock(lock)
+
+
+READER_OFFSET = os.path.join(OUT, "listen_offset.json")
+
+
+def _read_offset(writer: bool) -> int:
+    if writer:
+        row = db().execute("SELECT v FROM pmeta WHERE k='offset'").fetchone()
+        return int(row["v"]) if row else 0
+    try:
+        return int(json.load(open(READER_OFFSET)).get("offset", 0))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _write_offset(writer: bool, offset: int) -> None:
+    if writer:
+        conn = db()
+        conn.execute("INSERT OR REPLACE INTO pmeta VALUES ('offset', ?)",
+                     (str(offset),))
+        conn.commit()
+    else:                              # a reader never touches the ledger db
+        with open(READER_OFFSET, "w") as f:
+            json.dump({"offset": offset}, f)
+
+
+def listen(max_loops: int | None = None, now_fn=None, lock_wait: float = 30.0
+           ) -> str:
+    """Long-poll getUpdates (timeout 50, one idle connection) and answer as
+    messages arrive. Returns why it stopped: outside_hours, locked, sigterm
+    or done. Runs only inside terminal.listen_hours; reconnects with backoff;
+    a reader device answers read-only commands and never writes the ledger."""
+    import signal
+    import time
+    now_fn = now_fn or (lambda: None)
+    if not in_listen_hours(now_fn()):
+        print("[listen] outside listen_hours, exiting")
+        return "outside_hours"
+    deadline = time.time() + lock_wait
+    lock = acquire_consumer_lock("listen")
+    while lock is None and time.time() < deadline:   # a poll may be mid-run
+        time.sleep(1)
+        lock = acquire_consumer_lock("listen")
+    if lock is None:
+        print("[listen] another update consumer holds the lock, exiting")
+        return "locked"
+    stop = {"flag": False}
+
+    def _term(signum, frame):  # noqa: ARG001
+        stop["flag"] = True
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _term)
+        except ValueError:             # not the main thread (tests)
+            pass
+    writer = device_role() == "writer"
+    reason, backoff, loops = "done", 2.0, 0
+    try:
+        offset = _read_offset(writer)
+        print(f"[listen] up as {'writer' if writer else 'reader'}, offset {offset}")
+        while not stop["flag"]:
+            if not in_listen_hours(now_fn()):
+                reason = "outside_hours"
+                break
+            if max_loops is not None and loops >= max_loops:
+                break
+            loops += 1
+            try:
+                r = requests.get(f"{API}/getUpdates",
+                                 params={"offset": offset + 1, "timeout": 50},
+                                 timeout=60)
+                updates = r.json().get("result", [])
+                backoff = 2.0
+            except Exception as e:  # noqa: BLE001
+                print(f"[listen] network error: {e}; retry in {backoff:.0f}s")
+                for _ in range(int(backoff)):
+                    if stop["flag"]:
+                        break
+                    time.sleep(1)
+                backoff = min(backoff * 2, 60.0)
+                continue
+            if updates:
+                offset, n = _handle_updates(updates, offset, writer)
+                _write_offset(writer, offset)
+                print(f"[listen] {len(updates)} updates, {n} answered")
+        if stop["flag"]:
+            reason = "sigterm"
+    finally:
+        release_consumer_lock(lock)
+    print(f"[listen] stopped: {reason}")
+    return reason
 
 
 def check() -> None:
@@ -1535,6 +1924,8 @@ if __name__ == "__main__":
     args = sys.argv[2:]
     if cmd == "poll":
         poll()
+    elif cmd == "listen":
+        listen()
     elif cmd == "show":
         print(holdings_message())
     elif cmd == "check":

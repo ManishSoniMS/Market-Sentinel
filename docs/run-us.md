@@ -188,6 +188,14 @@ print, so no new entry is allowed within three days of earnings unless the
 thesis *is* the earnings event — and the card must state whether the print is
 before or after the bell.
 
+**It screens US only.** The evening run passes `--markets us` to the
+screener, so it downloads only US prices (new days only, from
+`data/prices.db`); India's shortlist and regime are carried over from the
+morning and labelled with their date. It then runs `pregate.py us`, builds
+the brief (`brief.py lite us`) and sizes `--max-turns` from logged runs. A
+quiet US evening can be a *lite run*; the message says so. See
+[Operations](operations.md#resource-use).
+
 **Fresh results are measured, not guessed.** Before the dossiers are built,
 `earnings.py scan` reads the Nasdaq earnings calendar for the last sessions
 (it records whether each release came before or after the bell), measures the

@@ -21,6 +21,8 @@ Three questions this answers, with numbers instead of impressions:
                       buy". A high MAE means entries are genuinely early.
 
   attribution.py report    full analysis -> out/attribution.json
+  attribution.py diagnose  "why is my portfolio at a loss?": per holding, how
+                           much was the market and how much was the pick
 """
 import datetime as dt
 import json
@@ -61,9 +63,11 @@ def load_calls() -> list:
         return []
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
+    # published calls only: a near-miss was never a system recommendation, so
+    # a holding in one is the owner's own pick.
     rows = [dict(r) for r in conn.execute("SELECT * FROM calls")]
     conn.close()
-    return rows
+    return [r for r in rows if (r.get("tier") or "published") == "published"]
 
 
 # ------------------------------------------------------- 1. follow-through
@@ -160,6 +164,7 @@ def entry_timing(calls: list) -> dict:
             "ticker": c["ticker"],
             "epoch": c.get("ruleset_version") or PRE_EPOCH,
             "setup": c.get("setup") or "general",
+            "regime_state": c.get("regime_state") or "unrecorded",
             "section": c["section"],
             "trigger_date": c["trigger_date"],
             "mae_pct": round(-abs(mae), 2),     # always negative = pain
@@ -182,6 +187,11 @@ def entry_timing(calls: list) -> dict:
     out["worst"] = sorted(rows, key=lambda r: r["mae_pct"])[:5]
     out["unavailable_tickers"] = failed
     out["by_epoch"] = entry_timing_by_epoch(rows, current_epoch())
+    # day-one red by the regime state the call was published into: the
+    # evidence on whether a 0.25 ATR pullback (rising tape) was right
+    out["by_regime_state"] = {
+        name: _timing_stats([r for r in rows if r["regime_state"] == name])
+        for name in sorted({r["regime_state"] for r in rows})}
     out["by_setup"] = {
         name: _timing_stats([r for r in rows if r["setup"] == name])
         for name in sorted({r["setup"] for r in rows})}
@@ -259,6 +269,281 @@ def entry_timing_by_epoch(rows: list, current: str) -> dict:
     return {"current": current, "epochs": epochs, "verdict": verdict}
 
 
+
+# ------------------------------------------------------------- 4. diagnose
+GOLD_WORDS, SILVER_WORDS = ("GOLD",), ("SILVER", "SILV")
+
+
+def benchmark_for(ticker: str, currency: str, purpose: str,
+                  non_equity: set) -> tuple:
+    """(yahoo symbol, label) of the yardstick that fits this holding."""
+    t = (ticker or "").upper()
+    if purpose == "crypto":
+        return "BTC-USD", "Bitcoin"
+    if t in non_equity or any(w in t for w in GOLD_WORDS + SILVER_WORDS):
+        if any(w in t for w in SILVER_WORDS):
+            return "SI=F", "Silver"
+        return "GC=F", "Gold"
+    if (currency or "INR").upper() == "USD":
+        return "^GSPC", "S&P 500"
+    return "^NSEI", "NIFTY 50"
+
+
+def window_return(series: list, start: str, end: str | None = None):
+    """% move of a [(iso_date, close)] series from the first close on or
+    after `start` to the last close on or before `end` (default: the last
+    point). None if the window has no two points. Pure, so it is testable."""
+    pts = [(d, c) for d, c in series
+           if d >= start and (end is None or d <= end) and c]
+    if len(pts) < 2:
+        return None
+    return (pts[-1][1] / pts[0][1] - 1) * 100
+
+
+def yahoo_bench_return(symbol: str, start: str):
+    """Benchmark % return from `start` to now (None when no data)."""
+    try:
+        import yfinance as yf
+        h = yf.download(symbol, start=start, interval="1d", progress=False,
+                        auto_adjust=True)
+        if hasattr(h.columns, "levels"):
+            h.columns = h.columns.get_level_values(0)
+        c = h["Close"].dropna()
+        return window_return([(i.date().isoformat(), float(v))
+                              for i, v in c.items()], start)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def beta_for(ticker: str) -> tuple:
+    """(beta, how). risk.py carries no per-stock beta today, so 1.0 and it
+    says so; if it ever writes a `betas` map this picks it up."""
+    try:
+        with open(os.path.join(OUT, "risk.json")) as f:
+            b = (json.load(f).get("betas") or {}).get(ticker)
+        if isinstance(b, (int, float)):
+            return float(b), "risk.py"
+    except Exception:  # noqa: BLE001
+        pass
+    return 1.0, "assumed 1.0 (risk.py has no per-stock beta)"
+
+
+def diagnose_core(positions: list, lots: dict, calls: list, first_run: str,
+                  bench_ret, beta=beta_for, fx: dict | None = None,
+                  non_equity: set | None = None,
+                  today: str | None = None) -> dict:
+    """Split every holding's P&L into a market part and a stock part.
+
+    market part = beta x (benchmark return over THE HOLDING WINDOW), applied
+    lot by lot so a lot bought 30 days ago meets the index's last 30 days,
+    not its move since July. stock part = P&L minus market part, so the
+    rupee splits add up to the total by construction. Python computes every
+    number; nothing here is a model's estimate.
+
+    bench_ret(symbol, start_iso) -> % or None. fx maps currency -> INR."""
+    fx = fx or {}
+    non_equity = non_equity or set()
+    system = {norm(c["ticker"]) for c in calls}
+    rows = []
+    for p in positions:
+        ccy = (p.get("currency") or "INR").upper()
+        rate = 1.0 if ccy == "INR" else float(fx.get(ccy, 1.0))
+        cost = float(p.get("invested") or 0)
+        value = p.get("market_value")
+        priced = value is not None
+        value = float(value if priced else cost)
+        sym, label = benchmark_for(p["ticker"], ccy, p.get("purpose", ""),
+                                   non_equity)
+        b, how = beta(p["ticker"])
+        plots = lots.get(p["ticker"]) or [
+            {"date": p["first_buy"], "qty": 1, "price": cost}]
+        lot_total = sum(l["qty"] * l["price"] for l in plots) or 1.0
+        mkt_inr, unknown = 0.0, False
+        for l in plots:
+            lc = l["qty"] * l["price"] * (cost / lot_total) * rate
+            r = bench_ret(sym, l["date"])
+            if r is None:
+                unknown = True
+                continue
+            mkt_inr += lc * b * r / 100
+        pnl_inr = round((value - cost) * rate, 2)
+        mkt_inr = round(mkt_inr, 2)
+        first = p["first_buy"]
+        rows.append({
+            "ticker": p["ticker"], "bought": first,
+            "before_system": first < first_run,
+            "source": ("system call" if norm(p["ticker"]) in system
+                       else "own pick"),
+            "cost_inr": round(cost * rate, 2),
+            "value_inr": round(value * rate, 2),
+            "pnl_inr": pnl_inr,
+            "pnl_pct": round(100 * (value - cost) / cost, 2) if cost else None,
+            "benchmark": label,
+            "benchmark_return_pct": bench_ret(sym, first),
+            "beta": b, "beta_source": how,
+            "market_part_inr": mkt_inr,
+            "stock_part_inr": round(pnl_inr - mkt_inr, 2),
+            "market_part_pct": round(100 * mkt_inr / (cost * rate), 2)
+            if cost else None,
+            "stock_part_pct": round(100 * (pnl_inr - mkt_inr) / (cost * rate), 2)
+            if cost else None,
+            "benchmark_missing": unknown, "price_missing": not priced,
+        })
+    total = round(sum(r["pnl_inr"] for r in rows), 2)
+    market = round(sum(r["market_part_inr"] for r in rows), 2)
+    picks = round(sum(r["stock_part_inr"] for r in rows), 2)
+
+    def group(kind):
+        g = [r for r in rows if r["source"] == kind]
+        cost = sum(r["cost_inr"] for r in g)
+        return {"count": len(g),
+                "stock_part_inr": round(sum(r["stock_part_inr"] for r in g), 2),
+                "excess_pct": round(100 * sum(r["stock_part_inr"] for r in g)
+                                    / cost, 2) if cost else None}
+    worst = min(rows, key=lambda r: r["pnl_inr"]) if rows else None
+    return {
+        "as_of": today or dt.date.today().isoformat(),
+        "first_system_run": first_run, "rows": rows,
+        "total_pnl_inr": total, "market_part_inr": market,
+        "picks_part_inr": picks,
+        "biggest_drag": ({"ticker": worst["ticker"], "bought": worst["bought"],
+                          "before_system": worst["before_system"],
+                          "pnl_inr": worst["pnl_inr"]} if worst else None),
+        "system_picks": group("system call"), "own_picks": group("own pick"),
+        "any_benchmark_missing": any(r["benchmark_missing"] for r in rows),
+        "any_price_missing": any(r["price_missing"] for r in rows),
+    }
+
+
+def _money(x) -> str:
+    n = int(round(x))
+    return f"\u20b9{n:,}" if n >= 0 else f"\u20b9-{abs(n):,}"
+
+
+def diagnose_summary(d: dict) -> list:
+    """The three-line answer."""
+    if not d.get("rows"):
+        return ["No holdings to diagnose."]
+    mk = "falling" if d["market_part_inr"] < 0 else "rising"
+    lines = [f"Of your {_money(d['total_pnl_inr'])}: about "
+             f"{_money(d['market_part_inr'])} came from the market {mk}, "
+             f"{_money(d['picks_part_inr'])} from the picks."]
+    w = d.get("biggest_drag")
+    if w:
+        when = ("before the system existed" if w["before_system"]
+                else "after the system started")
+        lines.append(f"Biggest drag: {w['ticker']} (bought {w['bought']}, "
+                     f"{when}), {_money(w['pnl_inr'])}.")
+
+    def g(x, name):
+        if not x["count"]:
+            return f"{name}: none held"
+        return (f"{name} {x['count']} position(s), "
+                f"{x['excess_pct']:+.1f}% vs benchmark "
+                f"({_money(x['stock_part_inr'])})")
+    lines.append("System picks vs your picks over the same windows: "
+                 + g(d["system_picks"], "system") + "; "
+                 + g(d["own_picks"], "own") + ".")
+    return lines
+
+
+def diagnose_text(d: dict, html: bool = False) -> str:
+    """Readable report: the table, then the three-line summary."""
+    out = []
+    for r in d.get("rows", []):
+        br = r["benchmark_return_pct"]
+        pre = "pre-system" if r["before_system"] else "system era"
+        out.append(
+            f"{r['ticker']} | bought {r['bought']} ({pre}) | {r['source']}\n"
+            f"  cost {_money(r['cost_inr'])} -> {_money(r['value_inr'])} | "
+            f"P&L {_money(r['pnl_inr'])} ({r['pnl_pct']:+.1f}%)\n"
+            f"  {r['benchmark']} over same window "
+            + (f"{br:+.1f}%" if br is not None else "n/a")
+            + f" | market {_money(r['market_part_inr'])} "
+            f"({r['market_part_pct'] if r['market_part_pct'] is not None else 0:+.1f}%)"
+            f" | stock {_money(r['stock_part_inr'])} "
+            f"({r['stock_part_pct'] if r['stock_part_pct'] is not None else 0:+.1f}%)")
+    betas = {r["beta_source"] for r in d.get("rows", [])}
+    if betas:
+        out.append("Beta: " + "; ".join(sorted(betas)))
+    if d.get("any_benchmark_missing"):
+        out.append("Some benchmark data was unavailable; that part counts "
+                   "as 0 market effect.")
+    if d.get("any_price_missing"):
+        out.append("Some holdings had no live price and are valued at cost.")
+    out.append("")
+    out += diagnose_summary(d)
+    text = "\n".join(out)
+    if html:
+        import html as _h
+        text = f"<pre>{_h.escape(text)}</pre>"
+    return text
+
+
+def _load_lots(tickers: list) -> dict:
+    """Open FIFO lots from the ledger (None-safe: a missing ledger just
+    means one lot at the first buy date is assumed)."""
+    try:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "portfolio", os.path.join(ROOT, "scripts", "portfolio.py"))
+        mod = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return {t: mod.lots_for(t) for t in tickers}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def diagnose(print_out: bool = True) -> dict:
+    positions = load_portfolio()
+    if not positions:
+        d = {"rows": [], "available": False}
+        if print_out:
+            print("[diagnose] no portfolio registered — nothing to diagnose")
+        return d
+    calls_all = []
+    if os.path.exists(DB):
+        conn = sqlite3.connect(DB)
+        conn.row_factory = sqlite3.Row
+        calls_all = [dict(r) for r in conn.execute("SELECT * FROM calls")]
+        conn.close()
+    published = [c for c in calls_all
+                 if (c.get("tier") or "published") == "published"]
+    first_run = min((c["pub_date"] for c in calls_all),
+                    default=dt.date.today().isoformat())
+    fx, non_eq = {}, set()
+    try:
+        import importlib.util as ilu
+        import yaml
+        spec = ilu.spec_from_file_location(
+            "plan", os.path.join(ROOT, "scripts", "plan.py"))
+        pm = ilu.module_from_spec(spec)
+        spec.loader.exec_module(pm)
+        fx = {"USD": pm.rate_for("USD")}
+        with open(os.path.join(ROOT, "config.yaml")) as f:
+            non_eq = {t.upper() for t in
+                      yaml.safe_load(f)["costs"].get("non_equity_etfs", [])}
+    except Exception:  # noqa: BLE001
+        pass
+    cache: dict = {}
+
+    def bench(sym, start):
+        k = (sym, start)
+        if k not in cache:
+            cache[k] = yahoo_bench_return(sym, start)
+        return cache[k]
+    d = diagnose_core(positions, _load_lots([p["ticker"] for p in positions]),
+                      published, first_run, bench, fx=fx, non_equity=non_eq)
+    d["available"] = True
+    if print_out:
+        print("=" * 70)
+        print("WHY IS MY PORTFOLIO AT A LOSS?")
+        print("=" * 70)
+        print(diagnose_text(d))
+        print("=" * 70)
+    return d
+
+
 # ------------------------------------------------------------------ report
 def report() -> None:
     positions = load_portfolio()
@@ -269,10 +554,15 @@ def report() -> None:
 
     ft = follow_through(positions, calls)
     et = entry_timing(calls)
+    try:
+        dg = diagnose(print_out=False)
+    except Exception as e:  # noqa: BLE001
+        dg = {"available": False, "reason": str(e)[:120]}
     result = {
         "as_of": dt.date.today().isoformat(),
         "follow_through": ft,
         "entry_timing": et,
+        "diagnose": dg,
     }
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, "attribution.json"), "w") as f:
@@ -344,4 +634,7 @@ def report() -> None:
 
 
 if __name__ == "__main__":
-    report() if (len(sys.argv) < 2 or sys.argv[1] == "report") else report()
+    if len(sys.argv) > 1 and sys.argv[1] == "diagnose":
+        diagnose()
+    else:
+        report()

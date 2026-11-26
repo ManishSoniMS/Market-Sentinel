@@ -226,6 +226,11 @@ cat > ~/run_sentinel_poll.sh <<'EOF'
 proot-distro login ubuntu -- bash -lc "cd ~/market-sentinel && python3 scripts/portfolio.py poll"
 EOF
 
+cat > ~/run_sentinel_listen.sh <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+proot-distro login ubuntu -- bash -lc "cd ~/market-sentinel && python3 scripts/portfolio.py listen"
+EOF
+
 chmod +x ~/run_sentinel_*.sh
 crontab -e
 ```
@@ -238,7 +243,33 @@ Add this (the phone's clock is already IST):
 30 18 * * 1-5 ~/run_sentinel_us.sh
 0  9  * * 0   ~/run_sentinel_weekly.sh
 */15 7-23 * * * ~/run_sentinel_poll.sh
+0  7  * * *   ~/run_sentinel_listen.sh
 ```
+
+The `listen` line is optional: it makes [Sentinel Terminal](terminal.md)
+commands answer in seconds instead of waiting for the next 15-minute poll.
+`listen` runs only inside `terminal.listen_hours` (07:00 to 23:30 IST) and
+then exits, so the cron line restarts it each morning. A lock file keeps it
+and `poll` from reading Telegram at the same time (the poll line stays; it
+skips while the listener holds the lock). Run it on the **phone only**: the
+bot token is shared, and two devices polling the same bot lose messages.
+
+To also start it after a phone reboot, install the **Termux:Boot** app, open
+it once, and create the boot script:
+
+```bash
+mkdir -p ~/.termux/boot
+cp ~/run_sentinel_listen.sh ~/.termux/boot/sentinel-listen.sh
+chmod +x ~/.termux/boot/sentinel-listen.sh
+```
+
+A second `listen` (cron and boot both firing) exits at once with "another
+update consumer holds the lock", which is the intended behaviour.
+
+`/gp` sends a chart image when matplotlib is available. In proot Ubuntu:
+`apt install python3-matplotlib` (it is deliberately not in
+`requirements.txt`, which keeps the install small). Without it `/gp` replies
+with the averages and levels as text.
 
 **Both US lines are correct and intentional.** Only one runs per day. India
 has no daylight saving and the US does, so the US open moves between 19:00

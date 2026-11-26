@@ -837,7 +837,9 @@ def lifecycle_reads_the_screener_real_output_keys():
     """Guard the contract itself: if screener.py renames its sections, this
     fails here rather than in a month of thin US research."""
     src = open(os.path.join(SCRIPTS, "screener.py"), encoding="utf-8").read()
-    true('"india": screen(' in src and '"us": screen(' in src,
+    true('shortlist[m] = screen(' in src
+         and '("india", "universe_india"' in src
+         and '("us", "universe_us"' in src,
          "screener must still write the india/us sections this expects")
     lc = load("lifecycle")
     # whatever the section is called, a nested ticker must be found
@@ -2067,6 +2069,7 @@ def help_registry_covers_every_handled_command():
     import inspect, re as _re
     pf = load("portfolio")
     handled = set(_re.findall(r'"/([a-z_]+)"', inspect.getsource(pf.handle)))
+    handled |= set(pf._terminal().COMMANDS)      # routed to terminal.py
     names = pf.command_names()
     eq(sorted(handled - names), [], "handled but missing from the registry")
     eq(sorted(names - handled), [], "in the registry but never handled")
@@ -2980,6 +2983,2074 @@ def prompts_state_the_l6_override_and_no_chase_rule():
          "the weekly review must judge L6 against post_earnings results")
     true("Do NOT re-add a blanket wait" in weekly)
 
+
+
+# =====================================================================
+#  Task 08 - real capital, "you decide" mode, loss diagnosis
+# =====================================================================
+_CAP_CFG = {"min_ticket_inr": 3000, "max_alloc_pct_per_trade": 10,
+            "max_alloc_pct_per_invest": 15, "costs": {"assumed_ticket_inr": 3000}}
+
+
+@test
+def capital_uses_config_when_set():
+    p = load("plan")
+    c = p.compute_capital({"investable_inr": 150000, "source": "auto"},
+                          23969, 40000)
+    eq(c["capital_inr"], 150000)
+    eq(c["source"], "config")
+    eq(c["invested_inr"], 23969)
+    eq(c["cash_inr"], 40000)
+    eq(c["unallocated_inr"], 86031, "capital - invested - cash")
+
+
+@test
+def capital_falls_back_to_wallet_plus_portfolio_then_portfolio():
+    p = load("plan")
+    w = p.compute_capital({"investable_inr": 0, "source": "auto"}, 24000, 11000)
+    eq((w["capital_inr"], w["source"]), (35000, "wallet"))
+    o = p.compute_capital({"investable_inr": 0, "source": "auto"}, 24000, None)
+    eq((o["capital_inr"], o["source"]), (24000, "portfolio"))
+    n = p.compute_capital({"investable_inr": 0, "source": "auto"}, None, None,
+                          fallback=25000)
+    eq((n["capital_inr"], n["source"]), (25000, "fallback"))
+    # a forced source with no data falls through instead of returning zero
+    f = p.compute_capital({"investable_inr": 0, "source": "config"}, 24000,
+                          None)
+    eq(f["source"], "portfolio")
+    pf = p.compute_capital({"investable_inr": 150000, "source": "portfolio"},
+                           24000, 5000)
+    eq((pf["capital_inr"], pf["source"]), (24000, "portfolio"),
+       "portfolio forced means the old behaviour")
+
+
+@test
+def capital_reserve_pct_is_excluded():
+    p = load("plan")
+    c = p.compute_capital({"investable_inr": 100000, "reserve_pct": 10},
+                          20000, None)
+    eq(c["capital_inr"], 90000)
+    eq(c["unallocated_inr"], 70000)
+
+
+@test
+def every_capital_consumer_uses_effective_capital():
+    """Grep-style: the old portfolio-value-as-capital expressions are gone,
+    so two parts of one report cannot disagree about the owner's money."""
+    def src(name):
+        return open(os.path.join(SCRIPTS, name)).read()
+    ipo, intl, costs, plan_, risk, tg = (src(n) for n in (
+        "ipo.py", "intl.py", "costs.py", "plan.py", "risk.py",
+        "send_telegram.py"))
+    for name, text in (("ipo.py", ipo), ("intl.py", intl)):
+        true("effective_capital" in text, f"{name} must call it")
+        true("market_value_total" not in text,
+             f"{name} still reads portfolio value as capital")
+        true("portfolio_value()" not in text, f"{name}: old helper still used")
+    true("effective_capital" in costs and "effective_capital" in risk
+         and "effective_capital" in plan_, "costs/risk/plan must use it")
+    true('C["assumed_ticket_inr"]' not in costs,
+         "costs.py must size tickets from capital, not the fixed figure")
+    true('C.get("assumed_ticket_inr", 3000)' not in plan_,
+         "plan.py deployment must use the sized ticket")
+    true("fmt_capital_line" in tg, "reports must print the capital header")
+    for name in ("analyst_prompt_daily.md", "analyst_prompt_us.md"):
+        true("out/capital.json" in src(name), f"{name} must name the source")
+
+
+@test
+def ticket_size_follows_capital_and_alloc():
+    p = load("plan")
+    eq(p.ticket_for(150000, 10, "trade", _CAP_CFG)["ticket_inr"], 15000)
+    eq(p.ticket_for(24000, 10, "trade", _CAP_CFG)["ticket_inr"], 3000,
+       "small capital: the floor wins over the 10% cap")
+    eq(p.ticket_for(150000, 5, "trade", _CAP_CFG)["ticket_inr"], 7500)
+    t = p.ticket_for(150000, 20, "trade", _CAP_CFG)
+    eq(t["ticket_inr"], 15000, "capped at max_alloc_pct_per_trade")
+    eq(t["full_inr"], 30000)
+    true(t["capped"], "the cap must be reported, not silent")
+    inv = p.ticket_for(150000, 15, "invest", _CAP_CFG)
+    eq(inv["ticket_inr"], 22500, "invest uses the invest cap")
+
+
+@test
+def bigger_ticket_lowers_cost_pct():
+    c = load("costs")
+    small = c.net_numbers("trade", "INR", 101.0, 108.0, 96.0, 3000, False,
+                          "X.NS", 21)
+    big = c.net_numbers("trade", "INR", 101.0, 108.0, 96.0, 15000, False,
+                        "X.NS", 21)
+    true(big["roundtrip_cost_pct"] < small["roundtrip_cost_pct"],
+         "cost % must fall with ticket size")
+    true(big["net_target_pct"] > small["net_target_pct"],
+         "the same idea nets more at the bigger ticket")
+
+
+class _EarnStub:
+    DEFAULTS = {}
+
+    @staticmethod
+    def load():
+        return {}
+
+
+def _run_enrich(tmp, ideas, capital_cfg=None, mode="advise", open_n=0,
+                max_near=3, regime=None, dossiers=None):
+    """costs.enrich on a throwaway report: module paths and config are
+    pointed at a temp dir, so no real data file is read or written."""
+    import json as _j
+    c = load("costs")
+    p = load("plan")
+    p.OUT = tmp
+    p.PDB = os.path.join(tmp, "none.db")
+    p.CFG["capital"] = capital_cfg or {"investable_inr": 150000,
+                                       "source": "auto", "reserve_pct": 0}
+    c._PLAN = p
+    c.OUT = tmp
+    c._earnings_mod = lambda: _EarnStub
+    c._value_dossiers = lambda: (dossiers or {})
+    c._open_value_inr = lambda: 0.0
+    mc = os.path.join(tmp, "market_context.json")
+    if regime:
+        import json as _j2
+        _j2.dump({"regimes": {"india": {"state": regime},
+                              "us": {"state": regime}}}, open(mc, "w"))
+    elif os.path.exists(mc):
+        os.remove(mc)
+    c.DECISION_MODE, c.MAX_NEAR_MISSES = mode, max_near
+    c.GOV_MODE = "advise"
+    c.MAX_OPEN = 10
+    if open_n:
+        _j.dump([{"ticker": f"O{k}"} for k in range(open_n)],
+                open(os.path.join(tmp, "open_calls.json"), "w"))
+    elif os.path.exists(os.path.join(tmp, "open_calls.json")):
+        os.remove(os.path.join(tmp, "open_calls.json"))
+    _j.dump({"date": "2026-11-26", "ideas": ideas},
+            open(os.path.join(tmp, "report.json"), "w"))
+    saved = list(sys.argv)
+    sys.argv = ["costs", "enrich"]
+    try:
+        c.save_funnel = lambda f: None
+        c.enrich()
+    finally:
+        sys.argv = saved
+    return _j.load(open(os.path.join(tmp, "report.json")))
+
+
+def _good(**kw):
+    base = dict(current_price=103.0, entry_zone=[100.0, 101.0],
+                stop_loss=95.0, target_1=112.0, min_amount_inr=0,
+                alloc_pct=8, horizon="3 weeks", atr_pct=3.0)
+    base.update(kw)
+    return _idea(**base)
+
+
+@test
+def owner_choice_limits_flag_not_drop():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = _run_enrich(tmp, [_good(ticker="A.NS", alloc_pct=20),
+                                _good(ticker="B.NS", alloc_pct=5)],
+                          open_n=10)
+        names = [i["ticker"] for i in rep["ideas"]]
+        eq(sorted(names), ["A.NS", "B.NS"],
+           f"limits must flag, never hide: {rep.get('cost_filtered_out')}")
+        a = next(i for i in rep["ideas"] if i["ticker"] == "A.NS")
+        true("alloc_flag" in a and "30,000" in a["alloc_flag"]
+             and "15,000" in a["alloc_flag"],
+             "show the full-size and the capped figure")
+        true(all(i.get("governor_flag") for i in rep["ideas"]),
+             "a full book flags every idea, it does not drop any")
+
+
+@test
+def quality_failure_goes_to_your_call_section():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        wide = _good(ticker="W.NS", stop_loss=92.0, target_1=114.0,
+                     current_price=104.0, atr_pct=4.0)  # 8.9% stop > 8% cap
+        rep = _run_enrich(tmp, [wide])
+        eq(rep["ideas"], [], "a quality failure is never endorsed")
+        nms = rep["near_misses"]
+        eq(len(nms), 1)
+        eq(nms[0]["failed_gate"], "stop_cap")
+        rule = nms[0]["failed_rule"]
+        true("%" in rule and "> cap 8%" in rule, rule)
+        true(nms[0].get("idea", {}).get("ticker") == "W.NS",
+             "the full idea rides along for /card")
+
+
+@test
+def near_miss_never_includes_hard_invariant_breaks():
+    import tempfile
+    c = load("costs")
+    eq(c.hard_invariant_break({"ticker": "TQQQ", "currency": "USD"}, 50.0),
+       "leveraged or inverse product")
+    true(c.hard_invariant_break({"ticker": "X.NS", "name": "Nifty 3x Bull"},
+                                400.0))
+    true(c.hard_invariant_break({"ticker": "PENNY.NS", "currency": "INR"},
+                                30.0).startswith("penny"))
+    true(c.hard_invariant_break({"ticker": "CHEAP", "currency": "USD"},
+                                3.0).startswith("penny"))
+    true(c.hard_invariant_break({"ticker": "NIFTY26NOVFUT"}, 500.0))
+    true(c.hard_invariant_break(
+        {"ticker": "Z.NS", "risks": "SEBI order against the promoter"},
+        300.0, flag_text=""))
+    eq(c.hard_invariant_break({"ticker": "OK.NS", "currency": "INR"}, 300.0,
+                              flag_text=""), "")
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = [_good(ticker="PENNY.NS", entry_zone=[29.0, 30.0],
+                     stop_loss=26.0, target_1=36.0, current_price=33.0,
+                     atr_pct=6.0),
+               _good(ticker="TQQQ", currency="USD", entry_zone=[49.0, 50.0],
+                     stop_loss=43.0, target_1=60.0, current_price=53.0,
+                     atr_pct=6.0)]
+        rep = _run_enrich(tmp, bad)
+        eq(rep["near_misses"], [], "forbidden instruments are not 'your call'")
+
+
+@test
+def near_misses_are_tracked_with_tier():
+    import sqlite3
+    import tempfile
+    t = load("tracker")
+    with tempfile.TemporaryDirectory() as tmp:
+        # an old database: no tier column, one published row
+        old = os.path.join(tmp, "old.db")
+        conn = sqlite3.connect(old)
+        conn.executescript("""CREATE TABLE calls (id INTEGER PRIMARY KEY
+          AUTOINCREMENT, pub_date TEXT, section TEXT, ticker TEXT, name TEXT,
+          action TEXT, currency TEXT, entry_lo REAL, entry_hi REAL,
+          stop_loss REAL, target_1 REAL, target_2 REAL, validity_days INTEGER,
+          alloc_pct REAL, risk_tier TEXT, conviction TEXT,
+          status TEXT DEFAULT 'PENDING', trigger_date TEXT, entry_fill REAL,
+          close_date TEXT, close_price REAL, pct_return REAL, r_multiple REAL,
+          last_price REAL, updated TEXT);
+          INSERT INTO calls (pub_date, section, ticker, status)
+          VALUES ('2026-07-06','trade','OLD.NS','WON');""")
+        conn.commit()
+        conn.close()
+        t.DB = old
+        c2 = t.db()
+        eq(c2.execute("SELECT tier FROM calls").fetchone()[0], "published",
+           "the migration leaves old rows published")
+        # log a report with one near-miss
+        nm = {"ticker": "NM.NS", "failed_gate": "net_rr",
+              "failed_rule": "net R:R 1.05 < 1.2",
+              "idea": _good(ticker="NM.NS", name="NM", section="trade")}
+        import json as _j
+        t.OUT = tmp
+        _j.dump({"date": "2026-11-26", "ideas": [], "near_misses": [nm]},
+                open(os.path.join(tmp, "report.json"), "w"))
+        saved = list(sys.argv)
+        sys.argv = ["tracker", "log"]
+        try:
+            t.log_report()
+        finally:
+            sys.argv = saved
+        row = t.db().execute(
+            "SELECT tier, tracked FROM calls WHERE ticker='NM.NS'").fetchone()
+        eq((row[0], row[1]), ("near_miss", 0),
+           "paper call: own tier, never in the model book")
+        sc = load("scorecard")
+        pub = [{"status": "WON", "close_date": "d", "r_multiple": 1.0}] * 3
+        nmr = [{"status": "WON", "close_date": "d", "r_multiple": 2.0}] * 5
+        v = sc.compare_near_misses(pub, nmr)
+        true("too small" in v["verdict"] and not v["gate_may_be_too_strict"],
+             "5 near-misses cannot condemn a gate")
+        v = sc.compare_near_misses(pub, nmr * 5)
+        true(v["gate_may_be_too_strict"], "25 closed near-misses that beat "
+             "published ideas must be called out")
+
+
+@test
+def strict_mode_hides_near_misses():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        wide = _good(ticker="W.NS", stop_loss=92.0, target_1=114.0,
+                     current_price=104.0, atr_pct=4.0)
+        rep = _run_enrich(tmp, [wide], mode="strict")
+        eq(rep["near_misses"], [])
+        eq(rep["ideas"], [])
+        rep = _run_enrich(tmp, [wide, dict(wide, ticker="V.NS"),
+                                dict(wide, ticker="U.NS")], mode="advise",
+                          max_near=2)
+        eq(len(rep["near_misses"]), 2, "capped at max_near_misses")
+
+
+@test
+def keep_it_baseline_is_computed_and_taxed():
+    p = load("plan")
+    k = p.keep_it_baseline(15000, 21, 6.5, 31.2)
+    close(k["gross_inr"], 15000 * 0.065 * 21 / 365, 0.01)
+    close(k["after_tax_inr"], k["gross_inr"] * (1 - 0.312), 0.01)
+    true(k["after_tax_inr"] < k["gross_inr"], "interest is taxed at the slab")
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = _run_enrich(tmp, [_good(ticker="A.NS")])
+        ki = rep["ideas"][0]["keep_it"]
+        eq(ki["amount_inr"], rep["ideas"][0]["ticket_inr"])
+        true(ki["after_tax_inr"] > 0)
+
+
+_FAKE_POS = [
+    {"ticker": "AAA.NS", "invested": 10000.0, "market_value": 8800.0,
+     "currency": "INR", "first_buy": "2026-01-12", "purpose": "invest"},
+    {"ticker": "BBB.NS", "invested": 5000.0, "market_value": 5200.0,
+     "currency": "INR", "first_buy": "2026-11-01", "purpose": "trade"},
+    {"ticker": "CCC", "invested": 100.0, "market_value": 90.0,
+     "currency": "USD", "first_buy": "2026-09-01", "purpose": "invest"},
+]
+
+
+@test
+def diagnose_splits_add_up_to_total_pnl():
+    a = load("attribution")
+    rets = {"2026-01-12": -9.7, "2026-11-01": 2.3, "2026-09-01": 4.1}
+    calls = [{"ticker": "BBB.NS", "pub_date": "2026-07-06"}]
+    d = a.diagnose_core(_FAKE_POS, {}, calls, "2026-07-06",
+                        lambda sym, start: rets[start], fx={"USD": 89.0})
+    close(d["total_pnl_inr"], -1200 + 200 + (-10 * 89), 0.01)
+    close(d["market_part_inr"] + d["picks_part_inr"], d["total_pnl_inr"],
+          0.005, "market + picks must equal the total")
+    close(sum(r["pnl_inr"] for r in d["rows"]), d["total_pnl_inr"], 0.005)
+    for r in d["rows"]:
+        close(r["market_part_inr"] + r["stock_part_inr"], r["pnl_inr"], 0.005)
+    by = {r["ticker"]: r for r in d["rows"]}
+    eq(by["AAA.NS"]["before_system"], True)
+    eq(by["BBB.NS"]["before_system"], False)
+    eq(by["BBB.NS"]["source"], "system call")
+    eq(by["AAA.NS"]["source"], "own pick")
+    eq(d["biggest_drag"]["ticker"], "AAA.NS")
+    # a missing benchmark leaves the split exact (market part counts as 0)
+    d2 = a.diagnose_core(_FAKE_POS, {}, calls, "2026-07-06",
+                         lambda sym, start: None, fx={"USD": 89.0})
+    close(d2["market_part_inr"] + d2["picks_part_inr"], d2["total_pnl_inr"],
+          0.005)
+    true(d2["any_benchmark_missing"])
+    lines = a.diagnose_summary(d)
+    eq(len(lines), 3)
+    true(lines[0].startswith("Of your"), lines[0])
+
+
+@test
+def diagnose_uses_same_window_benchmark():
+    import datetime as _d
+    a = load("attribution")
+    bought = (_d.date.today() - _d.timedelta(days=30)).isoformat()
+    pos = [{"ticker": "NEW.NS", "invested": 1000.0, "market_value": 1000.0,
+            "currency": "INR", "first_buy": bought, "purpose": "trade"}]
+    seen = []
+
+    def bench(sym, start):
+        seen.append((sym, start))
+        return 1.0
+    a.diagnose_core(pos, {}, [], "2026-07-06", bench)
+    true(seen and all(s == ("^NSEI", bought) for s in seen),
+         f"the window must start at the buy date, got {seen}")
+    # and the window maths: a series that fell early and flat since
+    series = [("2026-07-06", 100.0), ("2026-09-01", 80.0),
+              ("2026-10-27", 80.0), ("2026-11-26", 84.0)]
+    close(a.window_return(series, "2026-07-06"), -16.0, 0.01)
+    close(a.window_return(series, "2026-10-27"), 5.0, 0.01,
+          "30 days ago -> now, not since July")
+    eq(a.window_return(series, "2026-11-26"), None)
+    # per-lot windows: two lots, two start dates
+    seen.clear()
+    pos2 = [dict(pos[0], first_buy="2026-01-01")]
+    lots = {"NEW.NS": [{"date": "2026-01-01", "qty": 5, "price": 100.0},
+                       {"date": bought, "qty": 5, "price": 100.0}]}
+    a.diagnose_core(pos2, lots, [], "2026-07-06", bench)
+    true(("^NSEI", bought) in seen and ("^NSEI", "2026-01-01") in seen)
+
+
+@test
+def config_capital_keys_are_sane():
+    import yaml
+    cfg = yaml.safe_load(open(os.path.join(ROOT, "config.yaml")))
+    cap = cfg["capital"]
+    true(isinstance(cap["investable_inr"], (int, float))
+         and cap["investable_inr"] >= 0, "investable_inr must be >= 0")
+    true(cap["source"] in ("auto", "config", "wallet", "portfolio"),
+         "capital.source must be auto|config|wallet|portfolio")
+    true(0 <= cap["reserve_pct"] < 50, "reserve_pct outside [0, 50)")
+    true(cfg["decision_mode"] in ("advise", "strict"))
+    true(isinstance(cfg["max_near_misses"], int)
+         and 0 <= cfg["max_near_misses"] <= 10)
+    true(0 < cfg["costs"]["liquid_fund_rate_pct"] < 15,
+         "liquid_fund_rate_pct outside (0, 15)")
+    eq(cfg["ruleset_version"], "v2.7", "ticket sizing changed selection")
+    eq(cap["investable_inr"], 0,
+       "the owner sets investable_inr; the repo ships it unset")
+
+
+@test
+def indian_rupee_grouping_and_capital_header():
+    t = load("send_telegram")
+    eq(t.inr(150000), "\u20b91,50,000")
+    eq(t.inr(23969), "\u20b923,969")
+    eq(t.inr(12345678), "\u20b91,23,45,678")
+    eq(t.inr(-1950), "-\u20b91,950")
+    cfgd = {"capital": {"capital_inr": 150000, "source": "config",
+                        "invested_inr": 23969, "cash_inr": 40000,
+                        "unallocated_inr": 86031}}
+    line = t.fmt_capital_line(cfgd)
+    eq(len(line), 1, "a configured capital needs no warning")
+    true("Planning capital \u20b91,50,000 (from config)" in line[0], line[0])
+    true("unallocated \u20b986,031" in line[0], line[0])
+    nag = t.fmt_capital_line({"capital": {"capital_inr": 23969,
+                                          "source": "portfolio",
+                                          "invested_inr": 23969,
+                                          "cash_inr": None,
+                                          "unallocated_inr": 0}})
+    true(len(nag) == 2 and "capital.investable_inr" in nag[1], str(nag))
+
+
+@test
+def card_command_marks_near_misses_not_endorsed():
+    p = load("portfolio")
+    nm = {"ticker": "NM.NS", "failed_rule": "net R:R 1.05 < 1.2",
+          "idea": _good(ticker="NM.NS")}
+    rep = {"ideas": [_good(ticker="PUB.NS")], "near_misses": [nm]}
+    idea, got = p.card_for("pub", [rep])
+    eq(idea["ticker"], "PUB.NS")
+    eq(got, None)
+    idea, got = p.card_for("NM.NS", [rep])
+    eq(got["failed_rule"], "net R:R 1.05 < 1.2")
+    eq(p.card_for("ZZZ", [rep]), (None, None))
+    names = p.command_names()
+    true("card" in names and "diagnose" in names, "register both commands")
+
+
+
+# =====================================================================
+#  Task 09 - recoveries, scoped lessons, value investing
+# =====================================================================
+def _screener():
+    return load("screener")
+
+
+def _px(values):
+    import pandas as pd
+    return pd.Series(values, index=pd.date_range("2026-01-01",
+                                                 periods=len(values),
+                                                 freq="B"))
+
+
+@test
+def regime_recovery_fires_on_breadth_cross():
+    import numpy as np
+    import pandas as pd
+    sc = _screener()
+    idx = _px(list(np.linspace(150, 100, 110)) + [100] * 10)   # below falling 50DMA
+    flat = pd.Series([20.0] * 40)
+    eq(sc.classify_regime(idx, "NIFTY", flat, {})["state"], "BEARISH")
+    crossed = pd.Series([30.0] * 30 + [40, 45, 48, 52, 55, 58, 60, 60, 60, 60])
+    r = sc.classify_regime(idx, "NIFTY", crossed, {})
+    eq(r["state"], "RECOVERY")
+    true(any("breadth crossed above 50%" in t for t in r["recovery_triggers"]),
+         str(r["recovery_triggers"]))
+    eq(r["breadth_pct"], 60.0, "the breadth figure is recorded")
+    # above 50% for a long time is NOT a fresh cross
+    stale = pd.Series([60.0] * 40)
+    eq(sc.classify_regime(idx, "NIFTY", stale, {})["state"], "BEARISH")
+    # the 10-session return trigger
+    jump = _px(list(np.linspace(150, 100, 110)) + [100, 100, 100, 100, 100,
+                                                    100, 100, 100, 100, 108])
+    r = sc.classify_regime(jump, "NIFTY", flat, {})
+    eq(r["state"], "RECOVERY")
+    true(any("10-session return" in t for t in r["recovery_triggers"]),
+         str(r["recovery_triggers"]))
+
+
+@test
+def regime_recovery_fires_above_falling_50dma():
+    import numpy as np
+    import pandas as pd
+    sc = _screener()
+    c = _px(list(np.linspace(220, 100, 110)) + list(np.linspace(100, 120, 10)))
+    r = sc.classify_regime(c, "NIFTY", pd.Series([20.0] * 40),
+                           {"recovery_10d_return_pct": 99})
+    eq(r["state"], "RECOVERY", "above the 20DMA and 50DMA, 50DMA still falling")
+    true("50DMA still falls" in r["recovery_triggers"][0])
+    # a market above a RISING 50DMA stays BULLISH, not RECOVERY
+    up = _px(list(np.linspace(100, 150, 120)))
+    eq(sc.classify_regime(up, "NIFTY", None, {})["state"], "BULLISH")
+
+
+@test
+def regime_bearish_stays_bearish_without_any_trigger():
+    import numpy as np
+    import pandas as pd
+    sc = _screener()
+    c = _px(list(np.linspace(150, 100, 120)))
+    r = sc.classify_regime(c, "NIFTY", pd.Series([20.0] * 40), {})
+    eq(r["state"], "BEARISH")
+    eq(r["recovery_triggers"], [])
+    # missing breadth never invents a recovery
+    eq(sc.classify_regime(c, "NIFTY", None, {})["state"], "BEARISH")
+
+
+@test
+def breadth_is_share_of_universe_above_its_own_50dma():
+    import numpy as np
+    sc = _screener()
+    n = 120
+    up = _px(list(np.linspace(100, 160, n)))
+    down = _px(list(np.linspace(160, 100, n)))
+    flags = {"A": sc.above50_flags(up), "B": sc.above50_flags(up),
+             "C": sc.above50_flags(down), "D": sc.above50_flags(down)}
+    b = sc.breadth_series(flags, min_names=1)
+    close(float(b.iloc[-1]), 50.0, 0.01, "2 of 4 names above their own 50DMA")
+    flags["E"] = sc.above50_flags(up)
+    flags["F"] = sc.above50_flags(up)
+    b = sc.breadth_series(flags, min_names=1)
+    close(float(b.iloc[-1]), 4 / 6 * 100, 0.01)
+    only = sc.breadth_series({"A": flags["A"]}, min_names=5)
+    eq(len(only), 0, "too few names to publish a breadth figure")
+
+
+@test
+def patient_entry_threshold_follows_regime_state():
+    c = load("costs")
+    eq(c.patient_entry_x("RECOVERY"), 0.25)
+    eq(c.patient_entry_x("BULLISH"), 0.25)
+    eq(c.patient_entry_x("BEARISH"), 0.5)
+    eq(c.patient_entry_x("NEUTRAL"), 0.5)
+    eq(c.patient_entry_x("MADE_UP"), c.GEO.get("patient_entry_x_atr", 0.5),
+       "an unknown state falls back to geometry.patient_entry_x_atr")
+    eq(c.patient_entry_x(None), c.GEO.get("patient_entry_x_atr", 0.5))
+    # zone top 0.3 ATR below price: fine when rising, rejected when falling
+    idea = _idea(current_price=100.0)
+    entry = 100.0 * (1 - 0.3 * 2.0 / 100)
+    eq(c.patient_entry_verdict(idea, entry, 2.0, "RECOVERY"), "")
+    true(c.patient_entry_verdict(idea, entry, 2.0, "BEARISH"))
+    # the message states the figure actually applied
+    true("0.5x ATR" in c.patient_entry_verdict(idea, entry, 2.0, "BEARISH"))
+
+
+@test
+def calls_record_regime_state():
+    import json as _j
+    import sqlite3
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = _run_enrich(tmp, [_good(ticker="A.NS", alloc_pct=10)],
+                          regime="RECOVERY")
+        i = rep["ideas"][0]
+        eq(i["regime_state"], "RECOVERY")
+        close(i["alloc_pct"], 7.5, 0.01, "RECOVERY swing long is x0.75 size")
+        true("RECOVERY" in i.get("alloc_note", ""))
+        t = load("tracker")
+        t.DB = os.path.join(tmp, "calls.db")
+        t.OUT = tmp
+        saved = list(sys.argv)
+        sys.argv = ["tracker", "log"]
+        try:
+            t.log_report()
+        finally:
+            sys.argv = saved
+        row = t.db().execute("SELECT regime_state FROM calls "
+                             "WHERE ticker='A.NS'").fetchone()
+        eq(row[0], "RECOVERY", "the call row carries the state it was "
+           "published into")
+        # an old database gains the column and keeps its rows
+        old = os.path.join(tmp, "old.db")
+        conn = sqlite3.connect(old)
+        conn.executescript("CREATE TABLE calls (id INTEGER PRIMARY KEY "
+                           "AUTOINCREMENT, pub_date TEXT, ticker TEXT);"
+                           "INSERT INTO calls (pub_date, ticker) "
+                           "VALUES ('2026-07-06','OLD.NS');")
+        conn.commit()
+        conn.close()
+        t.DB = old
+        cols = [r[1] for r in t.db().execute("PRAGMA table_info(calls)")]
+        true("regime_state" in cols and "tier" in cols)
+    a = load("attribution")
+    true("by_regime_state" in open(os.path.join(SCRIPTS, "attribution.py"))
+         .read(), "day-one red must be reported by regime state")
+
+
+_LESSONS = """# Market Sentinel lessons
+L10 [2026-09-12, 4 cases, BEARISH]: momentum chases failed.
+L7 [2026-11-13, 25 cases, BEARISH/NEUTRAL]: exit at T1.
+L1 [2026-11-13, 35 cases]: need a named catalyst.
+C2 [2026-10-11, candidate, 1 case, RECOVERY]: a candidate.
+not a lesson line
+"""
+
+
+@test
+def lesson_scope_parser_reads_states_and_dates():
+    import datetime as _d
+    L = load("lessons")
+    ls = {l["id"]: l for l in L.parse_lessons(_LESSONS)}
+    eq(sorted(ls), ["C2", "L1", "L10", "L7"])
+    eq(ls["L10"]["states"], ["BEARISH"])
+    eq(ls["L10"]["date"], "2026-09-12")
+    eq(ls["L10"]["cases"], 4)
+    eq(ls["L7"]["states"], ["BEARISH", "NEUTRAL"])
+    eq(ls["L1"]["states"], [])
+    eq(ls["L1"]["scoped"], False)
+    eq(ls["C2"]["candidate"], True)
+    eq(ls["C2"]["cases"], 1)
+    true(L.applies_in(ls["L10"], "BEARISH"))
+    true(not L.applies_in(ls["L10"], "RECOVERY"), "scoped to BEARISH only")
+    true(L.applies_in(ls["L1"], "BULLISH"), "unscoped applies everywhere")
+    res = L.check(list(ls.values()), today=_d.date(2026, 11, 26))
+    eq(res["stale"], ["L10"], "75 days old with no re-confirmation")
+    eq(sorted(res["unscoped"]), ["L1"])
+    eq(res["ok"], False)
+
+
+@advisory
+def lessons_are_dated_scoped_and_fresh():
+    L = load("lessons")
+    if not os.path.exists(L.PATH):
+        return
+    res = L.check(L.parse_lessons(open(L.PATH).read()))
+    probs = []
+    if res["stale"]:
+        probs.append(f"stale (>8 weeks, not re-confirmed): "
+                     f"{', '.join(res['stale'])}")
+    if res["unscoped"]:
+        probs.append(f"no regime state (applies everywhere): "
+                     f"{', '.join(res['unscoped'])}")
+    if res["undated"]:
+        probs.append(f"undated: {', '.join(res['undated'])}")
+    true(not probs, "data/lessons.md: " + "; ".join(probs)
+         + " (the Sunday analyst owns this file)")
+
+
+def _vdoss(**kw):
+    d = {"ticker": "VAL.NS", "name": "Val Ltd", "sector": "Industrials",
+         "industry": "Specialty Industrial Machinery", "price": 150.0,
+         "durability": {"score": 78},
+         "past": {"net_income": [1e9, 2e9, 3e9], "loss_years": 0,
+                  "op_cash_flow": [1e9, 1.5e9, 2e9],
+                  "profit_jump_warning": False},
+         "present": {"roe_pct": 18.0, "debt_to_equity": 0.3, "pe": 15.0,
+                     "eps_ttm": 10.0, "pe_own_median_5y": 20.0,
+                     "vs_own_history": "cheap vs own history",
+                     "pct_from_52w_high": -20.0, "peg": 1.0,
+                     "sector_pe_median": 25.0}}
+    for k, v in kw.items():
+        sect, key = k.split("__", 1) if "__" in k else (None, k)
+        if sect:
+            d[sect][key] = v
+        else:
+            d[key] = v
+    return d
+
+
+@test
+def value_screen_applies_every_threshold():
+    V = load("value")
+    ok = V.screen_one(_vdoss(), 25.0)
+    eq(ok["failed"], [], f"the fixture must pass: {ok['failed']}")
+    eq(ok["passed"], True)
+    cases = {
+        "durability": _vdoss(durability={"score": 64}),
+        "roe": _vdoss(present__roe_pct=14.9),
+        "debt_equity": _vdoss(present__debt_to_equity=0.71),
+        "cash_flow": _vdoss(past__op_cash_flow=[1e9, -1e8, 2e9]),
+        "loss_making": _vdoss(past__net_income=[1e9, 2e9, -3e9]),
+        "profit_jump": _vdoss(past__profit_jump_warning=True),
+        "valuation_history": _vdoss(present__vs_own_history=
+                                    "expensive vs own history"),
+        "discount": _vdoss(present__pct_from_52w_high=-10.0,
+                           present__peg=1.5),
+        "no_eps": _vdoss(present__eps_ttm=None),
+        "upside": _vdoss(present__pe_own_median_5y=10.0),
+    }
+    for rule, d in cases.items():
+        r = V.screen_one(d, 25.0 if rule != "upside" else 10.0)
+        true(rule in r["failed"], f"{rule} not flagged: {r['failed']}")
+        eq(r["passed"], False)
+    true("no_dossier" in V.screen_one(None)["failed"])
+    # either discount route is enough
+    true("discount" not in V.screen_one(_vdoss(present__pct_from_52w_high=-5.0,
+                                               present__peg=0.9), 25.0)["failed"])
+    true("discount" not in V.screen_one(_vdoss(present__pct_from_52w_high=-16.0,
+                                               present__peg=None), 25.0)["failed"])
+    # every rule id is named for the report
+    for rule in V.RULES:
+        true(rule in V.RULE_LABELS, f"{rule} has no label")
+
+
+@test
+def value_screen_skips_de_for_banks():
+    V = load("value")
+    bank = _vdoss(industry="Banks - Regional", sector="Financial Services",
+                  present__debt_to_equity=9.0)
+    true("debt_equity" not in V.screen_one(bank, 25.0)["failed"],
+         "leverage is a bank's business")
+    nbfc = _vdoss(industry="Credit Services", sector="Financial Services",
+                  present__debt_to_equity=4.0)
+    true("debt_equity" not in V.screen_one(nbfc, 25.0)["failed"])
+    industrial = _vdoss(present__debt_to_equity=9.0)
+    true("debt_equity" in V.screen_one(industrial, 25.0)["failed"],
+         "the D/E test still applies to everyone else")
+    eq(V.is_lender(bank), True)
+    eq(V.is_lender(industrial), False)
+
+
+@test
+def value_fair_value_range_and_after_tax_upside():
+    V = load("value")
+    fv = V.fair_value(_vdoss(), 25.0, 150.0, 13.0)
+    eq((fv["low"], fv["high"], fv["mid"]), (200.0, 250.0, 225.0))
+    close(fv["upside_pct"], 50.0, 0.05)
+    close(fv["after_tax_upside_pct"], 43.5, 0.05, "50% x (1 - 13% LTCG)")
+    # sector median missing: the range collapses to the own-history figure
+    fv2 = V.fair_value(_vdoss(), None, 150.0, 13.0)
+    eq((fv2["low"], fv2["high"]), (200.0, 200.0))
+    eq(fv2["sector_missing"], True)
+    # a sector P/E below the own median swaps the ends, never inverts them
+    fv3 = V.fair_value(_vdoss(), 15.0, 150.0, 13.0)
+    eq((fv3["low"], fv3["high"]), (150.0, 200.0))
+    # no gain, no tax: a loss is not "after-tax" improved
+    fv4 = V.fair_value(_vdoss(), 25.0, 300.0, 13.0)
+    true(fv4["after_tax_upside_pct"] == fv4["upside_pct"] < 0)
+    eq(V.fair_value(_vdoss(present__eps_ttm=-1.0), 25.0, 150.0, 13.0), None)
+
+
+@test
+def value_tranches_sum_to_planned_amount():
+    V = load("value")
+    cfg = {"tranches": [0.4, 0.3, 0.3], "tranche_drops_pct": [0, 5, 10],
+           "tranche_days": 30}
+    p = V.build_plan(1640.0, 15000, cfg, 0)
+    eq([t["amount_inr"] for t in p["tranches"]], [6000, 4500, 4500])
+    eq([t["level"] for t in p["tranches"]], [1640.0, 1558.0, 1476.0])
+    eq([t["drop_pct"] for t in p["tranches"]], [0, 5, 10])
+    eq(p["tranche_days"], 30)
+    for planned in (10001, 7777, 3, 123457):
+        q = V.build_plan(100.0, planned, cfg, 0)
+        eq(sum(t["amount_inr"] for t in q["tranches"]), planned,
+           f"parts must add to exactly {planned}")
+    small = V.build_plan(100.0, 5000, cfg, 3000)
+    eq(sum(t["amount_inr"] for t in small["tranches"]), 5000)
+    true(all(t["amount_inr"] >= 3000 for t in small["tranches"])
+         or len(small["tranches"]) == 1,
+         "a tranche under the ticket floor is merged, not published")
+    eq([t["n"] for t in small["tranches"]],
+       list(range(1, len(small["tranches"]) + 1)))
+
+
+def _videa(**kw):
+    base = {"section": "value", "ticker": "VAL.NS", "name": "Val Ltd",
+            "thesis": "cheap", "why_cheap": "cyclical trough",
+            "trap_risk": "low", "trap_reason": "demand is temporary",
+            "moat": "scale", "management": "clean",
+            "thesis_break": "Exit if two consecutive quarters show "
+                            "revenue decline.", "alloc_pct": 10}
+    base.update(kw)
+    return base
+
+
+@test
+def value_gate_replaces_geometry_for_value_section():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = _run_enrich(tmp, [_videa()], dossiers={"VAL.NS": _vdoss()})
+        eq([i["ticker"] for i in rep["ideas"]], ["VAL.NS"],
+           f"a 1-3 year value idea must not be dropped by geometry: "
+           f"{rep.get('cost_filtered_out')}")
+        i = rep["ideas"][0]
+        eq(i["stop_loss"], None, "no swing stop on a value idea")
+        eq(i["horizon"], "1-3 years")
+        close(i["value"]["fair_mid"], 225.0, 0.01)
+        eq(sum(t["amount_inr"] for t in i["value"]["tranches"]),
+           i["value"]["planned_inr"])
+        eq(i["value"]["planned_inr"], 15000, "10% of Rs 1.5 lakh")
+        eq(i["tax_rate_applied_pct"], 13.0, "long-term equity tax")
+        # no thesis-break condition: dropped, and said so
+        rep = _run_enrich(tmp, [_videa(thesis_break="")],
+                          dossiers={"VAL.NS": _vdoss()})
+        eq(rep["ideas"], [])
+        true(any("thesis-break" in d for d in rep["cost_filtered_out"]),
+             str(rep["cost_filtered_out"]))
+        # low durability, expensive, thin upside, no dossier: all dropped
+        for bad in (_vdoss(durability={"score": 50}),
+                    _vdoss(present__vs_own_history="expensive vs own history"),
+                    _vdoss(present__pe_own_median_5y=11.0)):
+            rep = _run_enrich(tmp, [_videa()], dossiers={"VAL.NS": bad})
+            eq(rep["ideas"], [], "a value rule must drop it")
+        rep = _run_enrich(tmp, [_videa()], dossiers={})
+        eq(rep["ideas"], [])
+        # the analyst may adjust the range, but Python keeps the original
+        rep = _run_enrich(tmp, [_videa(fair_value_adjusted={
+            "low": 180, "high": 240, "reason": "FY27 guidance cut"})],
+            dossiers={"VAL.NS": _vdoss()})
+        v = rep["ideas"][0]["value"]
+        eq((v["fair_low"], v["fair_high"]), (180.0, 240.0))
+        eq((v["original_fair"]["low"], v["original_fair"]["high"]),
+           (200.0, 250.0))
+        eq(v["adjusted"], True)
+        # without a reason the adjustment is ignored
+        rep = _run_enrich(tmp, [_videa(fair_value_adjusted={
+            "low": 300, "high": 400, "reason": ""})],
+            dossiers={"VAL.NS": _vdoss()})
+        eq(rep["ideas"][0]["value"]["fair_low"], 200.0)
+        # at most max_value_ideas per run
+        ds = {f"V{n}.NS": _vdoss(ticker=f"V{n}.NS") for n in range(3)}
+        rep = _run_enrich(tmp, [_videa(ticker=f"V{n}.NS") for n in range(3)],
+                          dossiers=ds)
+        eq(len([i for i in rep["ideas"] if i["section"] == "value"]), 2)
+
+
+@test
+def value_gate_appears_in_the_funnel():
+    import tempfile
+    c = load("costs")
+    true("value" in c.GATE_LABELS, "GATE_LABELS needs the key")
+    eq(c.gate_of("X.NS (value: durability 50 < 65)"), "value")
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = _run_enrich(tmp, [_videa(thesis_break="")],
+                          dossiers={"VAL.NS": _vdoss()})
+        eq(rep["funnel"]["dropped_by_gate"].get("value"), 1)
+        eq(len(rep["near_misses"]), 1, "a failed value idea is a near-miss")
+        eq(rep["near_misses"][0]["failed_gate"], "value")
+
+
+@test
+def value_ideas_not_blocked_by_bearish_regime():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = _run_enrich(tmp, [_videa()], dossiers={"VAL.NS": _vdoss()},
+                          regime="BEARISH")
+        eq([i["ticker"] for i in rep["ideas"]], ["VAL.NS"],
+           "buying when others are fearful is the point")
+        eq(rep["ideas"][0]["regime_state"], "BEARISH")
+    c = load("costs")
+    eq(c.value_verdict(_videa(), _vdoss(),
+                       load("value").fair_value(_vdoss(), 25.0, 150.0, 13.0)),
+       "")
+
+
+@test
+def commodity_rebalance_line_only_outside_band():
+    V = load("value")
+    pos = [{"ticker": "GOLDBEES.NS", "market_value": 10000},
+           {"ticker": "TATSILV.NS", "market_value": 15000},
+           {"ticker": "HDFCBANK.NS", "market_value": 50000}]
+    tgt = {"gold": 10, "silver": 0}
+    # capital 100000: gold 10% (on target), silver 15% vs 0 -> reduce 15000
+    out = V.rebalance_lines(pos, 100000, tgt, 5)
+    eq([r["metal"] for r in out], ["silver"], "gold is inside the band")
+    eq(out[0]["action"], "reduce")
+    eq(out[0]["amount_inr"], 15000)
+    true("\u20b915,000" in out[0]["line"], out[0]["line"])
+    # exactly at the band edge: no line
+    edge = V.rebalance_lines([{"ticker": "TATSILV.NS", "market_value": 5000}],
+                             100000, {"silver": 0}, 5)
+    eq(edge, [])
+    # under target past the band: add
+    low = V.rebalance_lines([], 100000, {"gold": 10}, 5)
+    eq((low[0]["action"], low[0]["amount_inr"]), ("add", 10000))
+    eq(V.rebalance_lines(pos, 0, tgt, 5), [], "no capital, no advice")
+
+
+@test
+def value_tranches_tracked_separately():
+    import json as _j
+    import tempfile
+    t = load("tracker")
+    with tempfile.TemporaryDirectory() as tmp:
+        t.DB = os.path.join(tmp, "calls.db")
+        conn = t.db()
+        plan = [{"n": 1, "amount_inr": 6000, "level": 100.0, "drop_pct": 0},
+                {"n": 2, "amount_inr": 4500, "level": 95.0, "drop_pct": 5},
+                {"n": 3, "amount_inr": 4500, "level": 90.0, "drop_pct": 10}]
+        rep = {"date": "2026-11-26", "ideas": [{
+            "section": "value", "ticker": "VAL.NS", "name": "Val",
+            "value": {"tranches": plan, "price": 100.0, "fair_mid": 130.0,
+                      "tranche_days": 30}}]}
+        eq(t.log_value(conn, rep), 3)
+        conn.commit()
+        rows = conn.execute("SELECT tranche_no, status, setup, fill_price "
+                            "FROM value_tranches ORDER BY tranche_no"
+                            ).fetchall()
+        eq([(r[0], r[1]) for r in rows],
+           [(1, "FILLED"), (2, "PENDING"), (3, "PENDING")],
+           "the 'now' part is filled at publication, the others wait")
+        eq({r[2] for r in rows}, {"value"})
+        eq(rows[0][3], 100.0)
+        eq(conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0], 0,
+           "a value idea is not a swing call (it has no stop)")
+        eq(t.log_value(conn, rep), 0, "one live staged buy per name")
+        # fill rules, each tranche on its own
+        tr2 = {"pub_date": "2026-11-26", "level_price": 95.0,
+               "deadline": "2026-12-26"}
+        bars = [("2026-11-26", 100, 99, 100), ("2026-11-27", 99, 96, 97),
+                ("2026-11-28", 97, 94.5, 96)]
+        eq(t.fill_decision(tr2, bars, "2026-11-28"),
+           ("2026-11-28", 95.0, "price reached its level"))
+        gap = [("2026-11-27", 92, 91, 93)]
+        eq(t.fill_decision(tr2, gap, "2026-11-27")[1], 92,
+           "a gap below the level fills at the open")
+        slow = [("2026-12-26", 99, 98, 99)]
+        eq(t.fill_decision(tr2, slow, "2026-12-26"),
+           ("2026-12-26", 99, "time limit reached"))
+        eq(t.fill_decision(tr2, [("2026-11-27", 99, 98, 99)], "2026-11-27"),
+           None)
+        # NIFTY comparison only once the 3-month date has arrived
+        series = [("2026-11-26", 100.0), ("2027-01-15", 105.0)]
+        eq(t.bench_return(series, "2026-11-26", 3), None)
+        series.append(("2027-02-26", 110.0))
+        close(t.bench_return(series, "2026-11-26", 3), 10.0, 0.01)
+
+
+@test
+def prompts_require_lesson_scope_and_value_trap_check():
+    def read(n):
+        return " ".join(open(os.path.join(SCRIPTS, n)).read().split())
+    wk, dy, us = (read(f"analyst_prompt_{n}.md")
+                  for n in ("weekly", "daily", "us"))
+    true("regime state" in wk and "BEARISH, NEUTRAL, RECOVERY, BULLISH" in wk,
+         "the weekly prompt must require a state on every lesson")
+    true("applying everywhere" in wk and "lessons.py check" in wk)
+    for name, text in (("daily", dy), ("us", us)):
+        true("LESSON SCOPE" in text, f"{name} must scope lesson citations")
+        true("cannot be your reason" in text,
+             f"{name}: out-of-state lessons may not be a rejection reason")
+        true("RECOVERY" in text, f"{name} must define RECOVERY")
+        true("0.25 x atr_pct" in text, f"{name} must state the 0.25 entry gap")
+    for token in ("TASK VALUE", "why_cheap", "trap_risk", "thesis_break",
+                  "TEMPORARY or PERMANENT", "moat", "management",
+                  "fair_value_adjusted", "Python keeps the original",
+                  "NO swing stop", "out/value.json"):
+        true(token in dy, f"daily prompt lacks: {token}")
+    true("thesis_break" in us and "out/value.json" in us)
+    true("Never emit entry zones" in us and "Do NOT emit entry zones" in dy)
+    true("fair value for gold, silver" in dy,
+         "the analyst must not invent a fair value for a metal")
+
+
+# =====================================================================
+#  Task 10 - Sentinel Terminal
+# =====================================================================
+def _term_dossier(ticker, name, industry, pe, roe=18.0, score=80, yld=1.5,
+                  inr=True):
+    return {
+        "ticker": ticker, "name": name, "sector": "Financial Services",
+        "industry": industry, "market_cap": 5e11 if inr else 5e10,
+        "price": 100.0,
+        "past": {"years": ["2023-03-31", "2024-03-31", "2025-03-31"],
+                 "revenue": [1e10, 1.2e10, 1.4e10],
+                 "net_income": [2e9, 2.4e9, 2.8e9],
+                 "op_margin_pct": [20.0, 21.0, 22.0],
+                 "net_margin_pct": [15.0, 16.0, 17.0],
+                 "op_cash_flow": [1e9, 1.5e9, 2e9],
+                 "revenue_cagr_pct": 18.0, "profit_cagr_pct": 18.0},
+        "present": {"pe": pe, "pb": 2.0, "roe_pct": roe,
+                    "dividend_yield_pct": yld, "debt_to_equity": 0.3,
+                    "pct_from_52w_high": -10.0},
+        "future_inputs": {"next_earnings_date": "2027-01-20"},
+        "durability": {"score": score, "grade": "durable",
+                       "components": {"revenue_growth": 2, "margin_trend": 1}},
+        "flags": ["fixture flag"],
+    }
+
+
+def _term_env(tmp):
+    """terminal.py wired to a throwaway tree of fixture caches. Every
+    network entry point raises, so a command that needs the network fails
+    loudly instead of quietly succeeding on the owner's connection."""
+    import datetime as _d
+    import json as _j
+    sys.modules.pop("pricecache", None)    # a private copy: tests patch it
+    t = load("terminal")
+    out, dat = os.path.join(tmp, "out"), os.path.join(tmp, "data")
+    os.makedirs(out), os.makedirs(dat)
+    t.ROOT, t.OUT = tmp, out
+    pc = t.pricecache
+    pc.PATH = os.path.join(out, "price_cache.json")
+
+    def put(name, obj):
+        with open(os.path.join(out, name), "w") as f:
+            _j.dump(obj, f)
+    with open(os.path.join(dat, "universe_india.csv"), "w") as f:
+        f.write("ticker,name\nACME.NS,Acme Bank Ltd.\nBETA.NS,Beta Bank Ltd.\n"
+                "GAMMA.NS,Gamma Steel Ltd.\nACMEX.NS,Acmex Foods Ltd.\n")
+    with open(os.path.join(dat, "universe_us.csv"), "w") as f:
+        f.write("ticker,name\nUSCO,US Company Inc.\n")
+    docs = {"ACME.NS": _term_dossier("ACME.NS", "Acme Bank Ltd.", "Banks", 14.0),
+            "BETA.NS": _term_dossier("BETA.NS", "Beta Bank Ltd.", "Banks", 20.0),
+            "GAMMA.NS": _term_dossier("GAMMA.NS", "Gamma Steel Ltd.", "Steel",
+                                      9.0, yld=3.0),
+            "USCO": _term_dossier("USCO", "US Company Inc.", "Banks", 11.0,
+                                  inr=False)}
+    put("lifecycle.json", {"as_of": "2026-11-25T10:59:56", "assets": docs})
+    put("lifecycle_universe.json", {})
+    today = _d.date.today()
+    days = []
+    d = today
+    while len(days) < 260:
+        if d.weekday() < 5:
+            days.append(d)
+        d -= _d.timedelta(days=1)
+    days.reverse()
+
+    def series(start, step):
+        return [round(start + step * i, 2) for i in range(260)]
+    ent = lambda c: {"d": [x.toordinal() for x in days], "c": c,
+                     "v": [1000] * 259 + [3000]}
+    pc.save({"ACME.NS": ent(series(100, 0.2)), "BETA.NS": ent(series(100, -0.1)),
+             "GAMMA.NS": ent(series(50, 0.05)), "USCO": ent(series(80, 0.1))},
+            pc.PATH, as_of="2026-11-26T07:20")
+    put("market_context.json", {
+        "date": "2026-11-26",
+        "regimes": {"india": {"state": "BULLISH", "detail": "NIFTY up",
+                              "breadth_pct": 60.6},
+                    "us": {"state": "RECOVERY", "detail": "S&P up",
+                           "breadth_pct": 58.4}},
+        "indices": [{"index": "NIFTY 50", "last": 25938.8, "chg_1d_pct": 0.46,
+                     "chg_1w_pct": 2.8}],
+        "commodities": [{"commodity": "Gold", "last_usd": 3594.1,
+                         "chg_1d_pct": 1.6, "chg_1m_pct": -11.0}],
+        "crypto": [{"coin": "BTC", "price_usd": 60540, "chg_24h_pct": 2.7,
+                    "chg_30d_pct": -23.7}],
+        "headlines": [{"source": "Wire", "title": "Acme Bank posts quarterly update"},
+                      {"source": "Wire", "title": "Oil prices drift lower"}]})
+    put("fx_rate.json", {"usd_inr": 92.5, "as_of": "2026-11-26T11:43:59"})
+    soon = (today + _d.timedelta(days=3)).isoformat()
+    far = (today + _d.timedelta(days=40)).isoformat()
+    put("earnings.json", {
+        "as_of": "2026-11-26",
+        "reporters": [{"ticker": "ACME.NS", "name": "Acme", "reacted": True,
+                       "announced": "2026-11-24T18:00", "timing": "after_close",
+                       "ret_pct": 1.5, "rel_ret_pct": 0.5, "volume_x": 2.0},
+                      {"ticker": "BETA.NS", "reacted": False}],
+        "upcoming": [{"ticker": "GAMMA.NS", "date": soon, "timing": "before_open"},
+                     {"ticker": "USCO", "date": far, "timing": "after_close"}]})
+    put("value.json", {"as_of": "2026-11-26", "candidates": [
+        {"ticker": "ACME.NS", "durability": 80,
+         "fair_value": {"after_tax_upside_pct": 25.0},
+         "metrics": {"pe": 14.0}}]})
+    put("shortlist.json", {"date": "2026-11-26", "india": [
+        {"ticker": "GAMMA.NS", "trade_score": 55.0, "ret_1m_pct": 5.0,
+         "ret_3m_pct": 9.0, "rsi14": 60}], "us": []})
+    put("risk.json", {"as_of": "2026-11-25", "portfolio_value": 20000,
+                      "position_count": 1, "annualised_vol_pct": 20.0,
+                      "var95_daily_pct": -2.0, "var95_daily_amt": -400,
+                      "var99_daily_pct": -3.0, "risk_contribution": [
+                          {"ticker": "ACME.NS", "weight_pct": 100.0,
+                           "risk_pct": 100.0, "vol_pct": 20.0}],
+                      "scenarios": [{"scenario": "Oil shock", "portfolio_pct": -2.0,
+                                     "portfolio_amt": -400}]})
+    put("week_ahead.json", {"calendar": [
+        {"day": "Mon Dec 1", "event": "India GDP release", "holding": False}]})
+    put("portfolio.json", {"positions": [
+        {"ticker": "ACME.NS", "qty": 5, "avg_cost": 100.0, "unrealized_pct": 4.0,
+         "days_held": 30}]})
+    put("report.json", {"results_block": [
+        {"ticker": "ACME.NS", "quarter": "Q2 FY27", "revenue_growth_pct": 12.0,
+         "op_profit_growth_pct": 10.0, "pat_growth_pct": 15.0,
+         "stance": "WATCH"}]})
+    put("dividends_cache.json", {"ACME.NS": {
+        "t": _d.datetime.now().isoformat(timespec="minutes"),
+        "rows": [[today.isoformat(), 4.0]]}})
+    _no_network(t)
+    return t
+
+
+_NET_CALLS: list = []
+
+
+def _no_network(t):
+    """Make every network path of the terminal raise and record the try."""
+    _NET_CALLS.clear()
+
+    def boom(*a, **k):
+        _NET_CALLS.append(a)
+        raise OSError("network is disabled in this test")
+    t.pricecache.fetch = boom
+    t._fetch_dividends = boom
+    t._run_claude = boom
+
+
+_TERM_ARGS = ["/des ACME", "/fa ACME", "/rv ACME", "/gp ACME", "/hp ACME",
+              "/eqs value", "/eqs quality", "/eqs momentum", "/eqs dividend",
+              "/eqs near52wlow", "/eqs results", "/wei", "/most", "/eco",
+              "/ern ACME", "/n ACME", "/port", "/dvd ACME"]
+
+
+@test
+def terminal_commands_answer_from_cache_without_network():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        t._matplotlib = lambda: None
+        for cmd in _TERM_ARGS:
+            r = t.answer(cmd)
+            true(r is not None and r.text, f"{cmd}: no reply")
+            true("failed" not in r.text.lower().split("<i>")[0],
+                 f"{cmd}: {r.text[:120]}")
+            true("fetched now" not in r.text, f"{cmd}: used the network")
+        eq(_NET_CALLS, [], "a cache-first command tried the network")
+        true("ACME.NS" in t.answer("/des acme").text, "bare symbol resolves")
+        true("Your holding: 5 @" in t.answer("/des ACME").text)
+
+
+@test
+def terminal_unknown_ticker_suggests_closest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        r = t.answer("/des ACMEE").text
+        true("No symbol" in r and "ACME.NS" in r, r)
+        true("ACMEX.NS" in r, "up to three close symbols are offered: " + r)
+        for cmd in ("/fa", "/rv", "/hp", "/gp", "/ern", "/n", "/dvd"):
+            true("No symbol" in t.answer(f"{cmd} ZZQQ").text, cmd)
+        eq(_NET_CALLS, [], "an unknown symbol must not hit the network")
+
+
+@test
+def terminal_reply_fits_one_message_and_has_timestamp():
+    import re as _re
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        t._matplotlib = lambda: None
+        for cmd in _TERM_ARGS:
+            txt = t.answer(cmd).text
+            true(len(txt) <= 4000, f"{cmd}: {len(txt)} chars")
+            last = txt.strip().splitlines()[-1]
+            true(_re.search(r"as of \d{4}-\d{2}-\d{2}", last) and "·" in last,
+                 f"{cmd}: last line must carry a timestamp and source: {last}")
+            low = _re.sub(r"<[^>]+>", " ", txt).lower()
+            for w in t.ADVICE_WORDS:
+                true(w not in low, f"{cmd}: advice wording '{w}'")
+        body = ["line %d " % i + "x" * 60 for i in range(400)]
+        big = t.finish(["<pre>"] + body, "2026-11-26", "fixture")
+        true(len(big) <= 4096 and big.count("<pre>") == big.count("</pre>"),
+             "an over-long reply is trimmed and its <pre> closed")
+
+
+@test
+def terminal_never_calls_claude_except_ask():
+    import inspect
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        t._matplotlib = lambda: None
+        for cmd in _TERM_ARGS + ["/ask ACME why"]:
+            t.answer(cmd)
+        eq(_NET_CALLS, [], "no terminal command may reach Claude or the net")
+        for name, fn in t.COMMANDS.items():
+            src = inspect.getsource(fn)
+            if name == "ask":
+                true("_run_claude" in src)
+            else:
+                true("_run_claude" not in src and "claude" not in src.lower(),
+                     f"/{name} must not reference Claude")
+
+
+def _fake_claude(t):
+    calls = []
+
+    def run(cmd, env):
+        calls.append((cmd, env))
+        return "ACME had a fixture answer. Source: example."
+    t._run_claude = run
+    return calls
+
+
+@test
+def terminal_ask_respects_flag_and_daily_limit():
+    import tempfile
+    cfg_real = load("terminal").cfg()
+    eq(cfg_real["ask_enabled"], False, "/ask must ship off")
+    eq(cfg_real["ask_daily_limit"], 5)
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        calls = _fake_claude(t)
+        t.cfg = lambda: {"ask_enabled": False, "ask_model": "haiku",
+                         "ask_daily_limit": 2}
+        true("is off" in t.answer("/ask ACME why").text)
+        eq(calls, [], "disabled means no call")
+        t.cfg = lambda: {"ask_enabled": True, "ask_model": "haiku",
+                         "ask_daily_limit": 2}
+        os.environ["ANTHROPIC_API_KEY"] = "must-not-leak"
+        try:
+            first = t.answer("/ask ACME why").text
+            t.answer("/ask ACME again")
+            third = t.answer("/ask ACME once more").text
+        finally:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+        eq(len(calls), 2, "the third call is over the daily limit")
+        true("limit reached" in third, third)
+        true("Pro usage" in first and "1/2" in first, first)
+        cmd, env = calls[0]
+        true("--max-turns" in cmd and cmd[cmd.index("--max-turns") + 1] == "6")
+        eq(cmd[cmd.index("--allowedTools") + 1], "WebSearch,Read")
+        eq(env.get("MS_HEADLESS"), "1", "CLAUDE.md Part A must apply")
+        true("ANTHROPIC_API_KEY" not in env, "never pass an API key")
+
+
+@test
+def rv_peers_are_same_industry():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        docs, _ = t.dossiers()
+        peers = {d["ticker"] for d in t.peers_of("ACME.NS", docs)}
+        eq(peers, {"BETA.NS"}, "same industry and same currency only")
+        txt = t.answer("/rv ACME").text
+        true("BETA" in txt and "GAMMA" not in txt and "USCO" not in txt, txt)
+        true("rank: 1 of 2" in txt, txt)
+        true("no other same-industry" in t.answer("/rv GAMMA").text)
+
+
+@test
+def eqs_presets_match_value_and_results_modules():
+    import datetime as _d
+    import json as _j
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        val = _j.load(open(os.path.join(t.OUT, "value.json")))
+        eq(t.eqs_tickers("value"), [c["ticker"] for c in val["candidates"]],
+           "the value preset is value.json, not a second screen")
+        e = _j.load(open(os.path.join(t.OUT, "earnings.json")))
+        horizon = (_d.date.today() + _d.timedelta(days=7)).isoformat()
+        want = [r["ticker"] for r in e["reporters"] if r.get("reacted")] + [
+            u["ticker"] for u in e["upcoming"] if u["date"] <= horizon]
+        eq(t.eqs_tickers("results"), want, "results preset follows earnings.json")
+        eq(t.eqs_tickers("momentum"), ["GAMMA.NS"])
+        true("Screens:" in t.answer("/eqs").text)
+
+
+@test
+def gp_falls_back_to_text_without_matplotlib():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        t._matplotlib = lambda: None
+        r = t.answer("/gp ACME 3m")
+        eq(r.photo, None)
+        for token in ("20DMA", "50DMA", "200DMA", "support", "chart unavailable"):
+            true(token in r.text, f"{token}: {r.text}")
+        true(t.answer("/gp ACME 9z").text.startswith("Period must be"))
+
+
+@advisory
+def gp_chart_renders_when_matplotlib_present():
+    """/gp sends an image only when matplotlib imports. On the phone it is
+    `apt install python3-matplotlib`; without it /gp still answers in text."""
+    import tempfile
+    t = load("terminal")
+    if t._matplotlib() is None:
+        raise AssertionError("matplotlib is not installed: /gp replies with "
+                             "text levels instead of a chart")
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        r = t.answer("/gp ACME 6m")
+        true(r.photo and os.path.getsize(r.photo) <= t.PHOTO_MAX_BYTES,
+             "chart missing or over 200 KB")
+
+
+@test
+def terminal_cache_miss_fetches_once_and_says_so():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _term_env(tmp)
+        src = t.pricecache.load(t.pricecache.PATH)["tickers"]["ACME.NS"]
+        got = []
+
+        def fetch(ticker, timeout=10):
+            got.append((ticker, timeout))
+            return dict(src, t="2026-11-26T12:00")
+        t.pricecache.fetch = fetch
+        with open(os.path.join(t.ROOT, "data", "universe_us.csv"), "a") as f:
+            f.write("NEWCO,New Co Inc.\n")
+        r = t.answer("/hp NEWCO").text
+        true("fetched now" in r, r)
+        eq(got, [("NEWCO", t.NET_TIMEOUT)], "one short fetch")
+        t.answer("/hp NEWCO")
+        eq(len(got), 1, "the second ask is served from the merged cache")
+        _no_network(t)
+        t.pricecache.save({}, t.pricecache.PATH)
+        true("fetch failed" in t.answer("/hp ACME").text,
+             "a failed fetch says so instead of raising")
+
+
+@test
+def price_cache_round_trip_and_screener_fills_it():
+    import pandas as pd
+    import tempfile
+    pc = load("pricecache")
+    idx = pd.date_range("2026-01-01", periods=300, freq="B")
+    df = pd.DataFrame({"Close": [10 + i * 0.1 for i in range(300)],
+                       "Volume": [500] * 300}, index=idx)
+    p = pc.pack(df)
+    eq(len(p["c"]), pc.KEEP, "only the last year is kept")
+    eq(pc.pack(pd.DataFrame({"Close": [], "Volume": []})), None)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "pc.json")
+        pc.save({"X.NS": p}, path, as_of="2026-11-26T07:20")
+        back = pc.load(path)
+        eq(back["as_of"], "2026-11-26T07:20")
+        b = pc.bars(back["tickers"]["X.NS"])
+        eq(b[-1][0], idx[-1].date())
+        close(b[-1][1], round(10 + 299 * 0.1, 2), 0.001)
+        pc.merge_one("Y", p, path)
+        eq(sorted(pc.load(path)["tickers"]), ["X.NS", "Y"])
+        eq(pc.load(os.path.join(tmp, "missing.json")), {})
+    sc = load("screener")
+    bars = {}
+    sc._keep_bars(bars, "X.NS", df)
+    sc._keep_bars(None, "X.NS", df)            # no sink: must not raise
+    eq(list(bars), ["X.NS"])
+
+
+@test
+def listen_and_poll_never_run_together():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.LOCK_FILE = os.path.join(tmp, "consumer.lock")
+        net = _fail_http(pf)
+        held = pf.acquire_consumer_lock("listen")
+        true(held is not None, "the first consumer gets the lock")
+        eq(pf.acquire_consumer_lock("poll"), None,
+           "a second consumer must be refused while listen holds it")
+        pf.poll()
+        eq(net, [], "poll must not call getUpdates while listen holds the lock")
+        eq(pf.listen(now_fn=_noon, lock_wait=0.0), "locked",
+           "a second listener exits instead of stealing updates")
+        pf.release_consumer_lock(held)
+        again = pf.acquire_consumer_lock("poll")
+        true(again is not None, "the lock is free once the holder lets go")
+        pf.release_consumer_lock(again)
+
+
+def _noon():
+    import datetime as _d
+    return _d.datetime(2026, 11, 26, 12, 0)
+
+
+def _fail_http(pf):
+    """Replace pf's HTTP client (this loaded copy only) with one that records
+    the call and fails; returns the record."""
+    import types
+    calls = []
+
+    def get(*a, **k):
+        calls.append((a, k))
+        raise OSError("no network in tests")
+    pf.requests = types.SimpleNamespace(get=get, post=get)
+    return calls
+
+
+@test
+def listen_exits_outside_listen_hours():
+    import datetime as _d
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.LOCK_FILE = os.path.join(tmp, "consumer.lock")
+        net = _fail_http(pf)
+        night = lambda: _d.datetime(2026, 11, 26, 3, 0)
+        eq(pf.listen(now_fn=night), "outside_hours")
+        eq(net, [], "no getUpdates outside the window")
+        true(not os.path.exists(pf.LOCK_FILE), "no lock taken either")
+        W = "07:00-23:30"
+        T = lambda h, m: pf.in_listen_hours(_d.datetime(2026, 1, 1, h, m), W)
+        eq([T(6, 59), T(7, 0), T(23, 29), T(23, 30)], [False, True, True, False])
+        wrap = lambda h: pf.in_listen_hours(_d.datetime(2026, 1, 1, h, 0),
+                                            "22:00-02:00")
+        eq([wrap(21), wrap(23), wrap(1), wrap(3)], [False, True, True, False])
+        eq(load("terminal").cfg()["listen_hours"], "07:00-23:30")
+        # a loop that survives network errors and leaves when the window shuts
+        ticks = iter([_noon(), _noon(), night()])
+        import time as _t
+        real = _t.sleep
+        _t.sleep = lambda s: None
+        try:
+            eq(pf.listen(max_loops=5, now_fn=lambda: next(ticks)), "outside_hours")
+        finally:
+            _t.sleep = real
+        eq(len(net), 1, "one failed request, then it noticed the window closed")
+
+
+@test
+def listen_reader_device_never_writes_the_ledger():
+    import json as _j
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.LOCK_FILE = os.path.join(tmp, "consumer.lock")
+        pf.READER_OFFSET = os.path.join(tmp, "listen_offset.json")
+        pf.CHAT = "1"
+        open(pf.ROLE_FILE, "w").write("reader\n")
+        sent = []
+        pf.send = lambda text: sent.append(text)
+
+        def no_db():
+            raise AssertionError("a reader must never open the ledger")
+        pf.db = no_db
+        _stub_updates(pf, [{"update_id": 7, "message": {
+            "chat": {"id": 1}, "text": "/buy TCS 1 100"}}, {
+            "update_id": 8, "message": {"chat": {"id": 1}, "text": "/wei"}}])
+        eq(pf.listen(max_loops=1, now_fn=_noon), "done")
+        eq(sent[0], pf.READER_MSG, "a ledger command is refused on a reader")
+        true("World" in sent[1], "read-only terminal commands still answer")
+        eq(_j.load(open(pf.READER_OFFSET))["offset"], 8,
+           "the offset lives in a file, not in the ledger database")
+
+
+def _stub_updates(pf, updates):
+    import types
+
+    class R:
+        def json(self):
+            return {"result": updates}
+    pf.requests = types.SimpleNamespace(get=lambda *a, **k: R(),
+                                        post=lambda *a, **k: R())
+
+
+@test
+def terminal_commands_are_in_the_help_registry():
+    pf = load("portfolio")
+    t = pf._terminal()
+    reg = {c["command"]: c for c in pf.COMMANDS}
+    for name in t.COMMANDS:
+        true(name in reg, f"/{name} is missing from the help registry")
+        eq(reg[name]["group"], "Terminal", f"/{name} group")
+        true(reg[name]["example"].startswith("/" + name))
+    true("Terminal" in pf.GROUPS)
+    menu = {m["command"] for m in pf.menu_payload()["commands"]}
+    true(set(t.COMMANDS) <= menu, "set-menu must carry every terminal command")
+    true("Terminal" in pf.render_help())
+    eq(pf.handle("/rv").startswith("Usage"), True)
+
+
+
+# =====================================================================
+#  Task 11 — fewer resources, same output
+# =====================================================================
+def _px_frame(first: str, days: int, base: float = 100.0, drift: float = 0.1,
+              scale: float = 1.0):
+    """A business-day OHLCV frame with a deterministic wobble."""
+    import pandas as pd
+    idx = pd.bdate_range(first, periods=days)
+    rows = []
+    for i in range(days):
+        c = (base + drift * i + ((i * 7) % 5 - 2) * 0.4) * scale
+        rows.append([c - 0.2, c + 1.0, c - 1.0, c, 1_000_000 + i * 1000])
+    return pd.DataFrame(rows, index=idx,
+                        columns=["Open", "High", "Low", "Close", "Volume"])
+
+
+def _px_downloader(frames: dict, calls: list):
+    """Fixture downloader: slices fixture frames by start= / period= and
+    records every call. Never touches the network."""
+    import pandas as pd
+
+    def dl(tickers, start=None, period=None):
+        calls.append({"tickers": list(tickers), "start": start,
+                      "period": period})
+        out = {}
+        for t in tickers:
+            f = frames.get(t)
+            if f is None:
+                continue
+            out[t] = f[f.index >= pd.Timestamp(start)] if start else f
+        return out
+    return dl
+
+
+def _px_db(tag: str) -> str:
+    import tempfile
+    d = tempfile.mkdtemp(prefix=f"px_{tag}_")
+    return os.path.join(d, "prices.db")
+
+
+@test
+def price_cache_fetches_only_missing_days():
+    pr = load("prices")
+    full = _px_frame("2026-01-01", 120)
+    cut = full.iloc[:-4]                       # the cache is 4 sessions behind
+    db, calls = _px_db("miss"), []
+    first = pr.history(["ACME.NS"], downloader=_px_downloader(
+        {"ACME.NS": cut}, calls), path=db, today="2026-07-01")
+    eq(calls[0]["period"], "1y", "an empty cache backfills a year")
+    eq(len(first["ACME.NS"]), len(cut), "backfill stored every row")
+
+    calls.clear()
+    pr.reset_stats()
+    second = pr.history(["ACME.NS"], downloader=_px_downloader(
+        {"ACME.NS": full}, calls), path=db, today="2026-07-01")
+    eq(len(calls), 1, "one incremental request")
+    true(calls[0]["period"] is None and calls[0]["start"],
+         "later runs fetch from a start date, never the whole year again")
+    eq(str(calls[0]["start"]), str(cut.index[-1].date()),
+       "the fetch starts at the last cached session (the overlap check)")
+    eq(len(second["ACME.NS"]), len(full), "cache now holds every session")
+    eq(pr.STATS["incremental"], 1)
+    eq(pr.STATS["full"], 0, "no full refetch when nothing was adjusted")
+
+    calls.clear()
+    pr.history(["ACME.NS"], downloader=_px_downloader({"ACME.NS": full},
+                                                      calls),
+               path=db, today="2026-07-01")
+    eq(str(calls[0]["start"]), str(full.index[-1].date()),
+       "an up-to-date cache asks only for the newest session")
+    true(calls[0]["period"] is None, "still no full-year request")
+
+
+@test
+def price_cache_refetches_on_adjustment_mismatch():
+    pr = load("prices")
+    old = _px_frame("2026-01-01", 120)
+    db, calls = _px_db("adj"), []
+    pr.history(["SPLIT.NS"], downloader=_px_downloader({"SPLIT.NS": old},
+                                                       calls),
+               path=db, today="2026-07-01")
+    # a 2:1 split: every past close is now half, and two new sessions exist
+    new = _px_frame("2026-01-01", 122, scale=0.5)
+    calls.clear()
+    pr.reset_stats()
+    got = pr.history(["SPLIT.NS"], downloader=_px_downloader(
+        {"SPLIT.NS": new}, calls), path=db, today="2026-07-03")
+    periods = [c["period"] for c in calls]
+    true("1y" in periods, "overlap close moved by 50%: the year is refetched")
+    eq(pr.STATS["refetched_adjusted"], 1)
+    close(float(got["SPLIT.NS"]["Close"].iloc[0]),
+          float(new["Close"].iloc[0]), 0.01,
+          "old rows were replaced by the new adjusted scale")
+    # a rounding-sized difference must NOT trigger a refetch
+    calls.clear()
+    pr.reset_stats()
+    wobble = new.copy()
+    wobble["Close"] = wobble["Close"] * 1.00001
+    pr.history(["SPLIT.NS"], downloader=_px_downloader(
+        {"SPLIT.NS": wobble}, calls), path=db, today="2026-07-03")
+    eq(pr.STATS["refetched_adjusted"], 0, "noise is not an adjustment")
+    # a cache older than max_age_days is rebuilt in full
+    calls.clear()
+    pr.history(["SPLIT.NS"], downloader=_px_downloader({"SPLIT.NS": new},
+                                                       calls),
+               path=db, today="2026-09-30")
+    true(any(c["period"] == "1y" for c in calls),
+         "cache older than max_age_days refetches in full")
+
+
+@test
+def price_cache_indicators_match_full_download():
+    pr, sc = load("prices"), load("screener")
+    full = _px_frame("2025-06-02", 280, drift=0.15)
+    cut = full.iloc[:-6]
+    db = _px_db("ind")
+    calls = []
+    pr.history(["ACME.NS"], downloader=_px_downloader({"ACME.NS": cut}, calls),
+               path=db, today="2026-06-20")
+    cached = pr.history(["ACME.NS"], downloader=_px_downloader(
+        {"ACME.NS": full}, calls), path=db, today="2026-06-20")["ACME.NS"]
+    fresh = full.tail(len(cached))
+    diff = ((cached["Close"] - fresh["Close"]).abs() / fresh["Close"]).max()
+    true(diff < 0.001, f"closes differ by {diff:.5%} (must be < 0.1%)")
+    a, b = sc.analyze_one(cached), sc.analyze_one(fresh)
+    true(a is not None and b is not None, "enough history to score")
+    for k in b:
+        close(a[k], b[k], max(abs(b[k]) * 0.001, 0.051),
+              f"indicator {k} differs between cache and full download")
+    eq(a["trade_score"] > 0, b["trade_score"] > 0)
+
+
+@test
+def screener_markets_flag_limits_download():
+    sc = load("screener")
+    cfg = {"screener": {"markets": ["india", "us"]}}
+    eq(sc.selected_markets(["--markets", "india"], cfg), ["india"])
+    eq(sc.selected_markets(["--markets", "us"], cfg), ["us"])
+    eq(sc.selected_markets(["--markets", "us,india"], cfg), ["india", "us"])
+    eq(sc.selected_markets([], cfg), ["india", "us"], "config default")
+    eq(sc.selected_markets([], {"screener": {"markets": ["india"]}}),
+       ["india"], "config can narrow it")
+    eq(sc.selected_markets(["--markets", "mars"], cfg), ["india", "us"],
+       "garbage falls back to both, never to nothing")
+    import tempfile
+    d = tempfile.mkdtemp(prefix="uni_")
+    for name, tks in (("in.csv", ["A.NS", "B.NS"]), ("us.csv", ["MSFT"])):
+        with open(os.path.join(d, name), "w") as f:
+            f.write("ticker,name\n" + "".join(f"{t},{t}\n" for t in tks))
+    seen = []
+
+    def frames(ts):
+        seen.extend(ts)
+        return {}
+    c2 = {"universe_india": os.path.join(d, "in.csv"),
+          "universe_us": os.path.join(d, "us.csv"),
+          "shortlist_india": 5, "shortlist_us": 5}
+    sc.time.sleep = lambda *_: None
+    prev = {"date": "2026-11-25", "india": [], "us": [{"ticker": "OLD"}]}
+    sl = sc.screen_markets(["india"], prev, "2026-11-26", c2,
+                           {"india": {}, "us": {}}, {}, frames)
+    true("MSFT" not in seen, "the US universe is not downloaded")
+    true("A.NS" in seen, "the India universe is")
+    eq(sl["us"], [{"ticker": "OLD"}], "the other market keeps its last list")
+    eq(sl["carried_from"], {"us": "2026-11-25"}, "and says how old it is")
+    eq(sl["markets"], ["india"])
+    seen.clear()
+    sc.screen_markets(["us"], prev, "2026-11-26", c2,
+                      {"india": {}, "us": {}}, {}, frames)
+    true("A.NS" not in seen and "MSFT" in seen, "evening screens US only")
+    # a regime for the unscreened market is carried, not recomputed blind
+    import json as _j
+    p = os.path.join(d, "ctx.json")
+    with open(p, "w") as f:
+        _j.dump({"date": "2026-11-26", "regimes": {
+            "us": {"state": "BULLISH", "breadth_pct": 60}}}, f)
+    regs = {"india": {"state": "NEUTRAL"}, "us": {"state": "NEUTRAL"}}
+    sc.carry_regimes(regs, {}, ["india"], "2026-11-27", prev_path=p)
+    eq(regs["us"]["state"], "BULLISH")
+    eq(regs["us"]["carried_from"], "2026-11-26")
+    eq(regs["india"]["state"], "NEUTRAL", "the screened market is untouched")
+
+
+def _gate_costs():
+    return load("costs")
+
+
+@test
+def pre_gate_drops_only_impossible_candidates():
+    pg, cs = load("pregate"), _gate_costs()
+    cfg = {"min_ticket_inr": 3000, "max_alloc_pct_per_trade": 10,
+           "max_alloc_pct_per_invest": 15}
+    dull = {"ticker": "DULL.NS", "atr_pct": 0.2}
+    wild = {"ticker": "WILD.NS", "atr_pct": 9.0}
+    fine = {"ticker": "FINE.NS", "atr_pct": 3.0}
+    blank = {"ticker": "BLANK.NS"}
+    ok, why = pg.could_pass(dull, "INR", cs, 35000, cfg)
+    true(not ok and "net" in why, f"too quiet to net anything: {why}")
+    ok, why = pg.could_pass(wild, "INR", cs, 35000, cfg)
+    true(not ok and "stop" in why, f"stop cannot fit the cap: {why}")
+    eq(pg.could_pass(fine, "INR", cs, 35000, cfg)[0], True)
+    eq(pg.could_pass(blank, "INR", cs, 35000, cfg)[0], True,
+       "unknown volatility is kept: the pre-gate never guesses")
+
+    # SOUNDNESS: a kept candidate really can pass the real gates, and a
+    # dropped one fails them at every level tried.
+    def passes(atr, tgt_pct, stop_pct, days_label, section="trade"):
+        e = 100.0
+        idea = {"section": section, "target_1": e * (1 + tgt_pct / 100),
+                "stop_loss": e * (1 - stop_pct / 100),
+                "horizon": days_label, "action": "BUY"}
+        if cs.geometry_verdict(idea, e, atr):
+            return False
+        nn = cs.net_numbers(section, "INR", e, idea["target_1"],
+                            idea["stop_loss"], 3500.0, False, "X.NS",
+                            hold_days=cs.horizon_days(days_label))
+        if nn["net_target_pct"] < cs.C["min_net_target_pct"]:
+            return False
+        if nn["net_target_pct"] / stop_pct < cs.GEO.get("min_net_rr", 1.2):
+            return False
+        return stop_pct <= cs.STOP_CAPS.get(section, 10.0)
+    atr = 3.0
+    days = 21
+    best_t = atr * days ** 0.5 * 0.85
+    true(passes(atr, best_t, atr * 1.8, "3 weeks"),
+         "the kept candidate has a setup that passes every real gate")
+    for atr in (0.2, 9.0):
+        for tm in (0.2, 0.5, 0.8, 0.85):
+            for sm in (1.8, 2.2, 3.0):
+                for hz, sec in (("3 weeks", "trade"), ("6 months", "invest"),
+                                ("12 months", "invest")):
+                    d = {"trade": 21, "invest": 90}[sec]
+                    tgt = atr * d ** 0.5 * tm
+                    true(not passes(atr, tgt, atr * sm, hz, sec),
+                         f"dropped ATR {atr} still passed at tgt {tgt:.1f}% "
+                         f"stop x{sm} ({hz})")
+
+
+@test
+def pre_gate_never_touches_holdings_value_or_results_names():
+    pg, cs = load("pregate"), _gate_costs()
+    import json as _j
+    import tempfile
+    d = tempfile.mkdtemp(prefix="pg_")
+    for name, doc in (
+            ("portfolio.json", {"positions": [{"ticker": "HOLD.NS"}]}),
+            ("open_calls.json", [{"ticker": "CALL.NS"}]),
+            ("value.json", {"candidates": [{"ticker": "VAL.NS"}]}),
+            ("earnings.json", {"reporters": [{"ticker": "RES.NS"}]})):
+        with open(os.path.join(d, name), "w") as f:
+            _j.dump(doc, f)
+    ex = pg.exempt_tickers(d)
+    eq(ex, {"HOLD.NS", "CALL.NS", "VAL.NS", "RES.NS"})
+    cfg = {"min_ticket_inr": 3000, "max_alloc_pct_per_trade": 10,
+           "max_alloc_pct_per_invest": 15}
+    sl = {"india": [{"ticker": t, "atr_pct": 0.2} for t in
+                    ("HOLD.NS", "CALL.NS", "VAL.NS", "RES.NS", "PLAIN.NS")]}
+    res = pg.evaluate(sl, ["india"], ex, cs, 35000, cfg)["india"]
+    eq([x["ticker"] for x in res["dropped"]], ["PLAIN.NS"],
+       "only the non-exempt impossible name is dropped")
+    eq(sorted(res["kept"]), ["CALL.NS", "HOLD.NS", "RES.NS", "VAL.NS"])
+
+
+@test
+def pre_gate_appears_in_the_funnel():
+    import json as _j
+    import tempfile
+    import datetime as _d
+    cs = _gate_costs()
+    true("pre_gate" in cs.GATE_LABELS, "GATE_LABELS needs the key")
+    eq(cs.gate_of("X.NS (pre-gate: nothing can pass)"), "pre_gate")
+    d = tempfile.mkdtemp(prefix="fn_")
+    today = _d.date.today().isoformat()
+    with open(os.path.join(d, "pre_gate.json"), "w") as f:
+        _j.dump({"date": today, "markets": {"india": {
+            "date": today, "dropped": [{"ticker": "A", "why": "x"},
+                                       {"ticker": "B", "why": "y"}]}}}, f)
+    with open(os.path.join(d, "shortlist.json"), "w") as f:
+        _j.dump({"date": today, "markets": ["india"],
+                 "india": [{"ticker": "A"}, {"ticker": "B"}, {"ticker": "C"}],
+                 "us": [{"ticker": "STALE"}]}, f)
+    old = cs.OUT
+    cs.OUT = d
+    try:
+        fn = cs.build_funnel({"date": today}, 0, [], 0)
+        eq(fn["dropped_by_gate"].get("pre_gate"), 2)
+        eq(fn["screened"], 3, "a carried-over market is not counted as screened")
+        fu = cs.build_funnel({"date": today, "us_regime": "x"}, 0, [], 0)
+        eq(fu["dropped_by_gate"].get("pre_gate"), None,
+           "the India drops are not charged to the US funnel")
+    finally:
+        cs.OUT = old
+    src = open(os.path.join(SCRIPTS, "send_telegram.py"),
+               encoding="utf-8").read()
+    eq(src.count('"pre_gate":'), 2, "both funnel renderers label the gate")
+
+
+def _brief_fixture(tmp: str) -> str:
+    import json as _j
+    os.makedirs(os.path.join(tmp, "data"), exist_ok=True)
+    with open(os.path.join(tmp, "data", "lessons.md"), "w") as f:
+        f.write("L1 [2026-11-13, 3 cases]: demo lesson.\n")
+    docs = {
+        "shortlist.json": {"date": "2026-11-26", "markets": ["india", "us"],
+                           "india": [{"ticker": "A.NS", "name": "Alpha",
+                                      "price": 100, "atr_pct": 3.0}],
+                           "us": [{"ticker": "MSFT", "name": "Microsoft",
+                                   "price": 400, "atr_pct": 1.5}]},
+        "market_context.json": {"regimes": {"india": {"state": "BULLISH"},
+                                            "us": {"state": "BULLISH"}},
+                                "indices": [], "headlines": [],
+                                "data_quality": {"news_blind": False}},
+        "portfolio.json": {"positions": [{"ticker": "H.NS", "qty": 1,
+                                          "avg_cost": 10, "last_price": 11}]},
+        "open_calls.json": [], "earnings.json": {"reporters": [],
+                                                 "upcoming": []},
+        "value.json": {"candidates": []}, "ipo.json": {"ipos": []},
+        "capital.json": {"capital_inr": 1000},
+        "lifecycle.json": {"assets": {}}}
+    for n, doc in docs.items():
+        with open(os.path.join(tmp, n), "w") as f:
+            _j.dump(doc, f)
+    return tmp
+
+
+@test
+def analyst_brief_contains_every_field_the_prompts_name():
+    import re
+    import tempfile
+    br = load("brief")
+    tmp = _brief_fixture(tempfile.mkdtemp(prefix="brief_"))
+    named = set()
+    for name in ("analyst_prompt_daily.md", "analyst_prompt_us.md"):
+        text = open(os.path.join(SCRIPTS, name), encoding="utf-8").read()
+        got = set(re.findall(r"`brief\.([a-z_]+)`", text))
+        true(got, f"{name} must name the brief fields it uses")
+        named |= got
+    for kind in ("india", "us"):
+        b = br.build(kind, out=tmp, root=tmp, cfg={}, today="2026-11-26",
+                     pre_gate_dropped=[])
+        for field in sorted(named):
+            true(field in b, f"prompt names brief.{field} but the "
+                 f"{kind} brief has no such field")
+    b = br.build("india", out=tmp, root=tmp, cfg={}, today="2026-11-26",
+                 pre_gate_dropped=[{"ticker": "A.NS", "why": "x"}])
+    eq(b["candidates"], [], "pre-gated names are not in the brief")
+    eq(b["pre_gate"][0]["ticker"], "A.NS", "but the brief says what was cut")
+    eq(b["lessons"][0][:2], "L1", "lessons travel verbatim")
+    eq(br.build("us", out=tmp, root=tmp, cfg={}, today="2026-11-26",
+                pre_gate_dropped=[])["candidates"][0]["ticker"], "MSFT",
+       "the US brief carries the US list")
+
+
+@test
+def research_cache_expires_and_is_pruned():
+    import datetime as _d
+    import json as _j
+    import tempfile
+    rs = load("research")
+    d = tempfile.mkdtemp(prefix="rc_")
+    cdir = os.path.join(d, "research_cache")
+    os.makedirs(cdir)
+    now = _d.datetime(2026, 11, 26, 12, 0)
+
+    def put(name, as_of, **over):
+        note = {"as_of": as_of, "summary": "s", "key_facts": ["f"],
+                "sources": ["u"], **over}
+        with open(os.path.join(cdir, name), "w") as f:
+            _j.dump(note, f)
+    put("FRESH.NS.json", (now - _d.timedelta(hours=5)).isoformat())
+    put("AGED.NS.json", (now - _d.timedelta(hours=30)).isoformat())
+    put("OLD.NS.json", (now - _d.timedelta(days=4)).isoformat())
+    put("FUTURE.NS.json", (now + _d.timedelta(hours=9)).isoformat())
+    put("EMPTY.NS.json", now.isoformat(), summary="  ")
+    with open(os.path.join(cdir, "BAD.NS.json"), "w") as f:
+        f.write("{not json")
+    n = rs.load("FRESH.NS", d)
+    true(rs.is_fresh(n, 18, now), "5h old is fresh at 18h")
+    true(not rs.is_fresh(rs.load("AGED.NS", d), 18, now),
+         "30h old is aged: search again, but the note still exists")
+    true(not rs.is_fresh(rs.load("FUTURE.NS", d), 18, now),
+         "a note from the future (clock error) is never fresh")
+    eq(rs.load("EMPTY.NS", d), None, "a note with no summary is invalid")
+    idx = rs.index(d, 18, now)
+    eq(idx["FRESH.NS"]["fresh"], True)
+    eq(idx["AGED.NS"]["fresh"], False)
+    r = rs.prune(d, 3, now)
+    eq(r["kept"], 2, "fresh and aged-but-under-3-days survive")
+    eq(r["expired"], 2, "older than 3 days, and the future-dated one, go")
+    eq(r["malformed"], 2, "unparseable and empty notes are deleted")
+    eq(sorted(os.listdir(cdir)), ["AGED.NS.json", "FRESH.NS.json"])
+    eq(rs.filename("^NSEI"), "_NSEI.json", "tickers become safe file names")
+    eq(rs.filename("../x"), ".._x.json", "no path escapes the cache folder")
+
+
+@test
+def lite_mode_still_sends_a_report_and_says_so():
+    import datetime as _d
+    import json as _j
+    import tempfile
+    br, st = load("brief"), load("send_telegram")
+    cfg = {"lite_mode": True, "lite_alert_proximity_pct": 3}
+    quiet = {"date": "2026-11-26", "market": "india",
+             "regimes": {"india": {"state": "BULLISH"}},
+             "screen": {"date": "2026-11-26", "markets": ["india"]},
+             "candidates": [], "value_candidates": [], "ipo": {},
+             "results": {"reporters": [], "upcoming": []},
+             "holdings": [{"ticker": "H.NS", "name": "Hardwell Limited"}],
+             "open_calls": [{"ticker": "C.NS", "last_price": 100,
+                             "stop_loss": 80, "target_1": 130}]}
+    is_lite, why = br.lite_decision(quiet, [{"title": "Oil prices drift"}], cfg)
+    eq(is_lite, True, why)
+
+    def full(**over):
+        b = {**quiet, **over}
+        return br.lite_decision(b, [{"title": "x"}], cfg)
+    eq(full(candidates=[{"ticker": "Z"}])[0], False, "a candidate")
+    eq(full(value_candidates=[{"ticker": "Z"}])[0], False, "a value name")
+    eq(full(ipo={"any_actionable": True})[0], False, "a live IPO")
+    eq(full(results={"reporters": [{"ticker": "H.NS"}],
+                     "upcoming": []})[0], False, "a holding with results")
+    eq(full(screen={"date": "2026-11-25", "markets": ["india"]})[0], False,
+       "a stale screen is never a quiet day")
+    eq(full(screen={"date": "2026-11-26", "markets": ["us"]})[0], False,
+       "a screen that skipped this market is not a quiet day")
+    eq(full(open_calls=[{"ticker": "C.NS", "last_price": 100,
+                         "stop_loss": 99, "target_1": 130}])[0], False,
+       "an open call near its stop is an alert")
+    eq(br.lite_decision(quiet, [{"title": "Hardwell bags big order"}],
+                        cfg)[0], False, "a holding in the news")
+    eq(br.lite_decision(quiet, [], {"lite_mode": False})[0], False,
+       "lite_mode off")
+    # the report is ALWAYS sent and says it is a lite one
+    d = tempfile.mkdtemp(prefix="lite_")
+    old = st.OUT
+    st.OUT = d
+    try:
+        today = _d.date.today().isoformat()
+        with open(os.path.join(d, "lite_run.json"), "w") as f:
+            _j.dump({"kind": "india", "date": today,
+                     "reasons": ["quiet"]}, f)
+        text = " ".join(st.lite_lines("india"))
+        true("lite run" in text and "nothing needed full research today"
+             in text, "the message must say it is a lite run")
+        eq(st.lite_lines("us"), [], "a US report is not labelled by the "
+           "India run")
+        with open(os.path.join(d, "lite_run.json"), "w") as f:
+            _j.dump({"kind": "india", "date": "2020-01-01"}, f)
+        eq(st.lite_lines("india"), [], "yesterday's lite flag is ignored")
+    finally:
+        st.OUT = old
+    for script in ("run_daily.sh", "run_us.sh"):
+        src = open(os.path.join(SCRIPTS, script), encoding="utf-8").read()
+        i = src.index("brief.py lite")
+        branch = src[i:src.index("\nfi\n", i)]
+        true("exit" not in branch, f"{script}: the lite branch must not "
+             f"exit before the report is built and sent")
+        true("send_telegram.py" in src[i:], f"{script}: lite still sends")
+    true("lite_lines(" in open(os.path.join(SCRIPTS, "send_telegram.py"),
+                               encoding="utf-8").read().split(
+        "def daily()")[1], "daily() must render the lite line")
+
+
+_CLI_JSON = (
+    '{"duration_api_ms":1271,"stop_reason":"end_turn","session_id":"s",'
+    '"total_cost_usd":0.00496804,"usage":{"input_tokens":2,'
+    '"cache_creation_input_tokens":24357,"cache_read_input_tokens":9444,'
+    '"output_tokens":4,"server_tool_use":{"web_search_requests":3,'
+    '"web_fetch_requests":0},"service_tier":"standard"},"is_error":false,'
+    '"num_turns":31,"subtype":"success","result":"OK","type":"result",'
+    '"duration_ms":463000}')
+
+
+@test
+def usage_logger_parses_cli_json():
+    import json as _j
+    import tempfile
+    us = load("usage")
+    r = us.parse_cli_json(_CLI_JSON)
+    eq(r["ok"], True)
+    eq(r["turns"], 31)
+    eq((r["input_tokens"], r["output_tokens"]), (2, 4))
+    eq((r["cache_read"], r["cache_write"]), (9444, 24357))
+    close(r["cost_usd"], 0.005, 0.0001)
+    eq(r["web_searches"], 3)
+    capped = _j.loads(_CLI_JSON)
+    capped["subtype"] = "error_max_turns"
+    capped["is_error"] = True
+    r2 = us.parse_cli_json(_j.dumps(capped))
+    eq(r2["ok"], False, "a run cut off by --max-turns is not a success")
+    eq(r2["subtype"], "error_max_turns")
+    eq(us.parse_cli_json("Error: not logged in")["ok"], False)
+    eq(us.parse_cli_json("")["ok"], False, "empty output never raises")
+    eq(us.parse_cli_json("log line\n" + _CLI_JSON)["turns"], 31,
+       "a log line before the JSON still parses")
+    eq(us.parse_cli_json(_j.dumps([{"type": "system"}, _j.loads(
+        _CLI_JSON)]))["turns"], 31, "event-list output parses too")
+    # a full record: begin -> stage -> claude -> end -> line
+    d = tempfile.mkdtemp(prefix="usage_")
+    jp = os.path.join(d, "c.json")
+    with open(jp, "w") as f:
+        f.write(_CLI_JSON)
+    with open(os.path.join(d, "report.json"), "w") as f:
+        _j.dump({"ideas": [{"t": 1}], "holdings_review": [1, 2, 3],
+                 "funnel": {"considered": 5,
+                            "dropped_by_gate": {"pre_gate": 2}}}, f)
+    us.begin("india", d)
+    us.stage("screener", 0, 291.4, 4_100_000, d)
+    us.claude("opus", jp, 40, d)
+    rec = us.end("india", True, d)
+    eq(rec["claude"]["turns"], 31)
+    eq(rec["output"], {"candidates": 5, "published": 1, "holdings": 3,
+                       "pre_gate": 2})
+    eq(rec["stages"][0]["net_bytes"], 4_100_000)
+    eq(len(us.runs(d)), 1)
+    true("Last 1 runs" in us.line(5, d) and "31 Claude turns" in us.line(5, d),
+         us.line(5, d))
+    true(not os.path.exists(os.path.join(d, "usage_run.json")),
+         "the in-progress record is removed")
+    # --max-turns right-sizing: p90 x 1.25, never above the ceiling, never
+    # tightened while any run hit the cap, never with too few runs
+    for n in (20, 22, 24, 26, 28, 30, 32, 34, 36, 38):
+        us.begin("us", d)
+        us.claude("opus", jp, 35, d)
+        run = us._read(os.path.join(d, "usage_run.json"), {})
+        run["claude"][0]["turns"] = n
+        us._write(os.path.join(d, "usage_run.json"), run)
+        us.end("us", True, d)
+    eq(us.turns_for("us", 35, 5, d), 35, "p90 38 x 1.25 exceeds the ceiling: "
+       "the ceiling stays")
+    eq(us.turns_for("india", 40, 5, d), 40, "one run is too few to tighten")
+    d2 = tempfile.mkdtemp(prefix="usage2_")
+    for n in (10, 11, 12, 12, 13, 14):
+        us.begin("india", d2)
+        us.claude("opus", jp, 40, d2)
+        run = us._read(os.path.join(d2, "usage_run.json"), {})
+        run["claude"][0]["turns"] = n
+        run["claude"][0]["hit_turn_cap"] = False
+        us._write(os.path.join(d2, "usage_run.json"), run)
+        us.end("india", True, d2)
+    got = us.turns_for("india", 40, 5, d2)
+    true(14 <= got <= 20, f"p90 14 x 1.25 = about 18, got {got}")
+    us.begin("india", d2)
+    us.claude("opus", jp, 14, d2)
+    run = us._read(os.path.join(d2, "usage_run.json"), {})
+    run["claude"][0]["turns"] = 14
+    run["claude"][0]["hit_turn_cap"] = True
+    us._write(os.path.join(d2, "usage_run.json"), run)
+    us.end("india", True, d2)
+    eq(us.turns_for("india", 40, 5, d2), 40,
+       "a run that hit the cap says nothing about how many turns it needs")
+
+
+def _claude_loop_run(script: str, write_report: bool, tmp: str) -> tuple:
+    """Run the REAL claude loop from a run script against a fake `claude`
+    that prints CLI-style JSON on stdout and (optionally) writes the report
+    file, exactly as the real CLI does. Returns (ANALYSIS_OK, json_text)."""
+    import subprocess
+    src = open(os.path.join(SCRIPTS, script), encoding="utf-8").read()
+    a = src.index("ANALYSIS_OK=0")
+    b = src.index('[ "$ANALYSIS_OK" -eq 1 ]')
+    report = "report_us.json" if "us" in script else "report.json"
+    os.makedirs(os.path.join(tmp, "out"), exist_ok=True)
+    fake = os.path.join(tmp, "bin")
+    os.makedirs(fake, exist_ok=True)
+    with open(os.path.join(fake, "claude"), "w") as f:
+        f.write("#!/usr/bin/env bash\n"
+                + (f"echo '{{\"x\":1}}' > out/{report}\n"
+                   if write_report else "")
+                + f"echo '{_CLI_JSON}'\n")
+    os.chmod(os.path.join(fake, "claude"), 0o755)
+    harness = (
+        'set -u\nMODEL=m\nFALLBACKS=""\nLOG=/dev/null\nMAXT=40\n'
+        'PROMPT=p\nusage_claude() { :; }\n' + src[a:b]
+        + '\necho "OK=$ANALYSIS_OK"\n')
+    res = subprocess.run(["bash", "-c", harness], cwd=tmp, capture_output=True,
+                         text=True,
+                         env={**os.environ, "PATH": fake + os.pathsep
+                              + os.environ["PATH"]})
+    ok = [ln for ln in res.stdout.splitlines() if ln.startswith("OK=")][-1]
+    try:
+        js = open(os.path.join(tmp, "out", "claude_last.json")).read()
+    except OSError:
+        js = ""
+    return ok, js
+
+
+@test
+def run_scripts_still_detect_report_success_with_json_output():
+    import tempfile
+    for script in ("run_daily.sh", "run_us.sh"):
+        src = open(os.path.join(SCRIPTS, script), encoding="utf-8").read()
+        true("--output-format json" in src, f"{script} logs usage as JSON")
+        true('>"$CJSON"' in src and "-s out/report" in src,
+             f"{script}: JSON goes to its own file, success is the report file")
+        ok, js = _claude_loop_run(script, True, tempfile.mkdtemp(prefix="cl_"))
+        eq(ok, "OK=1", f"{script}: report written -> success")
+        true('"num_turns":31' in js, "the JSON landed in out/claude_last.json")
+        ok, _ = _claude_loop_run(script, False, tempfile.mkdtemp(prefix="cl_"))
+        eq(ok, "OK=0", f"{script}: JSON on stdout alone must NOT count as "
+           "success; only the report file does")
+    w = open(os.path.join(SCRIPTS, "run_weekly.sh"), encoding="utf-8").read()
+    true("--output-format json" in w and "-s out/week_ahead.json" in w)
+
+
+@test
+def price_store_is_never_synced_or_committed():
+    """data/prices.db is a regenerable cache: state.py must not dump it,
+    sync.sh must not push it, and the whole data/ folder stays gitignored."""
+    state = open(os.path.join(SCRIPTS, "state.py"), encoding="utf-8").read()
+    true("prices" not in state, "state.py must not back the price store up")
+    sync = open(os.path.join(SCRIPTS, "sync.sh"), encoding="utf-8").read()
+    true("prices" not in sync, "sync.sh must not push the price store")
+
+
+@test
+def lifecycle_cache_ttl_follows_the_kind_of_name():
+    lc = load("lifecycle")
+    musts = {"HOLD.NS"}
+    eq(lc.cache_ttl_hours("HOLD.NS", musts, 7), 20, "holdings: 20h")
+    eq(lc.cache_ttl_hours("CAND.NS", musts, 7), 168, "candidates: 7 days")
+    eq(lc.cache_ttl_hours("CAND.NS", musts, 3), 72, "configurable")
 
 # ---------------------------------------------------------------- runner
 def main() -> int:

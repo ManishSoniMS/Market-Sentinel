@@ -50,7 +50,18 @@ CREATE TABLE IF NOT EXISTS calls (
   last_price REAL, updated TEXT, exit_reason TEXT,
   ruleset_version TEXT, tracked INTEGER DEFAULT 1,
   hold_days INTEGER,
-  setup TEXT DEFAULT 'general'
+  setup TEXT DEFAULT 'general',
+  tier TEXT DEFAULT 'published',
+  regime_state TEXT
+);
+CREATE TABLE IF NOT EXISTS value_tranches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pub_date TEXT, ticker TEXT, name TEXT, setup TEXT DEFAULT 'value',
+  tranche_no INTEGER, planned_inr REAL, level_price REAL, drop_pct REAL,
+  deadline TEXT, ref_price REAL, fair_mid REAL,
+  status TEXT DEFAULT 'PENDING',      -- PENDING | FILLED | CANCELLED
+  fill_date TEXT, fill_price REAL, fill_reason TEXT,
+  nifty_at_fill REAL, last_price REAL, updated TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
@@ -68,10 +79,18 @@ def db() -> sqlite3.Connection:
                      ("hold_days", "INTEGER"),
                      # which setup produced the call; every row that predates
                      # the column is 'general' (post_earnings did not exist)
-                     ("setup", "TEXT DEFAULT 'general'")):
+                     ("setup", "TEXT DEFAULT 'general'"),
+                     # 'published' = the system endorsed it; 'near_miss' =
+                     # failed a quality gate and was shown as YOUR CALL.
+                     # Every earlier row was published.
+                     ("tier", "TEXT DEFAULT 'published'"),
+                     # the market regime state the call was published into
+                     # (BEARISH/NEUTRAL/RECOVERY/BULLISH); older rows are NULL
+                     ("regime_state", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {ddl}")
     conn.execute("UPDATE calls SET setup='general' WHERE setup IS NULL")
+    conn.execute("UPDATE calls SET tier='published' WHERE tier IS NULL")
     conn.commit()
     conn.row_factory = sqlite3.Row
     return conn
@@ -117,15 +136,19 @@ def log_report() -> None:
     # performance is never reported on leverage you could not deploy.
     open_tracked = conn.execute(
         "SELECT COUNT(*) c FROM calls WHERE status IN ('PENDING','TRIGGERED')"
-        " AND COALESCE(tracked,1)=1").fetchone()["c"]
+        " AND COALESCE(tracked,1)=1 AND COALESCE(tier,'published')="
+        "'published'").fetchone()["c"]
     slots = max(0, MAX_OPEN - open_tracked)
     ideas = sorted(rep.get("ideas", []),
                    key=lambda x: (x.get("net_risk_reward") or 0), reverse=True)
     n = 0
+    n_value = log_value(conn, rep)
+    ideas = [i for i in ideas if i.get("section") != "value"]
     for rank, i in enumerate(ideas):
         dup = conn.execute(
             "SELECT 1 FROM calls WHERE ticker=? AND status IN "
-            "('PENDING','TRIGGERED')",
+            "('PENDING','TRIGGERED') AND COALESCE(tier,'published')="
+            "'published'",
             (i["ticker"],),
         ).fetchone()
         if dup:
@@ -134,8 +157,8 @@ def log_report() -> None:
             """INSERT INTO calls (pub_date, section, ticker, name, action,
                currency, entry_lo, entry_hi, stop_loss, target_1, target_2,
                validity_days, alloc_pct, risk_tier, conviction, updated,
-               ruleset_version, tracked, hold_days, setup)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               ruleset_version, tracked, hold_days, setup, tier, regime_state)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'published',?)""",
             (
                 rep["date"], i["section"], i["ticker"], i.get("name", ""),
                 i.get("action", "BUY"), i.get("currency", "INR"),
@@ -146,16 +169,207 @@ def log_report() -> None:
                 EPOCH, 1 if rank < slots else 0, i.get("hold_days"),
                 "post_earnings" if i.get("setup") == "post_earnings"
                 else "general",
+                i.get("regime_state"),
             ),
         )
         n += 1
+    n_nm = log_near_misses(conn, rep)
     conn.commit()
-    print(f"[tracker] logged {n} new calls")
+    print(f"[tracker] logged {n} new calls"
+          + (f" + {n_nm} near-miss paper call(s)" if n_nm else "")
+          + (f" + {n_value} value tranche(s)" if n_value else ""))
+
+
+def log_near_misses(conn, rep: dict) -> int:
+    """Track YOUR CALL ideas as paper calls (tier near_miss, tracked=0 so
+    they never touch the model book). This is how the system learns whether a
+    quality gate is too strict: near-misses that beat published ideas over 20+
+    closed calls mean a gate is wrong."""
+    n = 0
+    for nm in rep.get("near_misses") or []:
+        i = nm.get("idea") or nm
+        z = i.get("entry_zone") or nm.get("entry_zone")
+        if not z or i.get("stop_loss") is None or i.get("target_1") is None:
+            continue
+        if conn.execute(
+                "SELECT 1 FROM calls WHERE ticker=? AND status IN "
+                "('PENDING','TRIGGERED')", (nm["ticker"],)).fetchone():
+            continue                    # never stack on any live call
+        conn.execute(
+            """INSERT INTO calls (pub_date, section, ticker, name, action,
+               currency, entry_lo, entry_hi, stop_loss, target_1, target_2,
+               validity_days, alloc_pct, risk_tier, conviction, updated,
+               ruleset_version, tracked, hold_days, setup, tier, regime_state)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,'near_miss',?)""",
+            (rep["date"], i.get("section", "trade"), nm["ticker"],
+             i.get("name", ""), i.get("action", "BUY"),
+             i.get("currency", "INR"), z[0], z[1], i["stop_loss"],
+             i["target_1"], i.get("target_2"),
+             0 if i.get("section") == "short" else i.get("validity_days", 5),
+             i.get("alloc_pct", 5), i.get("risk_tier", "MEDIUM"),
+             i.get("conviction", "MEDIUM"), rep["date"], EPOCH,
+             i.get("hold_days"),
+             "post_earnings" if i.get("setup") == "post_earnings"
+             else "general", i.get("regime_state")))
+        n += 1
+    return n
+
+
+
+
+# ----------------------------------------------------------- value tranches
+def log_value(conn, rep: dict) -> int:
+    """A value idea has no swing stop and no hit-rate target, so it is NOT a
+    row in `calls` (evaluate() would crash on a missing stop). Each staged
+    buy is its own row here, tracked separately, because the question is how
+    each entry did against NIFTY, not whether a target was touched."""
+    n = 0
+    for i in rep.get("ideas") or []:
+        v = i.get("value") or {}
+        if i.get("section") != "value" or not v.get("tranches"):
+            continue
+        if conn.execute(
+                "SELECT 1 FROM value_tranches WHERE ticker=? AND status IN "
+                "('PENDING','FILLED')", (i["ticker"],)).fetchone():
+            continue                    # one live staged buy per name
+        deadline = (dt.date.fromisoformat(rep["date"])
+                    + dt.timedelta(days=int(v.get("tranche_days", 30)))
+                    ).isoformat()
+        for t in v["tranches"]:
+            now = t.get("drop_pct", 0) == 0
+            conn.execute(
+                """INSERT INTO value_tranches (pub_date, ticker, name, setup,
+                   tranche_no, planned_inr, level_price, drop_pct, deadline,
+                   ref_price, fair_mid, status, fill_date, fill_price,
+                   fill_reason, updated)
+                   VALUES (?,?,?, 'value', ?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (rep["date"], i["ticker"], i.get("name", ""), t["n"],
+                 t["amount_inr"], t["level"], t.get("drop_pct", 0), deadline,
+                 v.get("price"), v.get("fair_mid"),
+                 "FILLED" if now else "PENDING",
+                 rep["date"] if now else None,
+                 t["level"] if now else None,
+                 "at publication" if now else None, rep["date"]))
+            n += 1
+    return n
+
+
+def fill_decision(tr: dict, bars: list, today: str):
+    """(fill_date, fill_price, reason) or None, for one PENDING tranche.
+
+    `bars` = [(iso_date, open, low, close)] after publication. A tranche is
+    filled when the price reaches its level (low <= level; a gap below the
+    level fills at the open), or at the close of the first session on/after
+    its deadline, whichever comes first. Pure, so it is testable."""
+    for d, o, lo, c in bars:
+        if d <= tr["pub_date"]:
+            continue
+        if lo <= tr["level_price"]:
+            return d, min(tr["level_price"], o), "price reached its level"
+        if d >= tr["deadline"]:
+            return d, c, "time limit reached"
+    return None
+
+
+def bench_return(series: list, fill_date: str, months: int):
+    """% move of [(iso_date, close)] from the fill date to `months` later,
+    or None if that date has not arrived yet (never a partial figure)."""
+    start = next((c for d, c in series if d >= fill_date), None)
+    end_d = (dt.date.fromisoformat(fill_date)
+             + dt.timedelta(days=round(months * 30.4))).isoformat()
+    if start is None or not series or series[-1][0] < end_d:
+        return None
+    end = next((c for d, c in series if d >= end_d), None)
+    return round((end / start - 1) * 100, 2) if end else None
+
+
+def evaluate_value() -> None:
+    conn = db()
+    conn.row_factory = sqlite3.Row
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM value_tranches WHERE status IN ('PENDING','FILLED') "
+        "AND COALESCE(setup,'value')='value'")]
+    if not rows:
+        return
+    today = dt.date.today().isoformat()
+
+    def bars_of(sym, start):
+        try:
+            h = yf.download(sym, start=start, interval="1d", progress=False,
+                            auto_adjust=True)
+            if hasattr(h.columns, "levels"):
+                h.columns = h.columns.get_level_values(0)
+            h = h.dropna()
+            return [(i.date().isoformat(), float(r["Open"]), float(r["Low"]),
+                     float(r["Close"])) for i, r in h.iterrows()]
+        except Exception:  # noqa: BLE001
+            return []
+    nifty = None
+    for r in rows:
+        bars = bars_of(r["ticker"], r["pub_date"])
+        if not bars:
+            continue
+        last = bars[-1][3]
+        if r["status"] == "PENDING":
+            hit = fill_decision(r, bars, today)
+            if hit:
+                if nifty is None:
+                    nifty = bars_of("^NSEI", min(x["pub_date"] for x in rows))
+                nf = next((c for d, o, lo, c in nifty if d >= hit[0]), None)
+                conn.execute(
+                    "UPDATE value_tranches SET status='FILLED', fill_date=?, "
+                    "fill_price=?, fill_reason=?, nifty_at_fill=? WHERE id=?",
+                    (hit[0], hit[1], hit[2], nf, r["id"]))
+        conn.execute("UPDATE value_tranches SET last_price=?, updated=? "
+                     "WHERE id=?", (round(last, 4), today, r["id"]))
+    conn.commit()
+    print(f"[tracker] value tranches evaluated: {len(rows)}")
+
+
+def value_book() -> list:
+    """Filled tranches with return since fill and vs NIFTY since fill, plus
+    the 3/6/12-month figures once those dates have arrived."""
+    conn = db()
+    conn.row_factory = sqlite3.Row
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM value_tranches WHERE status='FILLED' "
+        "AND fill_price IS NOT NULL ORDER BY fill_date")]
+    if not rows:
+        return []
+    try:
+        h = yf.download("^NSEI", start=min(r["fill_date"] for r in rows),
+                        interval="1d", progress=False, auto_adjust=True)
+        if hasattr(h.columns, "levels"):
+            h.columns = h.columns.get_level_values(0)
+        h = h.dropna()
+        ser = [(i.date().isoformat(), float(v)) for i, v in h["Close"].items()]
+    except Exception:  # noqa: BLE001
+        ser = []
+    out = []
+    for r in rows:
+        ret = (round((r["last_price"] / r["fill_price"] - 1) * 100, 2)
+               if r.get("last_price") and r["fill_price"] else None)
+        nf = r.get("nifty_at_fill") or next(
+            (c for d, c in ser if d >= r["fill_date"]), None)
+        nret = (round((ser[-1][1] / nf - 1) * 100, 2)
+                if ser and nf else None)
+        out.append({"ticker": r["ticker"], "tranche": r["tranche_no"],
+                    "fill_date": r["fill_date"], "fill_price": r["fill_price"],
+                    "return_pct": ret, "nifty_pct": nret,
+                    "vs_nifty_pts": (round(ret - nret, 2)
+                                     if ret is not None and nret is not None
+                                     else None),
+                    "planned_inr": r["planned_inr"]})
+    return out
 
 
 # -------------------------------------------------------------- evaluate
 def evaluate() -> None:
     conn = db()
+    try:
+        evaluate_value()
+    except Exception as e:  # noqa: BLE001
+        print(f"[tracker] value tranche evaluation failed: {e}")
     rows = conn.execute(
         "SELECT * FROM calls WHERE status IN ('PENDING','TRIGGERED')"
     ).fetchall()
@@ -342,7 +556,7 @@ def export_open() -> None:
     conn = db()
     rows = conn.execute(
         "SELECT * FROM calls WHERE status IN ('PENDING','TRIGGERED') "
-        "ORDER BY pub_date"
+        "AND COALESCE(tier,'published')='published' ORDER BY pub_date"
     ).fetchall()
     data = [dict(r) for r in rows]
     with open(os.path.join(OUT, "open_calls.json"), "w") as f:
@@ -355,7 +569,8 @@ def export_closed() -> None:
     conn = db()
     week_ago = (dt.date.today() - dt.timedelta(days=7)).isoformat()
     rows = conn.execute(
-        "SELECT * FROM calls WHERE (close_date >= ? OR "
+        "SELECT * FROM calls WHERE COALESCE(tier,'published')='published' "
+        "AND (close_date >= ? OR "
         "(status='EXPIRED' AND updated >= ?)) ORDER BY close_date",
         (week_ago, week_ago),
     ).fetchall()

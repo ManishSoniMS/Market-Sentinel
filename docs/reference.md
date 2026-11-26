@@ -22,6 +22,28 @@ bash scripts/run_us.sh --force         # ignore the clock and calendar
 bash scripts/run_weekly.sh             # scorecard + week ahead, safe any day
 ```
 
+### Resource use
+
+```bash
+python3 scripts/usage.py show                # last 10 runs: wall time, Claude turns, tokens, output measures
+python3 scripts/usage.py line                # the weekly review's one-line summary
+python3 scripts/usage.py turns india         # the --max-turns the next run will use (config ceiling, p90 x 1.25 once enough runs)
+python3 scripts/usage.py begin india         # run scripts only: open a run record
+python3 scripts/usage.py stage NAME RC SECS  # run scripts only: record one stage
+python3 scripts/usage.py claude MODEL FILE N # run scripts only: record one `claude -p --output-format json` call
+python3 scripts/usage.py end india ok        # run scripts only: append the run to out/usage.jsonl
+python3 scripts/usage.py netbytes            # network bytes since boot (Linux/Android only)
+python3 scripts/prices.py status             # rows, tickers and newest date in data/prices.db
+python3 scripts/prices.py show TICKER        # cached tail of one ticker
+python3 scripts/pregate.py [india|us|both]   # candidates no setup could pass -> out/pre_gate.json
+python3 scripts/brief.py build india         # write out/analyst_brief.json
+python3 scripts/brief.py lite india          # same, then exit 0 when it is a quiet day (lite run)
+python3 scripts/research.py prune            # delete expired and malformed research notes
+python3 scripts/research.py list             # cached notes and their age
+bash scripts/ab_check.sh [OLD_REF]           # old vs new pipeline on the same day, deterministic parts
+python3 scripts/screener.py --markets india  # screen one market only (india, us, or india,us)
+```
+
 ### Check health
 
 ```bash
@@ -47,6 +69,9 @@ python3 scripts/market_calendar.py us_gate   # would this moment run?
 ```bash
 python3 scripts/portfolio.py show            # open positions in the terminal
 python3 scripts/portfolio.py poll            # read Telegram commands
+python3 scripts/portfolio.py listen          # long-poll Telegram, answer within seconds (inside terminal.listen_hours)
+python3 scripts/terminal.py des RELIANCE     # any terminal command from a shell: des fa rv gp hp eqs wei most eco ern n port dvd
+python3 scripts/pricecache.py show TICKER    # print the cached tail of a price history
 python3 scripts/portfolio.py check           # full ledger diagnostic
 python3 scripts/portfolio.py export          # → out/portfolio.json
 python3 scripts/portfolio.py list [n|trades|cash|ipo|voided]
@@ -61,6 +86,7 @@ python3 scripts/plan.py sell RELIANCE.NS 18 1650
 python3 scripts/plan.py buy  AAPL 10000 200 usd
 python3 scripts/plan.py taxbook              # this FY
 python3 scripts/plan.py taxbook 2025-26      # a specific FY
+python3 scripts/plan.py capital              # write out/capital.json: the one planning-capital number
 
 python3 scripts/costs.py table               # round-trip cost by ticket size
 ```
@@ -77,9 +103,14 @@ python3 scripts/earnings.py enrich          # growth %, stance, held-company cov
 python3 scripts/lifecycle.py build           # dossiers for today's assets
 python3 scripts/lifecycle.py show            # ranked durability table
 python3 scripts/lifecycle.py one INFY.NS     # full dossier for one asset
+python3 scripts/lifecycle.py universe [N]    # Sunday: dossiers for the whole India universe (7-day cache, resumable)
+python3 scripts/value.py                     # value screen -> out/value.json (then prints the candidates)
+python3 scripts/value.py show                # print out/value.json
+python3 scripts/lessons.py check             # are lessons dated, scoped to a regime state, and fresh? (never edits the file)
 
 python3 scripts/risk.py analyse              # factor, VaR, stress tests
 python3 scripts/attribution.py report        # follow-through, MAE, P&L split
+python3 scripts/attribution.py diagnose      # why the portfolio is at a loss: market vs picks, per holding
 python3 scripts/scorecard.py                 # weekly performance
 python3 scripts/intl.py routes 50000         # cheapest global route
 python3 scripts/intl.py premium              # ETF premium vs NAV
@@ -113,8 +144,30 @@ Trades, cash and prices (full detail in the
 /deposit AMOUNT [usd]                    add cash to the wallet
 /withdraw AMOUNT [usd]                   record a withdrawal
 /fx [RATE|off]                           USD/INR rate used for US trades
+/diagnose                                why is my portfolio at a loss? market part vs pick part
+/card TICKER                             full idea card from today's report (NOT ENDORSED if it was YOUR CALL)
 /alias TICKER YAHOOSYM                   fix a broken price feed
 /price TICKER VALUE                      manual price when no feed exists
+```
+
+The Sentinel Terminal commands answer from local caches with no Claude call
+(full guide and example replies: [terminal.md](terminal.md)):
+
+```
+/des TICKER                              description: price, 52-week range, P/E, results date, your holding
+/fa TICKER                               4-5 year financials table and durability score
+/rv TICKER                               same-industry peers ranked by P/E, P/B, ROE, growth
+/gp TICKER [3m|6m|1y]                    price chart with 20/50/200-day averages and levels
+/hp TICKER                               last 10 sessions: close, change, volume vs average
+/eqs [value|quality|momentum|dividend|near52wlow|results]   screens over the universe
+/wei                                     world indices, FX, commodities, BTC, regimes
+/most                                    top gainers, losers and volume spikes
+/eco                                     this week's economic and results calendar
+/ern TICKER                              last results, reaction, computed stance
+/n TICKER                                cached headlines mentioning the company
+/port                                    risk contribution vs weight, VaR, stress tests
+/dvd TICKER                              dividend history and yield
+/ask TICKER question                     one short Claude answer (off by default, Pro usage, capped daily)
 ```
 
 `/list`, `/delete ID [confirm]`, `/restore ID`, `/undo` and `/help [command|cli]`
@@ -204,7 +257,18 @@ market-sentinel/
 │   ├── analyst_prompt_weekly.md   the Sunday contract
 │   │
 │   ├── screener.py            quant screen + market context + regimes
-│   ├── lifecycle.py           past/present/future dossiers
+│   ├── lifecycle.py           past/present/future dossiers; `universe` builds them for every name
+│   ├── value.py               value screen, fair value, staged-buying plan, metals rebalance
+│   ├── terminal.py            Sentinel Terminal: /des /fa /rv /gp /hp /eqs /wei /most /eco /ern /n /port /dvd /ask, cache first
+│   ├── pricecache.py          out/price_cache.json: a year of close and volume per screened name
+│   ├── prices.py              data/prices.db: the one price store; first run backfills a year, later runs fetch only new days, split/dividend guard
+│   ├── usage.py               per-stage and per-Claude-call usage log (out/usage.jsonl), `show`, the weekly line, --max-turns sizing
+│   ├── lib_usage.sh           sourced by the run scripts: `stage`, `usage_begin`, `usage_claude`, `usage_end`
+│   ├── pregate.py             drops shortlist names no setup could pass the gates at (out/pre_gate.json)
+│   ├── brief.py               out/analyst_brief.json, and the lite-run decision
+│   ├── research.py            per-ticker research notes (out/research_cache/), expiry and pruning
+│   ├── ab_check.sh            old vs new pipeline on the same day, deterministic parts only
+│   ├── lessons.py             parses data/lessons.md: dates, regime states, staleness
 │   ├── earnings.py            fresh results, measured reaction, stances (out/earnings.json)
 │   ├── costs.py               cost models + the safety gates
 │   ├── plan.py                fees, tax, FIFO, FX, cash ledger
@@ -275,6 +339,85 @@ max_hold_days:
   crypto: 30
 ```
 
+### Regime states
+
+```yaml
+regime:
+  recovery_breadth_pct: 50         # share of the universe above its own 50DMA
+  recovery_lookback: 15            # sessions in which breadth must have crossed up
+  recovery_10d_return_pct: 5       # or the index's 10-session return
+  recovery_alloc_multiplier: 0.75  # swing longs in RECOVERY are x this size
+  patient_entry_x_atr_by_state:    # ATRs below price a long's zone must sit
+    BEARISH: 0.5
+    NEUTRAL: 0.5
+    RECOVERY: 0.25
+    BULLISH: 0.25
+```
+
+`screener.py` computes one state per market, in the order BEARISH, RECOVERY,
+BULLISH, plus NEUTRAL, and writes `breadth_pct` and `recovery_triggers` into
+`regimes.<market>` of `out/market_context.json`. RECOVERY overrides BEARISH
+and NEUTRAL when the index is above its 20-day and 50-day averages while the
+50-day average still falls, **or** breadth crossed above
+`recovery_breadth_pct` within `recovery_lookback` sessions, **or** the index
+rose more than `recovery_10d_return_pct` in 10 sessions.
+`geometry.patient_entry_x_atr` stays as the fallback for a missing state. Each
+call records the state it was published into (`calls.regime_state`), and the
+weekly review reports day-one-red by state.
+
+### Value
+
+```yaml
+terminal:
+  ask_enabled: false            # /ask is the one command that spends Pro usage
+  ask_model: "haiku"            # cheapest model, used only by /ask
+  ask_daily_limit: 5            # /ask calls per day
+  listen_hours: "07:00-23:30"   # IST window in which `portfolio.py listen` runs, then exits
+```
+
+`terminal.*` is explained in [terminal.md](terminal.md).
+
+```yaml
+value:
+  enabled: true
+  include_us: false             # US names are optional
+  min_durability: 65            # lifecycle durability score
+  min_roe_pct: 15
+  max_de: 0.7                   # not applied to banks and NBFCs
+  max_peg: 1.2
+  min_below_52w_high_pct: 15    # needs this OR PEG below max_peg
+  min_upside_pct: 20            # after-tax, to the fair-value midpoint
+  max_value_ideas: 2            # per run
+  tranches: [0.4, 0.3, 0.3]
+  tranche_drops_pct: [0, 5, 10]
+  tranche_days: 30              # or this many days, whichever comes first
+  max_per_name_pct: 15          # of planning capital
+  max_total_pct: 40             # value positions + open tranches; flags only
+  universe_cache_days: 7
+  index_fund_expense_pct: 0.20  # NIFTY 50 index fund alternative
+  target_alloc: {gold: 10, silver: 0}  # % of capital, for the rebalance line
+  rebalance_band_pct: 5
+```
+
+### Your capital and the decision mode
+
+```yaml
+capital:
+  investable_inr: 0      # ← YOU SET THIS: money you are willing to invest,
+                         #   excluding emergency savings. 0 = not set.
+  source: "auto"         # auto = investable_inr if set, else wallet + portfolio,
+                         #        else portfolio value; config | wallet | portfolio force one
+  reserve_pct: 0         # share of capital never suggested for use
+decision_mode: "advise"  # advise = near-misses shown as YOUR CALL; strict = hidden
+max_near_misses: 3       # lines in the YOUR CALL section
+```
+
+`plan.effective_capital()` returns `capital_inr`, `source`, `invested_inr`,
+`cash_inr`, `unallocated_inr` and is the only place capital is decided.
+`unallocated_inr` is capital minus what is invested minus what already sits in
+the wallet. The IPO and international `assumed_capital_inr` keys are a
+last-resort fallback for when nothing at all can be computed.
+
 ### The geometry gate
 
 ```yaml
@@ -317,7 +460,7 @@ in `data/calls.db` is `post_earnings` or `general` (old rows are `general`);
 ### Measurement
 
 ```yaml
-ruleset_version: "v2.6"      # bump ONLY when rules change what gets published
+ruleset_version: "v2.7"      # bump ONLY when rules change what gets published
 ```
 
 ### Sizing
@@ -335,7 +478,8 @@ validity_days_crypto: 4
 
 ```yaml
 costs:
-  assumed_ticket_inr: 3000       # ← SET TO YOUR TYPICAL ORDER SIZE
+  assumed_ticket_inr: 3000       # fallback only: the ticket is capital × the idea's alloc_pct
+  liquid_fund_rate_pct: 6.5      # "or keep it" baseline on every card; update as yields move
   min_net_target_pct: 2.0
   india:
     brokerage_pct: 0.1
@@ -426,12 +570,38 @@ ipo:
   max_concurrent_applications: 1  # ASBA blocks cash for days
   blocked_days: 7               # /ipo applied assumes cash is held this long
   listing_window_trading_days: 10 # 'ipo' holdings get a listing-day decision
-  assumed_capital_inr: 25000    # fallback if portfolio.json is missing
+  assumed_capital_inr: 25000    # last-resort fallback (see "Your capital")
   min_days_before_close: 1
   analyse_sme: false            # SME lots are ~₹1.2L, out of range
   pre_ipo_markup_flag_pct: 25   # shares issued in the last 12 months this far below
                                 # the upper band are flagged on the card
   use_gmp_as_sentiment_only: true
+```
+
+### Resource use
+
+```yaml
+screener:
+  markets: [india, us]         # default for manual and weekly runs; the morning
+                               #   run passes --markets india, the evening run --markets us
+price_cache:                   # data/prices.db, regenerable, never synced
+  adjust_tolerance_pct: 0.1    # overlap close differing more than this = split/dividend: refetch the year
+  max_age_days: 30             # a cache older than this is refetched in full
+lifecycle:
+  candidate_cache_days: 7      # dossier reuse for non-holdings; holdings keep 20h, fresh reporters rebuild
+usage:
+  max_turns: {india: 40, us: 35, weekly: 30}   # ceilings; never exceeded
+  auto_turns: true             # tighten to p90 x 1.25 of logged runs ...
+  auto_turns_min_runs: 5       # ... once this many good runs exist, and never while one hit the cap
+pre_gate:
+  enabled: true                # drop candidates no setup could pass, before the analyst sees them
+brief:
+  max_candidates: 0            # 0 = every shortlisted name; the brief trims fields, not names
+research_cache_hours: 18       # reuse a per-ticker research note this fresh
+research_cache_prune_days: 3   # Python deletes notes older than this
+lite_mode: true                # quiet day -> holdings-only run (still sends a report, says so)
+lite_max_turns: 12
+lite_alert_proximity_pct: 3    # an open call this close to stop/target forces the full run
 ```
 
 ### Universe and data
@@ -464,6 +634,18 @@ All regenerable; none backed up.
 | `open_calls.json`          | tracker         | calls still open or pending                                                     |
 | `closed_this_week.json`    | tracker         | post-mortem input                                                               |
 | `market_status.json`       | market_calendar | open/closed flags, US session in IST                                            |
+| `usage.jsonl`              | usage           | one line per run: stages, Claude turns/tokens/cost, output measures; last ~400 kept |
+| `pre_gate.json`            | pregate         | per market: candidates removed before the analyst, with the reason              |
+| `analyst_brief.json`       | brief           | the compact input the analyst reads first                                       |
+| `lite_run.json`            | brief           | written only on a quiet day; makes the message say "lite run"                   |
+| `research_cache/<T>.json`  | Claude, research | per-ticker research note; deleted after 3 days                                 |
+| `claude_last.json`         | run scripts     | the last `claude -p --output-format json` result, for usage.py                  |
+| `price_cache.json`         | screener        | a year of close and volume per screened name; read by `/gp`, `/hp`, `/most`, `/des`; a cache miss adds one name |
+| `dividends_cache.json`     | terminal        | dividend history fetched by `/dvd`, kept 7 days                                 |
+| `ask_log.json`             | terminal        | `/ask` calls today, for the daily cap                                           |
+| `telegram_consumer.lock`   | portfolio       | the lock `poll` and `listen` share so only one reads Telegram updates           |
+| `listen_offset.json`       | portfolio       | update offset for a reader device's listener (a writer keeps it in the ledger db) |
+| `terminal_gp_*.png`        | terminal        | the last `/gp` chart per ticker, at most 200 KB                                 |
 | `earnings.json`            | earnings        | reporters in the window with the measured reaction; upcoming reporters; blind flags |
 | `ipo_raw.json`, `ipo.json` | ipo             | the feed and the computed analysis                                              |
 | `ipo_docs/<slug>/`         | ipo_doc         | the RHP, `pages.json` and `pages/<N>.txt`, `sections.json`, `status.json`; deleted 7 days after listing |

@@ -8,7 +8,9 @@
 - [What a failed run does](#what-a-failed-run-does)
 - [The self-test suite](#the-self-test-suite)
 - [State sync](#state-sync)
+- [The Telegram listener and its lock](#the-telegram-listener-and-its-lock)
 - [Running on a laptop as a reader device](#running-on-a-laptop-as-a-reader-device)
+- [Resource use](#resource-use)
 - [Routine maintenance](#routine-maintenance)
 
 ---
@@ -102,6 +104,11 @@ pgrep crond || crond
 | `device role not set`                  | `echo writer > data/device_role` on the phone, `reader` on a laptop.                                                                                             |
 | `STATE_PASSPHRASE missing`             | Add it to `.env`. Without it the portfolio dump cannot be encrypted, so backup is incomplete.                                                                    |
 | Card says `Offer document not read` | `ipo.py docs` could not find or read the RHP (`not_found`, `download_failed`, `not_a_pdf`, `text_extraction_failed`; the reason is on the card and in `out/ipo_docs/<slug>/status.json`). Send `/ipo doc <NAME> <URL>` and it is picked up on the next run. `text_extraction_failed` usually means `pypdf` is missing: `pip install -r requirements.txt`. The verdict is capped at `NEUTRAL` until then. |
+| Telegram commands answer only every 15 minutes | `portfolio.py listen` is not running. Start it (`python3 scripts/portfolio.py listen`), check the cron line from [setup](setup.md#part-6--schedule-it), and read the lock holder: `cat out/telegram_consumer.lock`. |
+| `poll skipped` in the log              | Normal while `listen` is running: only one process may read Telegram updates (two lose messages). |
+| `listen` exits at once                 | One of: `outside listen_hours` (it runs 07:00-23:30 IST), `another update consumer holds the lock` (a listener is already up, or `poll` is mid-run), or no `TELEGRAM_BOT_TOKEN`. |
+| `/gp` replies with text, no image      | matplotlib is missing. `apt install python3-matplotlib` in proot Ubuntu. |
+| A terminal command says `fetch failed` | The ticker is not in `out/price_cache.json` (the morning scan builds it) and the one-name Yahoo fetch timed out. Retry, or check the symbol with `/des`. |
 | Ledger exists but is empty             | `portfolio.py poll` has not run since you messaged the bot. Run it now — Telegram drops unread updates after ~24h.                                               |
 
 ---
@@ -261,6 +268,31 @@ python3 scripts/state.py telegram  # send the encrypted dumps to yourself
 
 ---
 
+## The Telegram listener and its lock
+
+`portfolio.py poll` (cron, every 15 minutes) and `portfolio.py listen` (long
+poll, answers in seconds) both read Telegram's `getUpdates`. Two readers lose
+messages, because each acknowledges updates the other never saw. They share
+one lock, `out/telegram_consumer.lock`, taken with the operating system's
+file lock: it is released when the holder exits or crashes, so a dead
+listener cannot leave it stuck.
+
+- `poll` skips with `listener holds the update lock` while `listen` is up.
+- A second `listen` waits up to 30 seconds (a `poll` may be mid-run), then
+  exits with `another update consumer holds the lock`.
+- The file's text says who holds it: `cat out/telegram_consumer.lock` shows
+  `listen pid=... time`. If `listen` is wedged, `kill <pid>` (it exits
+  cleanly on SIGTERM) and the next poll takes over.
+- `listen` runs only inside `terminal.listen_hours` and then exits; cron
+  starts it at 07:00. It reconnects after network errors with 2, 4, 8 ...
+  60 second back-off.
+- Run it on the phone only. On a `reader` laptop it answers read-only
+  Terminal commands, refuses ledger commands with the reader message, and
+  keeps its offset in `out/listen_offset.json` rather than the ledger
+  database. It still competes with the phone for updates, so do not run both.
+
+---
+
 ## Running on a laptop as a reader device
 
 Useful for debugging with real data, or just reading the ledger on a bigger
@@ -296,6 +328,50 @@ python3 scripts/state.py restore --force
 
 Both run scripts work on a laptop (`--force` to bypass the calendar), which
 is the fastest way to test a change. Just do not let it push.
+
+---
+
+## Resource use
+
+What a run costs is logged, not guessed. Every run script appends one line to
+`out/usage.jsonl` (stage wall times, requests and rows downloaded, Claude
+turns, tokens, cost, and the three output measures: candidates researched,
+ideas published, holdings covered).
+
+```bash
+python3 scripts/usage.py show      # last 10 runs and averages
+python3 scripts/usage.py turns us  # the --max-turns the next US run will use
+bash scripts/ab_check.sh           # old commit vs working tree, same day
+```
+
+- **Network bytes** are recorded on Linux and Android from `/proc/net/dev`
+  around each stage; on a laptop the field is empty, and requests and rows
+  stand in for it. yfinance does not report bytes.
+- **`--max-turns`** starts at `usage.max_turns` and tightens to the 90th
+  percentile of your own logged runs plus 25% once `usage.auto_turns_min_runs`
+  good runs exist. It never rises above the config ceiling, never tightens
+  while a recent run hit the cap (`error_max_turns`), and never drops below 12.
+- **`data/prices.db`** is a cache. If a ticker looks wrong, or after any
+  doubt, `rm data/prices.db`; the next screen backfills a year (the slow
+  first-run time). It is never synced or backed up. The same goes for
+  `out/research_cache/` (notes older than 3 days are deleted by every run),
+  `out/lifecycle_cache.json`, `out/pre_gate.json`, `out/analyst_brief.json`
+  and `out/price_cache.json`.
+- **Adjusted prices.** If the screener log shows `adjusted_refetch=N`, N
+  tickers had a split or dividend since the last run and were refetched in
+  full. A handful is normal around ex-dividend dates; hundreds means the
+  cache was stale or Yahoo changed its adjustment, so delete it.
+- **Pre-gate** removals are listed in `out/pre_gate.json` and in the funnel
+  (`pre_gate`). To switch it off: `pre_gate.enabled: false`.
+- **Lite runs** are decided by `brief.py lite`; the reasons it chose the full
+  run are in the run log (`[brief] lite=False: ...`). Switch off with
+  `lite_mode: false`. `out/lite_run.json` exists only on a quiet day.
+- **A/B check.** `ab_check.sh` runs the previous commit's screener (in a
+  temporary git worktree) and the working tree's, both with `--force`, then
+  compares shortlist membership, metrics (tolerance 0.1%) and regimes. It
+  downloads prices three times, so run it on Wi-Fi. The analyst's output is
+  compared by hand for the same day, then tracked for a week through the three
+  output measures in the weekly ⚙️ line.
 
 ---
 

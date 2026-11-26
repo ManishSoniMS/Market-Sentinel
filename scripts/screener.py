@@ -27,6 +27,9 @@ import yfinance as yf
 
 warnings.filterwarnings("ignore")
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import prices  # noqa: E402  (local price store; scripts/ is not a package)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 os.makedirs(OUT, exist_ok=True)
@@ -34,7 +37,6 @@ os.makedirs(OUT, exist_ok=True)
 with open(os.path.join(ROOT, "config.yaml")) as f:
     CFG = yaml.safe_load(f)
 
-CHUNK = 50
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -107,34 +109,134 @@ def analyze_one(df: pd.DataFrame) -> dict | None:
     return m
 
 
+
+# ------------------------------------------------------------------ breadth
+BREADTH_SESSIONS = 40       # enough for the lookback plus the 10-day return
+
+
+def above50_flags(close: pd.Series) -> pd.Series:
+    """True where a name closed above ITS OWN 50-day average, for the last
+    BREADTH_SESSIONS sessions that have a 50-day average."""
+    close = close.dropna()
+    sma = close.rolling(50).mean()
+    flags = (close > sma)[sma.notna()]
+    return flags.iloc[-BREADTH_SESSIONS:]
+
+
+def breadth_series(flag_map: dict, min_names: int = 5) -> pd.Series:
+    """% of the universe above its own 50DMA, per session. A session counts
+    only when at least `min_names` names have a value, so a thin tail of
+    dates cannot swing the figure."""
+    if not flag_map:
+        return pd.Series(dtype=float)
+    df = pd.concat(flag_map, axis=1)
+    ok = df.notna().sum(axis=1) >= min_names
+    return (df[ok].astype(float).mean(axis=1) * 100).dropna()
+
+
+def classify_regime(close: pd.Series, name: str, breadth: pd.Series | None,
+                    rcfg: dict | None = None) -> dict:
+    """One market's regime. BEARISH -> RECOVERY -> BULLISH, plus NEUTRAL.
+
+    Base state is the old rule (above rising 50DMA = BULLISH, below falling
+    = BEARISH, else NEUTRAL). RECOVERY overrides BEARISH and NEUTRAL when ANY
+    of: (a) index above its 20DMA and 50DMA while the 50DMA is still falling,
+    (b) breadth crossed above recovery_breadth_pct from below within the last
+    recovery_lookback sessions and is still above it, (c) the index's
+    10-session return exceeds recovery_10d_return_pct. The firing conditions
+    and the breadth figure are written into the result."""
+    rcfg = rcfg or {}
+    b_pct = float(rcfg.get("recovery_breadth_pct", 50))
+    look = int(rcfg.get("recovery_lookback", 15))
+    r10 = float(rcfg.get("recovery_10d_return_pct", 5))
+    close = close.dropna()
+    sma50, sma20 = close.rolling(50).mean(), close.rolling(20).mean()
+    last = float(close.iloc[-1])
+    above50 = last > float(sma50.iloc[-1])
+    above20 = last > float(sma20.iloc[-1])
+    rising = float(sma50.iloc[-1]) > float(sma50.iloc[-6])
+    if above50 and rising:
+        state, detail = "BULLISH", f"{name} above rising 50DMA"
+    elif not above50 and not rising:
+        state, detail = "BEARISH", f"{name} below falling 50DMA"
+    else:
+        state, detail = "NEUTRAL", f"{name}/50DMA mixed"
+    fired = []
+    if state != "BULLISH":
+        if above50 and above20 and not rising:
+            fired.append("above 20DMA and 50DMA while the 50DMA still falls")
+        if breadth is not None and len(breadth) > look:
+            tail = breadth.iloc[-(look + 1):]
+            crossed = any(tail.iloc[k - 1] < b_pct <= tail.iloc[k]
+                          for k in range(1, len(tail)))
+            if crossed and float(tail.iloc[-1]) >= b_pct:
+                fired.append(f"breadth crossed above {b_pct:g}% within "
+                             f"{look} sessions")
+        if len(close) > 10:
+            ret10 = (last / float(close.iloc[-11]) - 1) * 100
+            if ret10 > r10:
+                fired.append(f"10-session return {ret10:+.1f}% > {r10:g}%")
+        if fired:
+            state, detail = "RECOVERY", f"{name} recovering: " + "; ".join(fired)
+    out = {"state": state, "detail": detail, "index": name,
+           "pct_from_50dma": round((last / float(sma50.iloc[-1]) - 1) * 100, 2),
+           "breadth_pct": (round(float(breadth.iloc[-1]), 1)
+                           if breadth is not None and len(breadth) else None),
+           "recovery_triggers": fired}
+    return out
+
+
 # ---------------------------------------------------------------- screening
-def screen(universe_csv: str, top_n: int, tag: str) -> list[dict]:
+def _keep_bars(bars: dict | None, ticker: str, df) -> None:
+    """Pack one name's history for out/price_cache.json (terminal reads it).
+    Never lets a cache problem break the screen itself."""
+    if bars is None:
+        return
+    try:
+        from pricecache import pack
+        p = pack(df)
+        if p:
+            bars[ticker] = p
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def screen(universe_csv: str, top_n: int, tag: str,
+           breadth_flags: dict | None = None,
+           bars: dict | None = None, frames_fn=None) -> list[dict]:
+    """Shortlist for one universe. `breadth_flags`, when given, is filled with
+    {ticker: Series[bool]} (close above its own 50DMA, last sessions) for
+    every name analysed: the screener already holds all the price history,
+    so market breadth costs no extra download. `bars` is filled the same way
+    with the compact close/volume history the terminal commands read.
+
+    Prices come from the local store (scripts/prices.py): a year on the first
+    run, only the new days afterwards. `frames_fn(tickers)` is injectable so
+    a test can run the screen on fixtures."""
     uni = pd.read_csv(os.path.join(ROOT, universe_csv))
     names = dict(zip(uni["ticker"], uni["name"]))
     tickers = list(names)
+    get = frames_fn or (lambda ts: prices.history(ts, sleep=1))
     rows = []
-    for i in range(0, len(tickers), CHUNK):
-        chunk = tickers[i : i + CHUNK]
-        try:
-            data = yf.download(
-                chunk, period="1y", interval="1d", group_by="ticker",
-                threads=True, progress=False, auto_adjust=True,
-            )
-        except Exception as e:  # noqa: BLE001
-            print(f"[screen:{tag}] chunk {i} failed: {e}")
-            time.sleep(5)
-            continue
-        for t in chunk:
+
+    def take(frames: dict) -> int:
+        n = 0
+        for t, df in frames.items():
             try:
-                df = data[t] if len(chunk) > 1 else data
                 m = analyze_one(df)
                 if m:
                     m["ticker"] = t
                     m["name"] = names[t]
                     rows.append(m)
+                    n += 1
+                    if breadth_flags is not None:
+                        breadth_flags[t] = above50_flags(df["Close"])
+                    _keep_bars(bars, t, df)
             except Exception:  # noqa: BLE001
                 continue
-        time.sleep(1)
+        return n
+
+    take(get(tickers))
 
     # retry pass: some NSE symbols fail intermittently on Yahoo
     got = {r["ticker"] for r in rows}
@@ -142,27 +244,7 @@ def screen(universe_csv: str, top_n: int, tag: str) -> list[dict]:
     if missing:
         print(f"[screen:{tag}] retrying {len(missing)} missing symbols...")
         time.sleep(5)
-        recovered = 0
-        for i in range(0, len(missing), 25):
-            sub = missing[i:i + 25]
-            try:
-                data = yf.download(sub, period="1y", interval="1d",
-                                   group_by="ticker", threads=True,
-                                   progress=False, auto_adjust=True)
-            except Exception:  # noqa: BLE001
-                continue
-            for t in sub:
-                try:
-                    df = data[t] if len(sub) > 1 else data
-                    m = analyze_one(df)
-                    if m:
-                        m["ticker"] = t
-                        m["name"] = names[t]
-                        rows.append(m)
-                        recovered += 1
-                except Exception:  # noqa: BLE001
-                    continue
-            time.sleep(2)
+        recovered = take(get(missing))
         print(f"[screen:{tag}] recovered {recovered}/{len(missing)}")
 
     # liquidity floor: skip illiquid names (bottom decile by traded value)
@@ -183,7 +265,9 @@ def screen(universe_csv: str, top_n: int, tag: str) -> list[dict]:
 
 
 # ------------------------------------------------------------ market context
-def indices_snapshot() -> list[dict]:
+def indices_snapshot(breadth: dict | None = None) -> list[dict]:
+    breadth = breadth or {}
+    rcfg = CFG.get("regime", {})
     symbols = {
         "^NSEI": "NIFTY 50", "^NSEBANK": "BANK NIFTY", "^BSESN": "SENSEX",
         "^GSPC": "S&P 500", "^IXIC": "NASDAQ", "INR=X": "USD/INR",
@@ -214,21 +298,7 @@ def indices_snapshot() -> list[dict]:
                 )
                 if s in REGIME_OF and len(c) > 55:
                     market, name = REGIME_OF[s]
-                    sma50 = c.rolling(50).mean()
-                    above = float(c.iloc[-1]) > float(sma50.iloc[-1])
-                    rising = float(sma50.iloc[-1]) > float(sma50.iloc[-6])
-                    if above and rising:
-                        r = {"state": "BULLISH",
-                             "detail": f"{name} above rising 50DMA"}
-                    elif not above and not rising:
-                        r = {"state": "BEARISH",
-                             "detail": f"{name} below falling 50DMA"}
-                    else:
-                        r = {"state": "NEUTRAL",
-                             "detail": f"{name}/50DMA mixed"}
-                    r["index"] = name
-                    r["pct_from_50dma"] = round(
-                        (float(c.iloc[-1]) / float(sma50.iloc[-1]) - 1) * 100, 2)
+                    r = classify_regime(c, name, breadth.get(market), rcfg)
                     regimes[market] = r
                     if market == "india":
                         regime = dict(r)      # back-compat: the India regime
@@ -347,25 +417,128 @@ def news_headlines(max_age_hours: int = 30, per_feed: int = 15) -> list[dict]:
     return items[:60]
 
 
+def selected_markets(argv: list, cfg: dict) -> list:
+    """['india'], ['us'] or both. --markets india,us beats config
+    screener.markets, which defaults to both (weekly and manual runs)."""
+    raw = None
+    if "--markets" in argv:
+        i = argv.index("--markets")
+        raw = argv[i + 1] if i + 1 < len(argv) else None
+    if raw is None:
+        cur = (cfg.get("screener") or {}).get("markets") or ["india", "us"]
+        raw = ",".join(cur) if isinstance(cur, list) else str(cur)
+    got = [m.strip().lower() for m in raw.split(",") if m.strip()]
+    got = [m for m in ("india", "us") if m in got]
+    return got or ["india", "us"]
+
+
+def carry_regimes(regimes: dict, regime: dict, markets: list, today: str,
+                  prev_path: str | None = None, max_age_days: int = 5) -> dict:
+    """A market that was not screened has no breadth today, so its freshly
+    computed regime would lose the breadth-based RECOVERY trigger. Carry the
+    last full regime instead (up to max_age_days old) and mark it. Returns
+    the back-compat India regime."""
+    try:
+        with open(prev_path or os.path.join(OUT, "market_context.json")) as f:
+            old = json.load(f)
+    except Exception:  # noqa: BLE001
+        return regime
+    odate = old.get("date")
+    try:
+        age = (dt.date.fromisoformat(today) - dt.date.fromisoformat(odate)).days
+    except Exception:  # noqa: BLE001
+        return regime
+    for m in ("india", "us"):
+        if m in markets or age > max_age_days:
+            continue
+        r = (old.get("regimes") or {}).get(m)
+        if r and r.get("state") not in (None, "UNKNOWN"):
+            regimes[m] = {**r, "carried_from": odate}
+            if m == "india":
+                regime = dict(regimes[m])
+    return regime
+
+
+def screen_markets(markets: list, prev: dict, today: str, cfg: dict,
+                   flags: dict, bars: dict, frames_fn=None) -> dict:
+    """The shortlist document for this run. Only the requested markets are
+    downloaded and screened; the other keeps its previous list, labelled with
+    its age in `carried_from`, so nothing downstream sees a market vanish."""
+    shortlist = {"date": today, "markets": markets}
+    carried = {}
+    for m, csv_key, n_key, tag in (
+            ("india", "universe_india", "shortlist_india", "IN"),
+            ("us", "universe_us", "shortlist_us", "US")):
+        if m in markets:
+            shortlist[m] = screen(cfg[csv_key], cfg[n_key], tag, flags[m],
+                                  bars, frames_fn)
+        else:
+            shortlist[m] = prev.get(m, [])
+            # a list carried twice keeps the date it was really screened
+            carried[m] = ((prev.get("carried_from") or {}).get(m)
+                          or prev.get("date")) if prev.get(m) else None
+    if carried:
+        shortlist["carried_from"] = carried
+    return shortlist
+
+
 # ------------------------------------------------------------------- main
 if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     today = dt.date.today().isoformat()
 
     # skip a duplicate scan if today's shortlist is < 4h old (pass --force
     # to override). Saves ~10 min when the screener was already run manually.
     sl_path = os.path.join(OUT, "shortlist.json")
+    want = selected_markets(sys.argv, CFG)
     if "--force" not in sys.argv and os.path.exists(sl_path):
         age_h = (time.time() - os.path.getmtime(sl_path)) / 3600
         try:
-            prev_date = json.load(open(sl_path)).get("date")
+            prev_sl = json.load(open(sl_path))
         except Exception:  # noqa: BLE001
-            prev_date = None
-        if prev_date == today and age_h < 4:
+            prev_sl = {}
+        # a shortlist that skipped a market is not "already done" for it
+        have = prev_sl.get("markets") or ["india", "us"]
+        if (prev_sl.get("date") == today and age_h < 4
+                and all(m in have for m in want)):
             print(f"[screen] shortlist is {age_h:.1f}h old and from today "
                   f"— skipping rescan (use --force to rescan)")
             sys.exit(0)
 
-    indices, regime, regimes = indices_snapshot()
+    # Which markets to screen. The morning India run does not need US prices
+    # (the evening US run owns them), and the evening run does not need
+    # India's, so each asks for its own: `--markets india` / `--markets us`.
+    markets = selected_markets(sys.argv, CFG)
+    prev = {}
+    try:
+        with open(sl_path) as f:
+            prev = json.load(f)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Screen FIRST: market breadth is computed from the same price history,
+    # and the regime (which needs it) goes into market_context.json.
+    flags = {"india": {}, "us": {}}
+    bars = {}
+    shortlist = screen_markets(markets, prev, today, CFG, flags, bars)
+    print(f"[screen] markets={markets} prices: {prices.summary()}")
+    try:
+        import usage
+        usage.note(requests=prices.STATS["requests"],
+                   rows=prices.STATS["rows"])
+    except Exception:  # noqa: BLE001
+        pass
+    if bars:                       # terminal price cache, from the same scan
+        try:
+            import pricecache
+            pricecache.save(bars, merge=len(markets) < 2)
+            print(f"[screen] price cache: {len(bars)} names")
+        except Exception as e:  # noqa: BLE001
+            print(f"[screen] price cache not written: {e}")
+    breadth = {"india": breadth_series(flags["india"]),
+               "us": breadth_series(flags["us"])}
+    indices, regime, regimes = indices_snapshot(breadth)
+    regime = carry_regimes(regimes, regime, markets, today)
     heads = news_headlines()
     context = {
         "date": today,
@@ -387,11 +560,6 @@ if __name__ == "__main__":
     print(f"[context] regimes: " + " | ".join(
         f"{m}={r.get('state')}" for m, r in regimes.items()))
 
-    shortlist = {
-        "date": today,
-        "india": screen(CFG["universe_india"], CFG["shortlist_india"], "IN"),
-        "us": screen(CFG["universe_us"], CFG["shortlist_us"], "US"),
-    }
     with open(os.path.join(OUT, "shortlist.json"), "w") as f:
         json.dump(shortlist, f, indent=1)
     print("[screen] done.")

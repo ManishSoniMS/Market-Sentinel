@@ -26,6 +26,7 @@ WHY THE TAX NUMBER CHANGES HERE
   plan.py sell TICKER QTY [price]
   plan.py taxbook [FY]        realised gains, allowance left, carry-forward
   plan.py enrich              add a deployment block to every idea in the report
+  plan.py capital             write out/capital.json (the one planning-capital number)
 
 NOT TAX ADVICE. Rates live in config.yaml and change with each Budget.
 """
@@ -737,6 +738,143 @@ def show_taxbook(fy: str | None = None) -> None:
     print("=" * 64)
 
 
+# ---------------------------------------------------------- real capital
+def compute_capital(cap_cfg: dict, invested: float | None,
+                    cash: float | None, fallback: float = 25000.0) -> dict:
+    """Pure core of effective_capital(): no file, no clock, so it is testable.
+
+    The old system used portfolio VALUE (money already invested) as the
+    owner's capital. With ~Rs 24k invested and Rs 1.5 lakh available, a 10%
+    slice was Rs 2,400, below the Rs 3,000 ticket floor, and Rs 2-3k orders
+    carry ~1.3% round-trip cost, so sound ideas failed the net-profit gate.
+
+    source: auto = investable_inr if set, else wallet + portfolio, else
+    portfolio, else the fallback. A forced source that has no data falls
+    through the same chain rather than returning zero.
+    """
+    want = str((cap_cfg or {}).get("source", "auto")).lower()
+    inv_cfg = float((cap_cfg or {}).get("investable_inr") or 0)
+    reserve = float((cap_cfg or {}).get("reserve_pct") or 0)
+    invested = float(invested) if invested else 0.0
+
+    chain = {"auto": ["config", "wallet", "portfolio"],
+             "config": ["config", "wallet", "portfolio"],
+             "wallet": ["wallet", "portfolio"],
+             "portfolio": ["portfolio"]}.get(want, ["config", "wallet",
+                                                      "portfolio"])
+    capital, source = None, None
+    for src in chain:
+        if src == "config" and inv_cfg > 0:
+            capital, source = inv_cfg, "config"
+        elif src == "wallet" and cash is not None:
+            capital, source = invested + max(float(cash), 0.0), "wallet"
+        elif src == "portfolio" and invested > 0:
+            capital, source = invested, "portfolio"
+        if capital is not None:
+            break
+    if capital is None:
+        capital, source = float(fallback), "fallback"
+    capital *= (1 - max(0.0, min(reserve, 100.0)) / 100)
+    return {
+        "capital_inr": round(capital),
+        "source": source,
+        "invested_inr": round(invested),
+        "cash_inr": round(cash) if cash is not None else None,
+        # money that is neither invested nor sitting in the wallet yet
+        "unallocated_inr": round(max(capital - invested
+                                     - (cash if cash is not None else 0.0),
+                                     0.0)),
+        "reserve_pct": reserve,
+    }
+
+
+def effective_capital(fallback: float | None = None) -> dict:
+    """THE one capital number. Every consumer calls this; none may read
+    portfolio value as capital itself.
+
+    Returns {"capital_inr", "source", "invested_inr", "cash_inr",
+    "unallocated_inr", "reserve_pct"}. `fallback` is the module-specific
+    assumed_capital_inr, used only when nothing else exists."""
+    invested, cash = None, None
+    try:
+        with open(os.path.join(OUT, "portfolio.json")) as f:
+            pj = json.load(f)
+        invested = pj.get("market_value_total") or pj.get("invested_total")
+        bal = (pj.get("wallet") or {}).get("balances") or {}
+        if "INR" in bal:
+            cash = float(bal["INR"])
+    except Exception:  # noqa: BLE001
+        pass
+    if cash is None and os.path.exists(PDB):
+        try:
+            conn = cash_db()
+            n = conn.execute("SELECT COUNT(*) FROM cash_txns WHERE "
+                             "currency='INR' AND voided_at IS NULL"
+                             ).fetchone()[0]
+            if n:
+                cash = float(cash_balance().get("INR", 0.0))
+        except Exception:  # noqa: BLE001
+            pass
+    if fallback is None:
+        fallback = float(CFG.get("ipo", {}).get("assumed_capital_inr", 25000))
+    return compute_capital(CFG.get("capital") or {}, invested, cash,
+                           fallback)
+
+
+def ticket_for(capital_inr: float, alloc_pct: float | None,
+               section: str = "trade", cfg: dict | None = None) -> dict:
+    """Order size for one idea: capital x its own alloc_pct, floored at
+    min_ticket_inr, capped at the per-trade allocation limit.
+
+    The cap is the owner's choice, not a quality gate: an idea whose alloc_pct
+    exceeds it is still shown, with the full-size and capped figures. When the
+    cap sits below the floor (small capital) the floor wins."""
+    cfg = CFG if cfg is None else cfg
+    floor = float(cfg.get("min_ticket_inr", 3000))
+    cap_pct = float(cfg.get("max_alloc_pct_per_invest", 15)
+                    if section == "invest"
+                    else cfg.get("max_alloc_pct_per_trade", 10))
+    if not alloc_pct or alloc_pct <= 0:
+        return {"ticket_inr": float(
+            cfg.get("costs", {}).get("assumed_ticket_inr", floor)),
+            "full_inr": None, "capped": False, "cap_pct": cap_pct}
+    full = capital_inr * alloc_pct / 100
+    hi = capital_inr * cap_pct / 100
+    ticket = max(floor, min(full, hi))
+    return {"ticket_inr": round(ticket), "full_inr": round(full),
+            "capped": full > hi + 0.5 and alloc_pct > cap_pct,
+            "cap_pct": cap_pct}
+
+
+def keep_it_baseline(ticket_inr: float, hold_days: int,
+                     rate_pct: float | None = None,
+                     slab_pct: float | None = None) -> dict:
+    """What the same money earns in a liquid fund for the same holding
+    period, after tax at the owner's slab. Python computes it, never the
+    analyst."""
+    rate = float(C.get("liquid_fund_rate_pct", 6.5)
+                 if rate_pct is None else rate_pct)
+    slab = float(TAX.get("intraday_slab_pct", 31.2)
+                 if slab_pct is None else slab_pct)
+    days = max(int(hold_days or 0), 1)
+    gross = ticket_inr * rate / 100 * days / 365
+    net = gross * (1 - slab / 100)
+    return {"amount_inr": round(ticket_inr), "days": days, "rate_pct": rate,
+            "slab_pct": slab, "gross_inr": round(gross, 2),
+            "after_tax_inr": round(net, 2)}
+
+
+def save_capital() -> dict:
+    cap = effective_capital()
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "capital.json"), "w") as f:
+        json.dump(cap, f, indent=1)
+    print(f"[plan] planning capital Rs {cap['capital_inr']:,} "
+          f"({cap['source']}) | invested Rs {cap['invested_inr']:,} | "
+          f"unallocated Rs {cap['unallocated_inr']:,}")
+    return cap
+
+
 def report_path(default: str = "report.json") -> str:
     """Which report file to operate on.
 
@@ -765,7 +903,11 @@ def enrich_report() -> None:
     inr = bal.get("INR", 0.0)
     n = 0
     for i in rep.get("ideas", []):
-        amt = i.get("min_amount_inr") or C.get("assumed_ticket_inr", 3000)
+        # costs.py already sized the ticket from real capital; fall back to
+        # sizing it here so a report that skipped costs.py still agrees.
+        amt = i.get("ticket_inr") or ticket_for(
+            effective_capital()["capital_inr"], i.get("alloc_pct"),
+            i.get("section", "trade"))["ticket_inr"]
         ccy = i.get("currency", "INR")
         entry = (i.get("entry_zone") or [None, None])[1]
         buy = plan_buy(i["ticker"], amt, entry, ccy,
@@ -778,7 +920,7 @@ def enrich_report() -> None:
             sf = fees_for(klass, gross, "SELL",
                           intraday=(i.get("section") == "short"))
             gain = gross - buy["actually_invested_inr"]
-            horizon_lt = (i.get("section") == "invest")
+            horizon_lt = (i.get("section") in ("invest", "value"))
             key = (f"{klass}_lt" if horizon_lt and klass != "crypto"
                    else ("crypto" if klass == "crypto" else f"{klass}_st"))
             mt = marginal_tax({key: max(gain, 0.0)})
@@ -823,5 +965,7 @@ if __name__ == "__main__":
                               else "INR"))
     elif cmd == "enrich":
         enrich_report()
+    elif cmd == "capital":
+        save_capital()
     else:
         show_taxbook(a[1] if len(a) > 1 else None)
