@@ -33,6 +33,16 @@ US_EXTRAS = [
     "COIN", "MSTR", "PLTR", "SOFI", "HOOD", "RIOT", "MARA",
 ]
 
+# NSE-listed commodity ETFs — the practical way to trade gold/silver on
+# Groww without F&O/leverage. Scanned like any other name.
+INDIA_ETF_EXTRAS = [
+    ("GOLDBEES.NS", "Nippon India Gold BeES"),
+    ("SILVERBEES.NS", "Nippon India Silver BeES"),
+    ("HDFCGOLD.NS", "HDFC Gold ETF"),
+    ("SILVERIETF.NS", "ICICI Pru Silver ETF"),
+    ("GOLDIETF.NS", "ICICI Pru Gold ETF"),
+]
+
 
 def build_india() -> None:
     path = os.path.join(DATA, "universe_india.csv")
@@ -47,6 +57,12 @@ def build_india() -> None:
                 "ticker": df[symcol].astype(str).str.strip() + ".NS",
                 "name": df[namecol].astype(str).str.strip(),
             }
+        )
+        etfs = pd.DataFrame(INDIA_ETF_EXTRAS, columns=["ticker", "name"])
+        out = (
+            pd.concat([out, etfs])
+            .drop_duplicates(subset="ticker")
+            .reset_index(drop=True)
         )
         out.to_csv(path, index=False)
         print(f"[universe] India: {len(out)} names -> {path}")

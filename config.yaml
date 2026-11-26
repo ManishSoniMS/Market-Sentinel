@@ -7,12 +7,155 @@
 # release in that family, so you auto-upgrade on new versions.
 # When a brand-new family ships (e.g. a next-gen model), change
 # this one line. `claude update` in the weekly job keeps the CLI itself fresh.
-model: "sonnet"
+model: "claude-fable-5"   # LATEST model — full ID (the short alias
+                          # "fable" is not recognized by the CLI).
+                 # If unavailable on your plan or limits hit, the run
+                 # scripts automatically fall back down this chain:
+model_fallbacks: "opus sonnet"
 
 # How many ideas per daily report (system may return fewer on weak days)
-max_ideas: 5
+max_ideas: 3            # cut: 5/day was 25/wk for a 4-position book
 min_ideas: 0            # 0 = honest no-trade days allowed
 max_crypto_ideas: 1     # hard cap, per your rule
+max_short_ideas: 2      # intraday shorts, only in bearish regimes
+max_open_positions: 10  # portfolio governor threshold
+# Max days a TRIGGERED call may stay open before a mechanical time-exit
+# at market price. Prevents swing trades drifting into dead money.
+max_hold_days:
+  trade: 21
+  invest: 365
+  short: 1
+  crypto: 30
+
+# Ruleset epoch. Bump this whenever rules change materially — the scorecard
+# then reports THIS epoch separately, while all-time history is preserved.
+ruleset_version: "v2.6"   # v2.6: patient-entry gate (selection changed)
+
+# Trade geometry, code-enforced (the 0W/7L fix). A target must be reachable
+# within the hold window given the stock's own volatility, and a stop must
+# sit outside daily noise.
+geometry:
+  target_max_x_expected: 0.85   # target <= 0.85 x (ATR% x sqrt(hold days))
+  stop_min_x_atr: 1.8           # stop  >= 1.8 x ATR%
+  expected_move_window_cap: 90  # cap the sqrt window (days) for invest ideas
+  min_net_rr: 1.2               # after costs and tax
+  # Patient entries. Across 88 measured calls 69.3% closed red on day one
+  # (chance ~50%) with avg MAE -11.66%: zones sat at/above price, so calls
+  # filled instantly into strength that mean-reverted. Longs now need the
+  # TOP of the zone this many ATRs below price (shorts mirror it). Unfilled
+  # ideas expire; that is the intended cost, visible in the weekly report.
+  patient_entry_enabled: true
+  patient_entry_x_atr: 0.5        # zone must sit this many ATRs below price
+  patient_entry_skip_invest: false  # no data says invest is exempt; testable
+
+# ------------------------------------------------------------------
+# IPO analysis
+# ------------------------------------------------------------------
+ipo:
+  enabled: true
+  # An IPO is funded from its own rupee budget, not from a slice of the
+  # trading portfolio: with a ~Rs 24k book the old 25% rule capped a lot at
+  # ~Rs 6k while mainboard lots cost Rs 13-15k, so every issue read "not
+  # sizeable" even though the owner had decided to commit up to Rs 20k.
+  budget_mode: "absolute"       # "absolute" = max_application_inr below
+                                # "percent"  = old rule, % of portfolio value
+  max_application_inr: 20000    # most the owner will commit to ONE IPO
+  max_position_pct: 25          # percent mode: a lot may not exceed this % of
+                                # capital. Absolute mode: used only to print
+                                # the concentration warning, never to block.
+  require_wallet_cash: true     # the lot must fit the INR wallet balance
+                                # (skipped, and said so, until /deposit is used)
+  max_concurrent_applications: 1  # ASBA blocks funds for days; two overlapping
+                                # IPOs block twice the cash
+  blocked_days: 7               # how long /ipo applied assumes the cash is held
+                                # before it is treated as released
+  listing_window_trading_days: 10  # an 'ipo' holding gets a listing-day
+                                # decision, not a generic cap breach, this long
+  assumed_capital_inr: 25000    # fallback if portfolio.json is missing
+  min_days_before_close: 1      # ignore issues closing today (no time to act)
+  analyse_sme: false            # SME lots are ~Rs 1.2L — far out of range
+  # Shares issued in the 12 months before the issue at a price this far below
+  # the upper band are flagged on the card (the markup a retail buyer pays
+  # over the insider). A flag informs; it does not change the verdict.
+  pre_ipo_markup_flag_pct: 25
+  # GMP (grey market premium) is UNOFFICIAL and UNREGULATED. It is treated
+  # as one weak sentiment input, never as a price target. See the analyst
+  # prompt for the rules that govern how it may be used.
+  use_gmp_as_sentiment_only: true
+
+# ------------------------------------------------------------------
+# Fresh results and the post-earnings setup (earnings.py, costs.py gate)
+# A good result tends to keep drifting for days, but buying the day-one jump
+# is what produced 69.3% day-one-red calls, so the setup buys the PULLBACK
+# in a window after the reaction. It replaces lesson L6 for this setup only.
+# ------------------------------------------------------------------
+earnings:
+  enabled: true
+  lookback_sessions: 3         # a reporter stays "fresh" this many sessions
+  min_reaction_atr: 1.0        # reaction-day return vs its index, in ATR units
+  min_volume_multiple: 2.0     # reaction-day volume vs the 20-day average
+  entry_window_sessions: [2, 10]  # sessions after the reaction; none on day 0/1
+  allow_in_bearish: true       # the stock's OWN market regime applies
+  bearish_alloc_multiplier: 0.5  # half size when that market is BEARISH
+  max_ideas_per_day: 1
+
+# ------------------------------------------------------------------
+# International diversification
+# Rates verified Oct 2026 — recheck after each Union Budget.
+# ------------------------------------------------------------------
+intl:
+  enabled: true
+  planned_allocation_pct: 15      # % of capital you'd put abroad
+  assumed_capital_inr: 25000
+  min_test_amount: 2000
+  max_acceptable_premium_pct: 2.0 # above this, an ETF is overpriced vs NAV
+  # costs.py drops a watchlist ETF idea when its premium is above the cap OR
+  # cannot be measured. false lets an unmeasurable premium through (don't).
+  block_unknown_premium: true
+  # Your LRS broker. INDmoney enrolled 2026-10-11.
+  # VERIFY these three numbers in the app's own fee schedule — competitor
+  # blogs disagree on brokerage, and the FX markup is where the real cost is.
+  broker:
+    name: "INDmoney"
+    fractional_shares: true          # removes the old effective minimum
+    min_investment_inr: 100          # fractional, so ~$1 works
+    fx_markup_pct: 1.0               # ~0.8-1.5% reported; the dominant cost
+    wire_fee_inr: 0                  # no platform remittance fee
+    brokerage_pct: 0.25              # DISPUTED: some sources say 0; verify
+    brokerage_cap_usd: 35
+    withdrawal_fee_usd: 0            # custodian wire fee may still apply
+  rates:
+    etf_expense_ratio_pct: 0.6
+    observed_etf_premium_pct: 18.0   # typical while the SEBI cap is full
+    fof_expense_ratio_pct: 1.0
+    fof_min_sip_inr: 100
+    fx_markup_pct: 0.75
+    swift_fee_inr: 1000              # legacy bank-wire path, not INDmoney
+    tcs_pct: 2.0                     # Budget 2026: flat 2% (was 20%)
+    tcs_threshold_inr: 1000000       # Rs 10 lakh/year, creditable in ITR
+    us_etf_expense_ratio_pct: 0.05
+    lrs_sensible_min_inr: 50000      # legacy wire path only
+    gift_min_inr: 430000             # ~USD 5,000
+    gift_expense_pct: 0.5
+  # Foreign-asset disclosure. Holding ANY foreign stock makes Schedule FA
+  # mandatory in your ITR; non-disclosure carries Black Money Act penalties.
+  compliance:
+    schedule_fa_required: true
+    itr_due_date: "2027-07-31"       # for FY 2026-27
+    remind_from_date: "2027-04-01"
+    lrs_annual_limit_usd: 250000
+  # ETFs to premium-check daily. nav_name must appear in AMFI's NAVAll.txt.
+  etf_watchlist:
+    - {ticker: "MON100.NS", name: "Motilal Oswal Nasdaq 100 ETF",
+       nav_name: "motilal oswal nasdaq 100 etf"}
+    - {ticker: "MAFANG.NS", name: "Mirae Asset NYSE FANG+ ETF",
+       nav_name: "mirae asset nyse fang+ etf"}
+    - {ticker: "MASPTOP50.NS", name: "Mirae Asset S&P 500 Top 50 ETF",
+       nav_name: "mirae asset s&p 500 top 50 etf"}
+
+governor_mode: "advise" # "advise": full idea cards always, with swap
+                        #   suggestions when book is full (recommended)
+                        # "enforce": hard-drop ideas beyond free slots
 
 # Screener shortlist sizes fed to Claude for deep research
 shortlist_india: 15
@@ -22,7 +165,7 @@ crypto_majors: ["bitcoin", "ethereum", "solana", "ripple", "binancecoin", "carda
 # Risk framing defaults (Claude can tighten, never loosen)
 max_alloc_pct_per_trade: 10      # % of trading capital per swing idea
 max_alloc_pct_per_invest: 15     # % of investing capital per long-term idea
-min_ticket_inr: 1000             # smallest sensible order size on Groww
+min_ticket_inr: 3000             # beginner-friendly; raise as capital grows
 
 # Call validity: days an entry zone stays live before "not triggered"
 validity_days_trade: 5
@@ -32,14 +175,17 @@ validity_days_crypto: 4
 # Timezone for all scheduling/reporting
 timezone: "Asia/Kolkata"
 
-# Benchmarks shown in the weekly scorecard
+# Benchmarks per segment — each market judged against ITS OWN yardstick
 benchmarks:
-  - {symbol: "^NSEI",   name: "NIFTY 50"}
-  - {symbol: "^GSPC",   name: "S&P 500"}
-  - {symbol: "BTC-USD", name: "Bitcoin"}
+  - {symbol: "^NSEI",   name: "NIFTY 50", segment: "local"}
+  - {symbol: "^GSPC",   name: "S&P 500",  segment: "global"}
+  - {symbol: "GC=F",    name: "Gold",     segment: "commodities"}
+  - {symbol: "BTC-USD", name: "Bitcoin",  segment: "crypto"}
 
 # RSS news feeds scanned for headlines/rumour context (last 24h)
 news_feeds:
+  - "https://news.google.com/rss/search?q=NSE+OR+Nifty+stocks+when:1d&hl=en-IN&gl=IN&ceid=IN:en"
+  - "https://news.google.com/rss/search?q=Indian+stock+market+when:1d&hl=en-IN&gl=IN&ceid=IN:en"
   - "https://www.moneycontrol.com/rss/latestnews.xml"
   - "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"
   - "https://finance.yahoo.com/news/rssindex"
@@ -49,3 +195,58 @@ news_feeds:
 # Universe files (built by fetch_universe.py)
 universe_india: "data/universe_india.csv"
 universe_us: "data/universe_us.csv"
+
+# ------------------------------------------------------------------
+# Costs & taxes (verified Jul 2026, FY 2025-26 / AY 2026-27).
+# Budget-day changes = edit here, no code change.
+# ------------------------------------------------------------------
+costs:
+  assumed_ticket_inr: 3000        # ₹ used for net math & money illustration —
+                                  # SET THIS TO YOUR TYPICAL ORDER SIZE
+  min_net_target_pct: 2.0         # ideas netting less than this are dropped
+  india:                          # NSE delivery via Groww
+    brokerage_pct: 0.1            # per order, capped
+    brokerage_cap_inr: 20
+    brokerage_min_inr: 5
+    stt_delivery_pct: 0.1         # buy AND sell
+    stamp_buy_pct: 0.015
+    stt_intraday_sell_pct: 0.025  # intraday: STT on sell side only
+    stamp_intraday_buy_pct: 0.003
+    exchange_txn_pct: 0.00297
+    sebi_ipft_pct: 0.0002
+    gst_pct: 18
+    dp_sell_inr: 20               # per ISIN per sell day (+GST)
+  crypto:
+    exchange_fee_pct: 0.5         # per side; set to your exchange's taker fee
+    tds_sell_pct: 1.0             # Sec 194S TDS on sell
+  us:
+    fx_conversion_pct: 0.75       # per conversion leg (verify your rate)
+    platform_fee_pct: 0.2         # misc platform/withdrawal amortized
+  fx:
+    # Used ONLY when a live USDINR=X quote cannot be fetched. A US price is a
+    # DOLLAR price; every rupee figure (cost basis, gain, tax, wallet) depends
+    # on this, so keep it roughly current.
+    usd_inr_fallback: 89.0
+    # Indian law values foreign-share transactions at the SBI TTBR of the last
+    # day of the preceding month. The system stores the rate used on each
+    # transaction so your ITR can be reconciled; set this true once you start
+    # entering TTBR rates manually with /fx on a trade.
+    use_stored_rate: true
+  # NSE ETFs that are NOT equity-oriented (gold/silver/commodity). These
+  # attract no equity STT and are taxed differently. VERIFY current rules
+  # with your CA — commodity-fund taxation changed in recent budgets.
+  non_equity_etfs:
+    - GOLDBEES.NS
+    - SILVERBEES.NS
+    - HDFCGOLD.NS
+    - SILVERIETF.NS
+    - GOLDIETF.NS
+    - TATAGOLD.NS
+  tax:                            # on GAINS, incl 4% cess
+    stcg_equity_pct: 20.8         # <12m, Sec 111A
+    ltcg_equity_pct: 13.0         # >12m, Sec 112A (₹1.25L/yr exempt — bonus)
+    crypto_pct: 31.2              # flat 30% + cess, NO loss set-off
+    nonequity_etf_short_pct: 31.2 # <12m: taxed at YOUR slab (set to yours)
+    nonequity_etf_long_pct: 12.5  # >12m: 12.5%, no 1.25L equity exemption
+    intraday_slab_pct: 31.2       # shorts = speculative income at YOUR slab
+                                  # (set to your actual slab: 20.8 / 31.2)

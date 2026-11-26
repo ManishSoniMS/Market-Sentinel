@@ -14,6 +14,7 @@ Pure math + free data. The judgment layer (Claude) runs afterwards.
 import datetime as dt
 import json
 import os
+import sys
 import time
 import warnings
 
@@ -34,6 +35,12 @@ with open(os.path.join(ROOT, "config.yaml")) as f:
     CFG = yaml.safe_load(f)
 
 CHUNK = 50
+HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/124.0 Safari/537.36"),
+    "Accept": "application/rss+xml, application/xml, text/xml, */*",
+}
 
 
 # ---------------------------------------------------------------- indicators
@@ -129,6 +136,35 @@ def screen(universe_csv: str, top_n: int, tag: str) -> list[dict]:
                 continue
         time.sleep(1)
 
+    # retry pass: some NSE symbols fail intermittently on Yahoo
+    got = {r["ticker"] for r in rows}
+    missing = [t for t in tickers if t not in got]
+    if missing:
+        print(f"[screen:{tag}] retrying {len(missing)} missing symbols...")
+        time.sleep(5)
+        recovered = 0
+        for i in range(0, len(missing), 25):
+            sub = missing[i:i + 25]
+            try:
+                data = yf.download(sub, period="1y", interval="1d",
+                                   group_by="ticker", threads=True,
+                                   progress=False, auto_adjust=True)
+            except Exception:  # noqa: BLE001
+                continue
+            for t in sub:
+                try:
+                    df = data[t] if len(sub) > 1 else data
+                    m = analyze_one(df)
+                    if m:
+                        m["ticker"] = t
+                        m["name"] = names[t]
+                        rows.append(m)
+                        recovered += 1
+                except Exception:  # noqa: BLE001
+                    continue
+            time.sleep(2)
+        print(f"[screen:{tag}] recovered {recovered}/{len(missing)}")
+
     # liquidity floor: skip illiquid names (bottom decile by traded value)
     if rows:
         floor = np.percentile([r["avg_traded_value"] for r in rows], 10)
@@ -153,9 +189,16 @@ def indices_snapshot() -> list[dict]:
         "^GSPC": "S&P 500", "^IXIC": "NASDAQ", "INR=X": "USD/INR",
     }
     out = []
+    regime = {"state": "UNKNOWN", "detail": ""}
+    # One regime per market. A falling NIFTY says nothing about whether to
+    # buy a US stock, and using it to block US ideas defeats the entire
+    # purpose of diversifying away from India — which is why the India bear
+    # tape was silently suppressing every US candidate.
+    regimes = {}
+    REGIME_OF = {"^NSEI": ("india", "NIFTY"), "^GSPC": ("us", "S&P 500")}
     try:
         data = yf.download(
-            list(symbols), period="1mo", interval="1d",
+            list(symbols), period="6mo", interval="1d",
             group_by="ticker", progress=False, auto_adjust=True,
         )
         for s, label in symbols.items():
@@ -169,10 +212,66 @@ def indices_snapshot() -> list[dict]:
                         "chg_1w_pct": round(float(c.iloc[-1] / c.iloc[-6] - 1) * 100, 2),
                     }
                 )
+                if s in REGIME_OF and len(c) > 55:
+                    market, name = REGIME_OF[s]
+                    sma50 = c.rolling(50).mean()
+                    above = float(c.iloc[-1]) > float(sma50.iloc[-1])
+                    rising = float(sma50.iloc[-1]) > float(sma50.iloc[-6])
+                    if above and rising:
+                        r = {"state": "BULLISH",
+                             "detail": f"{name} above rising 50DMA"}
+                    elif not above and not rising:
+                        r = {"state": "BEARISH",
+                             "detail": f"{name} below falling 50DMA"}
+                    else:
+                        r = {"state": "NEUTRAL",
+                             "detail": f"{name}/50DMA mixed"}
+                    r["index"] = name
+                    r["pct_from_50dma"] = round(
+                        (float(c.iloc[-1]) / float(sma50.iloc[-1]) - 1) * 100, 2)
+                    regimes[market] = r
+                    if market == "india":
+                        regime = dict(r)      # back-compat: the India regime
             except Exception:  # noqa: BLE001
                 continue
     except Exception as e:  # noqa: BLE001
         print(f"[context] indices failed: {e}")
+    for m in ("india", "us"):
+        regimes.setdefault(m, {"state": "UNKNOWN", "detail": "no data"})
+    regimes["crypto"] = {"state": "UNKNOWN",
+                         "detail": "crypto regime is judged on BTC in context"}
+    return out, regime, regimes
+
+
+def commodities_snapshot() -> list[dict]:
+    """Global commodity prices as MACRO CONTEXT (drivers of equity ideas),
+    not directly tradeable on Groww without F&O."""
+    symbols = {
+        "GC=F": "Gold", "SI=F": "Silver", "CL=F": "Crude (WTI)",
+        "BZ=F": "Brent", "NG=F": "Nat Gas", "HG=F": "Copper",
+    }
+    out = []
+    try:
+        data = yf.download(
+            list(symbols), period="3mo", interval="1d",
+            group_by="ticker", progress=False, auto_adjust=True,
+        )
+        for s, label in symbols.items():
+            try:
+                c = data[s]["Close"].dropna()
+                out.append(
+                    {
+                        "commodity": label,
+                        "last_usd": round(float(c.iloc[-1]), 2),
+                        "chg_1d_pct": round(float(c.iloc[-1] / c.iloc[-2] - 1) * 100, 2),
+                        "chg_1w_pct": round(float(c.iloc[-1] / c.iloc[-6] - 1) * 100, 2),
+                        "chg_1m_pct": round(float(c.iloc[-1] / c.iloc[-22] - 1) * 100, 2),
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception as e:  # noqa: BLE001
+        print(f"[context] commodities failed: {e}")
     return out
 
 
@@ -207,24 +306,44 @@ def crypto_snapshot() -> list[dict]:
         return []
 
 
-def news_headlines(max_age_hours: int = 26, per_feed: int = 15) -> list[dict]:
+def news_headlines(max_age_hours: int = 30, per_feed: int = 15) -> list[dict]:
+    """Fetch RSS headlines.
+
+    Two failure modes killed this before:
+    1. feedparser's default User-Agent is blocked (403) by several Indian
+       finance sites -> zero entries, silently swallowed. We now fetch with
+       requests + a browser UA and log every feed's result.
+    2. The age filter could empty a feed entirely. Now, if filtering leaves
+       a feed with nothing but it did return entries, we keep its newest
+       few rather than dropping the source completely.
+    """
     cutoff = dt.datetime.utcnow() - dt.timedelta(hours=max_age_hours)
-    items = []
+    items: list[dict] = []
     for feed in CFG["news_feeds"]:
         try:
-            parsed = feedparser.parse(feed)
-            for e in parsed.entries[:per_feed]:
+            r = requests.get(feed, headers=HEADERS, timeout=25)
+            parsed = feedparser.parse(r.content)
+            entries = parsed.entries[:per_feed]
+            src = (parsed.feed.get("title") or feed.split("/")[2])[:40]
+            fresh = []
+            for e in entries:
                 ts = e.get("published_parsed") or e.get("updated_parsed")
                 if ts and dt.datetime(*ts[:6]) < cutoff:
                     continue
-                items.append(
-                    {
-                        "source": parsed.feed.get("title", feed)[:40],
-                        "title": e.get("title", "")[:200],
-                    }
-                )
-        except Exception:  # noqa: BLE001
-            continue
+                fresh.append({"source": src,
+                              "title": (e.get("title") or "")[:200]})
+            if not fresh and entries:      # keep the source alive
+                fresh = [{"source": src,
+                          "title": (e.get("title") or "")[:200]}
+                         for e in entries[:3]]
+            items += fresh
+            print(f"[news] {src}: http {r.status_code}, "
+                  f"{len(entries)} entries -> {len(fresh)} used")
+        except Exception as e:  # noqa: BLE001
+            print(f"[news] FAILED {feed}: {e}")
+    if not items:
+        print("[news] ⚠️  WARNING: zero headlines fetched — the news/"
+              "sentiment layer is BLIND today. Check network/feeds.")
     return items[:60]
 
 
@@ -232,16 +351,41 @@ def news_headlines(max_age_hours: int = 26, per_feed: int = 15) -> list[dict]:
 if __name__ == "__main__":
     today = dt.date.today().isoformat()
 
+    # skip a duplicate scan if today's shortlist is < 4h old (pass --force
+    # to override). Saves ~10 min when the screener was already run manually.
+    sl_path = os.path.join(OUT, "shortlist.json")
+    if "--force" not in sys.argv and os.path.exists(sl_path):
+        age_h = (time.time() - os.path.getmtime(sl_path)) / 3600
+        try:
+            prev_date = json.load(open(sl_path)).get("date")
+        except Exception:  # noqa: BLE001
+            prev_date = None
+        if prev_date == today and age_h < 4:
+            print(f"[screen] shortlist is {age_h:.1f}h old and from today "
+                  f"— skipping rescan (use --force to rescan)")
+            sys.exit(0)
+
+    indices, regime, regimes = indices_snapshot()
+    heads = news_headlines()
     context = {
         "date": today,
-        "indices": indices_snapshot(),
+        "data_quality": {
+            "headline_count": len(heads),
+            "news_blind": len(heads) == 0,
+        },
+        "regime_mechanical": regime,        # India — kept for back-compat
+        "regimes": regimes,                 # per market: india / us / crypto
+        "indices": indices,
+        "commodities": commodities_snapshot(),
         "crypto": crypto_snapshot(),
-        "headlines": news_headlines(),
+        "headlines": heads,
     }
     with open(os.path.join(OUT, "market_context.json"), "w") as f:
         json.dump(context, f, indent=1)
     print(f"[context] indices={len(context['indices'])} "
           f"crypto={len(context['crypto'])} headlines={len(context['headlines'])}")
+    print(f"[context] regimes: " + " | ".join(
+        f"{m}={r.get('state')}" for m, r in regimes.items()))
 
     shortlist = {
         "date": today,

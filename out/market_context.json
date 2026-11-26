@@ -1,98 +1,411 @@
 {
- "date": "2026-07-04",
+ "date": "2026-10-28",
+ "data_quality": {
+  "headline_count": 60,
+  "news_blind": false
+ },
+ "regime_mechanical": {
+  "state": "BEARISH",
+  "detail": "NIFTY below falling 50DMA",
+  "index": "NIFTY",
+  "pct_from_50dma": -2.88
+ },
+ "regimes": {
+  "india": {
+   "state": "BEARISH",
+   "detail": "NIFTY below falling 50DMA",
+   "index": "NIFTY",
+   "pct_from_50dma": -2.88
+  },
+  "us": {
+   "state": "NEUTRAL",
+   "detail": "S&P 500/50DMA mixed",
+   "index": "S&P 500",
+   "pct_from_50dma": 0.33
+  },
+  "crypto": {
+   "state": "UNKNOWN",
+   "detail": "crypto regime is judged on BTC in context"
+  }
+ },
  "indices": [
   {
    "index": "NIFTY 50",
-   "last": 24270.85,
-   "chg_1d_pct": 0.39,
-   "chg_1w_pct": 0.89
+   "last": 22632.4,
+   "chg_1d_pct": -0.52,
+   "chg_1w_pct": -0.78
   },
   {
    "index": "BANK NIFTY",
-   "last": 57938.5,
-   "chg_1d_pct": -0.16,
-   "chg_1w_pct": -0.41
+   "last": 54104.55,
+   "chg_1d_pct": 0.24,
+   "chg_1w_pct": -1.59
   },
   {
    "index": "SENSEX",
-   "last": 77763.91,
-   "chg_1d_pct": 0.34,
-   "chg_1w_pct": 0.86
+   "last": 72937.89,
+   "chg_1d_pct": -0.9,
+   "chg_1w_pct": -1.05
   },
   {
    "index": "S&P 500",
-   "last": 7483.24,
-   "chg_1d_pct": 0.0,
-   "chg_1w_pct": 1.71
+   "last": 7722.6,
+   "chg_1d_pct": 0.6,
+   "chg_1w_pct": 0.13
   },
   {
    "index": "NASDAQ",
-   "last": 25832.67,
-   "chg_1d_pct": -0.8,
-   "chg_1w_pct": 1.87
+   "last": 26477.81,
+   "chg_1d_pct": 1.18,
+   "chg_1w_pct": 0.2
   },
   {
    "index": "USD/INR",
-   "last": 95.2,
-   "chg_1d_pct": -0.23,
-   "chg_1w_pct": 0.85
+   "last": 95.21,
+   "chg_1d_pct": 0.02,
+   "chg_1w_pct": 0.52
+  }
+ ],
+ "commodities": [
+  {
+   "commodity": "Gold",
+   "last_usd": 4046.4,
+   "chg_1d_pct": -0.69,
+   "chg_1w_pct": -2.5,
+   "chg_1m_pct": -3.19
+  },
+  {
+   "commodity": "Silver",
+   "last_usd": 53.94,
+   "chg_1d_pct": -0.65,
+   "chg_1w_pct": -6.06,
+   "chg_1m_pct": -11.09
+  },
+  {
+   "commodity": "Crude (WTI)",
+   "last_usd": 101.62,
+   "chg_1d_pct": 1.72,
+   "chg_1w_pct": 4.6,
+   "chg_1m_pct": 13.69
+  },
+  {
+   "commodity": "Brent",
+   "last_usd": 111.26,
+   "chg_1d_pct": -2.3,
+   "chg_1w_pct": 2.24,
+   "chg_1m_pct": 8.45
+  },
+  {
+   "commodity": "Nat Gas",
+   "last_usd": 3.05,
+   "chg_1d_pct": 13.05,
+   "chg_1w_pct": 9.28,
+   "chg_1m_pct": 1.26
+  },
+  {
+   "commodity": "Copper",
+   "last_usd": 6.64,
+   "chg_1d_pct": 0.32,
+   "chg_1w_pct": 1.54,
+   "chg_1m_pct": 1.53
   }
  ],
  "crypto": [
   {
    "coin": "BTC",
    "name": "Bitcoin",
-   "price_usd": 62846,
-   "chg_24h_pct": 1.69,
-   "chg_7d_pct": 3.92,
-   "chg_30d_pct": -1.82,
+   "price_usd": 80798,
+   "chg_24h_pct": 1.2,
+   "chg_7d_pct": -2.31,
+   "chg_30d_pct": -3.2,
    "mcap_rank": 1
   },
   {
    "coin": "ETH",
    "name": "Ethereum",
-   "price_usd": 1789.86,
-   "chg_24h_pct": 3.38,
-   "chg_7d_pct": 12.66,
-   "chg_30d_pct": 0.42,
+   "price_usd": 2349.22,
+   "chg_24h_pct": 1.6,
+   "chg_7d_pct": -3.79,
+   "chg_30d_pct": -11.6,
    "mcap_rank": 2
   },
   {
    "coin": "BNB",
    "name": "BNB",
-   "price_usd": 576.37,
-   "chg_24h_pct": 2.07,
-   "chg_7d_pct": 2.32,
-   "chg_30d_pct": -4.49,
+   "price_usd": 744.3,
+   "chg_24h_pct": 0.92,
+   "chg_7d_pct": 0.4,
+   "chg_30d_pct": -3.48,
    "mcap_rank": 4
   },
   {
    "coin": "XRP",
    "name": "XRP",
-   "price_usd": 1.17,
-   "chg_24h_pct": 4.77,
-   "chg_7d_pct": 9.74,
-   "chg_30d_pct": 0.07,
-   "mcap_rank": 6
+   "price_usd": 1.32,
+   "chg_24h_pct": 1.94,
+   "chg_7d_pct": -0.55,
+   "chg_30d_pct": -11.45,
+   "mcap_rank": 5
   },
   {
    "coin": "SOL",
    "name": "Solana",
-   "price_usd": 82.16,
-   "chg_24h_pct": 1.23,
-   "chg_7d_pct": 13.73,
-   "chg_30d_pct": 17.55,
+   "price_usd": 101.69,
+   "chg_24h_pct": 1.7,
+   "chg_7d_pct": -3.84,
+   "chg_30d_pct": -15.21,
    "mcap_rank": 7
   },
   {
    "coin": "ADA",
    "name": "Cardano",
-   "price_usd": 0.188406,
-   "chg_24h_pct": 10.02,
-   "chg_7d_pct": 27.02,
-   "chg_30d_pct": -0.36,
-   "mcap_rank": 17
+   "price_usd": 0.205804,
+   "chg_24h_pct": 0.81,
+   "chg_7d_pct": -7.58,
+   "chg_30d_pct": -17.52,
+   "mcap_rank": 18
   }
  ],
- "headlines": []
+ "headlines": [
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Why Is Stock Market Falling Today? 4 Key Reasons Behind Sensex, Nifty Crash - NDTV"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Sensex, Nifty Slide as Crude Near $116 and IT Stocks Tumble - HDFC Sky"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Businesses and investors of Ambani's Jio as it debuts on Indian bourses - Reuters"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Sensex drops over 600 points dragged by IT stocks, rising crude oil prices - The Hindu"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Stock market outlook for 28 Oct: Sensex, Nifty prediction - Jio Platforms IPO listing, GIFT Nifty, US and Asian markets - Livemint"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Sensex sheds 691 points, Nifty falls below 22,600 on rising crude prices, FPI concerns - ChiniMandi"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "IT stocks drag Sensex, Nifty lower at open; Jio Platforms debut, Fed decision in focus - BusinessLine"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "IT Stocks In Red: Infosys, Coforge, Mphasis Lead Losses; Nifty IT Tanks Over 3% - NDTV Profit"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "GIFT Nifty crashes over 220 pts, signals weak start for Sensex and Nifty despite global rally; US Fed in... - Moneycontrol.com"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Stock market crash today: Sensex plunges 995 points, Nifty sheds 1% ahead of Fed decision: Here's what spooked D-Street - Livemint"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Why Is Stock Market Falling Today? Sensex Drops Over 800 Points, Nifty Slips Below 22,600; Key Reasons Explained - NDTV Profit"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Gift Nifty Points to Weak Start as Crude Tops $115 - HDFC Sky"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Stock Market Today: Gift Nifty, Jio IPO Listing To Nasdaq, Kospi Rally; Five Factors For Sensex, Nifty 50 On Oct 28 - NDTV Profit"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Vinay Rajani expects Nifty to rally above 22,800; shares 2 stock ideas - Business Standard"
+  },
+  {
+   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
+   "title": "Sensex falls 700 points: 3 reasons why the stock market is down today - India Today"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Why Is Stock Market Falling Today? 4 Key Reasons Behind Sensex, Nifty Crash - NDTV"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Bell-ringing ceremony marks the stock market debut of Jio Platforms Limited - Facebook"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Why Is Stock Market Falling Today? Sensex Drops Over 800 Points, Nifty Slips Below 22,600; Key Reasons Explained - NDTV Profit"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Jio Looks to Break India Mega-IPO Jinx With a Strong Stock-Market Debut - Bloomberg"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Stock market outlook for 28 Oct: Sensex, Nifty prediction - Jio Platforms IPO listing, GIFT Nifty, US and Asian markets - Livemint"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Sensex Today Tanks 793 Points | Nifty Below 22,550 | Nifty IT Index Down 3.1% - Equitymaster"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Weak domestic returns fuel India's overseas retail investing boom - Reuters"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Stock Markets Today: Sensex, Nifty Tumble as IT Stocks, Crude Prices Weigh - Rediff"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Indian investors rush to Nvidia, SpaceX, Apple as local trading apps roll out access to U.S. stocks - CNBC"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Indian Stocks Open Lower as Crude Oil Prices Climb By Investing.com - Investing.com India"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Stock market crash today: Sensex plunges 995 points, Nifty sheds 1% ahead of Fed decision: Here's what spooked D-Street - Livemint"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Tata Communications Plans Major AI Fibre Investment | Indian Overseas Bank Q2 FY27 Results | Top Buzzing Stocks Today - Equitymaster"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Tired Of Stock Market Swings? 7 Things To Know Before Switching To Bonds - NDTV"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Stock Market Today: All You Need To Know Going Into Trade On Oct 28 - NDTV Profit"
+  },
+  {
+   "source": "\"Indian stock market when:1d\" - Google N",
+   "title": "Is India's Stock Market Heading For Its Worst Year Since 2008 Crisis? - NDTV"
+  },
+  {
+   "source": "Moneycontrol Latest News",
+   "title": "Buy HDFC Bank; target of Rs 1,850: ICICI Securities"
+  },
+  {
+   "source": "Moneycontrol Latest News",
+   "title": "Buy Tejas Networks; target of Rs 1100: Emkay Global Financial"
+  },
+  {
+   "source": "Moneycontrol Latest News",
+   "title": "Buy Bajaj Finance; target of Rs 9000: Emkay Global Financial"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Global Market: Japan\u2019s Nikkei jumps over 1% as tech rally on Wall Street lifts sentiment"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "United Breweries shares rally 14% after Q2FY27 profit jumps 191% YoY"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "No. 2 on Day 1: How Jio Platforms broke India\u2019s market cap hierarchy on debut itself"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "\u2018Jio Mere Laal\u2019: Anant Ambani\u2019s emotional words leave Mukesh Ambani teary-eyed"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Global Market: China, Hong Kong stocks rebound as SK Hynix earnings lift AI optimism"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "India bonds sink on oil spike before Fed decision"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Gold, silver prices crash up to 53% from January peak. Time to buy before Dhanteras, festive season?"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Jio Platforms shares get 3 Buy calls on Day 1 as Nomura, Motilal and Elara initiate coverage. Check target price"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "L&amp;T shares rally 6% after Q2 net profit jumps 33% YoY. Why Jefferies cut target price?"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Akash Ambani announces Jio\u2019s next big mission after data: Bring AI, cloud and space connectivity to every Indian"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Jio Platforms listing at BSE: 'Will create value for decades to come', says Akash Ambani"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Jio makes its D-Street debut: What it means for Reliance Industries investors and the road ahead"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Jio after listing: 5 factors that could drive big returns for long-term investors"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "UPL among 3 stocks closing above VWAP"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Global Market: South Korean shares surge 6% as SK Hynix earnings fuel AI chip rally"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Bitcoin treasury Datavault AI plunges 50% after firm says it can\u2019t access its BTC"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Bithumb hacked through employee system as South Korean financial firms face cyberattacks"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Bitcoin nears $81,000 ahead of Fed decision as ZEC jumps 8%"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Coinbase says user funds are safe after third-party vendor exposes customer contact info"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Treasury's Bessent sees crypto as America's next tool for keeping the U.S. dollar on top"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Robinhood's crypto revenue fell 55% from last year, but topped Street forecasts"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "U.S. agency hits Utah with lawsuit to shield Kalshi's ability to offer betting there"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Intel, Oracle, IBM join growing list of firms objecting to OKX\u2013ICE tokenized stock plans"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Brazilian companies turned to stablecoins on election day to dodge a currency crash"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Robinhood taps Ripple\u2019s $2.5 billion RLUSD stablecoin despite backing rival USDG"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "Nasdaq-100 comes onchain as Janus Henderson and Centrifuge launch first licensed fund"
+  },
+  {
+   "source": "CoinDesk: Bitcoin, Ethereum, Crypto News",
+   "title": "CF Benchmarks brings Wall Street pricing infrastructure onchain, including data used by BlackRock"
+  }
+ ]
 }

@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# ============================================================
+# Market Sentinel — US pre-open run (~90 min before the NYSE bell)
+#
+# Cron fires TWO slots, 17:30 and 18:30 IST. Only the one that is really
+# ~90 minutes before the US open gets past the gate, so the schedule
+# self-corrects across US daylight saving with no edit:
+#     EDT (late Mar-Oct):  19:00 IST open -> 17:30 slot runs
+#     EST (Nov-mid Mar):   20:00 IST open -> 18:30 slot runs
+#
+# Override for testing:  bash scripts/run_us.sh --force
+# ============================================================
+set -uo pipefail
+# Tells CLAUDE.md (and the docs Stop hook) that this is the headless ANALYST,
+# not a development session. Must be set before any `claude` call.
+export MS_HEADLESS=1
+cd "$(dirname "$0")/.."
+ROOT="$(pwd)"
+[ -f .venv/bin/activate ] && source .venv/bin/activate
+MODEL="$(grep '^model:' config.yaml | awk '{print $2}' | tr -d '"')"
+FALLBACKS="$(grep '^model_fallbacks:' config.yaml | cut -d\" -f2)"
+LOG="out/run_us_$(date +%F).log"
+mkdir -p out
+
+fail() {
+  echo "[FAIL] $1" | tee -a "$LOG"
+  echo "── last 25 log lines (the real error is usually here): ──"
+  tail -n 25 "$LOG"
+  echo "──────────── run: bash scripts/doctor.sh ────────────────"
+  python3 scripts/send_telegram.py error "US run: $1" || true
+  exit 1
+}
+
+echo "=== Market Sentinel US pre-open $(date) ===" | tee "$LOG"
+
+# 0) the self-correcting slot gate (and the US holiday calendar)
+if [ "${1:-}" != "--force" ]; then
+  python3 scripts/market_calendar.py us_gate >>"$LOG" 2>&1
+  if [ $? -eq 3 ]; then
+    tail -n 2 "$LOG"
+    exit 0                       # not this slot's turn, or market closed
+  fi
+else
+  python3 scripts/market_calendar.py status >>"$LOG" 2>&1 || true
+fi
+
+# 0-) self-test: critical failures stop the run, advisories ride along
+rm -f out/health_warnings.txt
+TEST_OUT="$(python3 tests/run_tests.py 2>&1)"
+TEST_RC=$?
+echo "$TEST_OUT" >>"$LOG"
+if [ "$TEST_RC" -ne 0 ]; then
+  echo "$TEST_OUT" | tail -n 40
+  fail "self-test failed — no US report generated."
+fi
+if echo "$TEST_OUT" | grep -q "advisory warning"; then
+  echo "$TEST_OUT" | awk '/^  WARN /{print $2}' > out/health_warnings.txt
+fi
+
+command -v claude >/dev/null || fail "claude CLI not found in PATH"
+if ! claude -p "Reply with exactly: OK" --model haiku --max-turns 1 \
+     >>"$LOG" 2>&1; then
+  fail "claude CLI cannot run — most likely NOT LOGGED IN. Run: claude"
+fi
+
+# 1) refresh holdings, costs and compliance state
+python3 scripts/portfolio.py poll   >>"$LOG" 2>&1 || echo "[warn] poll failed" | tee -a "$LOG"
+python3 scripts/portfolio.py export >>"$LOG" 2>&1 || echo "[warn] export failed" | tee -a "$LOG"
+python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk failed" | tee -a "$LOG"
+python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl failed" | tee -a "$LOG"
+python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || true
+
+# 2) evaluate and export open calls (US calls get judged on US closes)
+python3 scripts/tracker.py repair   >>"$LOG" 2>&1 || true
+python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
+python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
+
+# 3) fresh screen. The morning run's US rows are from the PREVIOUS US close,
+#    which by the evening is up to 2.5 days stale — the whole reason this run
+#    exists. --force overrides the "already scanned today" shortcut.
+python3 scripts/screener.py --force >>"$LOG" 2>&1 || fail "screener failed"
+python3 scripts/earnings.py scan   >>"$LOG" 2>&1 \
+  || echo "[warn] earnings scan failed" | tee -a "$LOG"
+python3 scripts/lifecycle.py build  >>"$LOG" 2>&1 \
+  || echo "[warn] lifecycle build failed" | tee -a "$LOG"
+
+# 4) Claude: US-only analysis
+ANALYSIS_OK=0
+for M in $MODEL $FALLBACKS; do
+  echo "[claude] trying model: $M" | tee -a "$LOG"
+  rm -f out/report_us.json
+  claude -p "Follow the instructions in scripts/analyst_prompt_us.md exactly." \
+    --model "$M" \
+    --allowedTools "WebSearch,WebFetch,Read,Write" \
+    --max-turns 35 \
+    >>"$LOG" 2>&1
+  if [ -s out/report_us.json ] && \
+     python3 -c "import json;json.load(open('out/report_us.json'))" 2>/dev/null; then
+    echo "[claude] success with model: $M" | tee -a "$LOG"
+    ANALYSIS_OK=1
+    break
+  fi
+  echo "[claude] model $M failed/unavailable — falling back" | tee -a "$LOG"
+done
+[ "$ANALYSIS_OK" -eq 1 ] || fail "claude US analysis failed on all models"
+
+# 5) deterministic cost/tax enrichment, then log and send
+python3 scripts/costs.py enrich --report report_us.json >>"$LOG" 2>&1 \
+  || fail "cost enrichment failed"
+python3 scripts/earnings.py enrich --report report_us.json >>"$LOG" 2>&1 \
+  || echo "[warn] results block failed" | tee -a "$LOG"
+python3 scripts/plan.py enrich --report report_us.json >>"$LOG" 2>&1 \
+  || echo "[warn] deployment math failed" | tee -a "$LOG"
+python3 scripts/tracker.py log --report report_us.json >>"$LOG" 2>&1 \
+  || fail "tracker log failed"
+python3 scripts/send_telegram.py us >>"$LOG" 2>&1 || fail "telegram send failed"
+
+bash scripts/sync.sh push >>"$LOG" 2>&1 || echo "[warn] state sync failed" | tee -a "$LOG"
+echo "=== done $(date) ===" | tee -a "$LOG"

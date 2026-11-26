@@ -21,6 +21,53 @@ with open(os.path.join(ROOT, "config.yaml")) as f:
     CFG = yaml.safe_load(f)
 
 
+def check_invariants(previous: dict, current: dict) -> list[str]:
+    """Guard the one thing a scorecard must never do: lose history.
+
+    A lifetime total that falls week over week is not a bad week, it is a
+    bug — and it shipped once already, when the "all-time" figure quietly
+    reused a 7-day filter. Returns a list of broken invariants (empty when
+    everything is consistent) so the caller can surface them in the report
+    instead of printing a prettier wrong number.
+    """
+    broken = []
+    for key, now in current.items():
+        was = previous.get(key)
+        if was is None:
+            continue
+        try:
+            if int(now) < int(was):
+                broken.append(
+                    f"{key} closed count fell from {was} to {now} — a "
+                    f"cumulative total cannot shrink; scorecard logic is wrong")
+        except (TypeError, ValueError):
+            continue
+    return broken
+
+
+def split_by_setup(calls: list, min_sample: int = 20) -> dict:
+    """Results per setup: calls, hit rate, average R. Rows with no setup are
+    'general'. `sample_small` stays true below `min_sample` closed calls so
+    no one reads a trend into five trades. (Day-one red % and worst drawdown
+    need price history and live in attribution.py.)"""
+    groups: dict = {}
+    for c in calls:
+        groups.setdefault(c.get("setup") or "general", []).append(c)
+    out = {}
+    for name, rows in sorted(groups.items()):
+        closed = [c for c in rows if c.get("close_date")]
+        won = [c for c in closed if c.get("status") == "WON"]
+        rs = [c["r_multiple"] for c in closed if c.get("r_multiple") is not None]
+        out[name] = {
+            "calls": len(rows), "closed": len(closed), "wins": len(won),
+            "hit_rate_pct": round(100 * len(won) / len(closed), 1)
+            if closed else None,
+            "avg_r": round(sum(rs) / len(rs), 2) if rs else None,
+            "sample_small": len(closed) < min_sample,
+        }
+    return out
+
+
 def bench_perf(symbol: str, since: str) -> dict:
     hist = yf.download(symbol, start=since, interval="1d",
                        progress=False, auto_adjust=True)
@@ -46,6 +93,11 @@ def main() -> None:
     week_ago = (dt.date.today() - dt.timedelta(days=7)).isoformat()
 
     all_calls = [dict(r) for r in conn.execute("SELECT * FROM calls")]
+    EPOCH = CFG.get("ruleset_version", "v1")
+    epoch_calls = [c for c in all_calls
+                   if (c.get("ruleset_version") or "v1") == EPOCH]
+    roll_from = (dt.date.today() - dt.timedelta(days=28)).isoformat()
+    rolling_calls = [c for c in all_calls if c["pub_date"] >= roll_from]
     week_pub = [c for c in all_calls if c["pub_date"] >= week_ago]
     closed_week = [
         c for c in all_calls
@@ -64,6 +116,8 @@ def main() -> None:
     # Model portfolio: alloc-weighted return of every idea ever closed,
     # plus open TRIGGERED marked to market. One normalized number.
     def contrib(c):
+        if not c.get("tracked", 1):
+            return 0.0        # advisory-only call: never in the model book
         if c["status"] in ("WON", "LOST") and c["pct_return"] is not None:
             return c["alloc_pct"] / 100 * c["pct_return"]
         if c["status"] == "TRIGGERED" and c["last_price"] and c["entry_fill"]:
@@ -75,6 +129,83 @@ def main() -> None:
     model_week = round(
         sum(contrib(c) for c in all_calls
             if (c["close_date"] or c["updated"] or "") >= week_ago), 2)
+
+    # -------- segmentation: judge each market where the money actually is
+    COMMODITY_TICKERS = {
+        "GOLDBEES.NS", "SILVERBEES.NS", "HDFCGOLD.NS",
+        "SILVERIETF.NS", "GOLDIETF.NS",
+    }
+
+    def segment_of(c) -> str:
+        if c["section"] == "crypto":
+            return "crypto"
+        if c["ticker"] in COMMODITY_TICKERS:
+            return "commodities"
+        if (c["currency"] or "INR") == "USD":
+            return "global"
+        return "local"
+
+    def stats_for(calls: list, since: str | None = week_ago) -> dict:
+        """Closed-call stats. since=None means cumulative (no date filter).
+
+        Bug fixed in v2.9: this used to hard-filter to the last 7 days, so the
+        'current ruleset', '28 days' and 'all-time' lines silently showed
+        only this week's closures, and a cumulative count could go DOWN.
+        """
+        cl = [c for c in calls
+              if c["close_date"] and (since is None or c["close_date"] >= since)]
+        w = [c for c in cl if c["status"] == "WON"]
+        l = [c for c in cl if c["status"] == "LOST"]
+        return {
+            "published_week": len(
+                [c for c in calls if c["pub_date"] >= week_ago]),
+            "closed": len(cl),
+            "wins": len(w),
+            "losses": len(l),
+            "hit_rate_pct": round(100 * len(w) / len(cl), 1) if cl else None,
+            "avg_win_pct": avg([c["pct_return"] for c in w]),
+            "avg_loss_pct": avg([c["pct_return"] for c in l]),
+            "expectancy_r": avg([c["r_multiple"] for c in cl
+                                 if c["r_multiple"] is not None]),
+            "model_week_pct": round(
+                sum(contrib(c) for c in calls
+                    if (c["close_date"] or c["updated"] or "") >= week_ago), 2),
+            "model_inception_pct": round(
+                sum(contrib(c) for c in calls), 2),
+            "realized_pct": round(
+                sum(contrib(c) for c in calls
+                    if c["status"] in ("WON", "LOST")), 2),
+            "unrealized_pct": round(
+                sum(contrib(c) for c in calls
+                    if c["status"] == "TRIGGERED"), 2),
+            "open": len([c for c in calls
+                         if c["status"] in ("PENDING", "TRIGGERED")]),
+        }
+
+    segments = {}
+    for seg in ("local", "global", "commodities", "crypto"):
+        seg_calls = [c for c in all_calls if segment_of(c) == seg]
+        s = stats_for(seg_calls)
+        s["strategies"] = {
+            strat: stats_for(
+                [c for c in seg_calls if c["section"] == strat])
+            for strat in ("trade", "invest", "short")
+            if any(c["section"] == strat for c in seg_calls)
+        }
+        segments[seg] = s
+
+    # failure-mode buckets: fast stop-outs hint at stops-too-tight
+    def days_between(a, b):
+        import datetime as _d
+        try:
+            return (_d.date.fromisoformat(b) - _d.date.fromisoformat(a)).days
+        except Exception:
+            return None
+    fast_stopouts = len([
+        c for c in losses
+        if c["trigger_date"] and c["close_date"]
+        and (days_between(c["trigger_date"], c["close_date"]) or 99) <= 2
+    ])
 
     worst = None
     if losses:
@@ -88,11 +219,97 @@ def main() -> None:
             p = bench_perf(b["symbol"], inception)
         except Exception:  # noqa: BLE001
             p = {"week_pct": None, "inception_pct": None}
-        benchmarks.append({"name": b["name"], **p})
+        benchmarks.append({"name": b["name"],
+                           "segment": b.get("segment", ""), **p})
 
     r_all = [c["r_multiple"] for c in closed_week if c["r_multiple"] is not None]
+    # ---------- YOUR REAL PORTFOLIO (equal billing with signals) ----------
+    portfolio = None
+    pf_path = os.path.join(OUT, "portfolio.json")
+    if os.path.exists(pf_path):
+        with open(pf_path) as f:
+            pf = json.load(f)
+        pos = pf.get("positions", [])
+        if pos:
+            def pseg(p) -> str:
+                if p.get("purpose") == "crypto" or p["ticker"] in (
+                        "BTC", "ETH", "SOL", "XRP", "BNB", "ADA"):
+                    return "crypto"
+                if p["ticker"] in COMMODITY_TICKERS:
+                    return "commodities"
+                return "global" if p.get("currency") == "USD" else "local"
+
+            pf_segments = {}
+            for seg in ("local", "global", "commodities", "crypto"):
+                sp = [p for p in pos if pseg(p) == seg]
+                if not sp:
+                    continue
+                inv = sum(p["invested"] for p in sp)
+                mv = sum(p.get("market_value") or p["invested"] for p in sp)
+                pf_segments[seg] = {
+                    "positions": len(sp),
+                    "invested": round(inv, 2),
+                    "market_value": round(mv, 2),
+                    "unrealized_amt": round(mv - inv, 2),
+                    "unrealized_pct": round(100 * (mv - inv) / inv, 2)
+                    if inv else 0,
+                    "by_purpose": {
+                        pur: round(sum(
+                            (p.get("market_value") or p["invested"])
+                            - p["invested"]
+                            for p in sp if p.get("purpose") == pur), 2)
+                        for pur in ("trade", "invest", "crypto", "ipo")
+                        if any(p.get("purpose") == pur for p in sp)
+                    },
+                }
+
+            winners = [p for p in pos if (p.get("unrealized_pct") or 0) > 0]
+            losers = [p for p in pos if (p.get("unrealized_pct") or 0) < 0]
+            tax_soon = [
+                {"ticker": p["ticker"], "days": p["days_to_ltcg"],
+                 "unrealized_pct": p.get("unrealized_pct")}
+                for p in pos
+                if p.get("purpose") == "invest" and p.get("days_to_ltcg")
+                and p["days_to_ltcg"] <= 60
+                and (p.get("unrealized_pct") or 0) > 0
+            ]
+            near_stop = []
+            for p in pos:
+                call = next((c for c in all_calls
+                             if c["ticker"] == p["ticker"]
+                             and c["status"] in ("PENDING", "TRIGGERED")), None)
+                if call and p.get("last_price") and call["stop_loss"]:
+                    dist = (p["last_price"] / call["stop_loss"] - 1) * 100
+                    if 0 < dist <= 4:
+                        near_stop.append({"ticker": p["ticker"],
+                                          "pct_above_stop": round(dist, 1),
+                                          "stop": call["stop_loss"]})
+            portfolio = {
+                "invested_total": pf.get("invested_total"),
+                "market_value_total": pf.get("market_value_total"),
+                "unrealized_total": pf.get("unrealized_total"),
+                "unrealized_pct": pf.get("unrealized_pct"),
+                "realized": pf.get("realized", {}),
+                "position_count": len(pos),
+                "winners": len(winners),
+                "losers": len(losers),
+                "biggest_winner": max(
+                    pos, key=lambda p: p.get("unrealized_pct") or -999
+                )["ticker"] if winners else None,
+                "biggest_loser": min(
+                    pos, key=lambda p: p.get("unrealized_pct") or 999
+                )["ticker"] if losers else None,
+                "concentration_top_pct": pf.get("concentration_top"),
+                "unresolved": pf.get("unresolved_prices", []),
+                "segments": pf_segments,
+                "tax_opportunities": sorted(tax_soon,
+                                            key=lambda x: x["days"]),
+                "near_stop": near_stop,
+            }
+
     scorecard = {
         "week_ending": dt.date.today().isoformat(),
+        "portfolio": portfolio,
         "inception": inception,
         "published_this_week": len(week_pub),
         "triggered_this_week": len(
@@ -110,6 +327,17 @@ def main() -> None:
         "avg_win_pct": avg([c["pct_return"] for c in wins]),
         "avg_loss_pct": avg([c["pct_return"] for c in losses]),
         "expectancy_r": avg(r_all),
+        "epoch": EPOCH,
+        "epoch_stats": stats_for(epoch_calls, since=None),
+        "rolling_28d": stats_for(all_calls, since=roll_from),
+        "alltime_stats": stats_for(all_calls, since=None),
+        "exit_reasons": {
+            k: len([c for c in closed_week if (c["exit_reason"] or "?") == k])
+            for k in ("STOP", "TARGET", "TIME", "SQUAREOFF")
+        },
+        "fast_stopouts": fast_stopouts,
+        "segments": segments,
+        "by_setup": split_by_setup(all_calls),
         "model_week_pct": model_week,
         "model_inception_pct": model_inception,
         "benchmarks": benchmarks,
@@ -128,6 +356,59 @@ def main() -> None:
             for c in open_calls
         ],
     }
+    # ---- idea funnel over the last 7 days: market vs system silence ----
+    funnel_week = None
+    fpath = os.path.join(ROOT, "data", "funnel.jsonl")
+    if os.path.exists(fpath):
+        days = []
+        for line in open(fpath):
+            try:
+                d = json.loads(line)
+                if (d.get("date") or "") >= week_ago:
+                    days.append(d)
+            except Exception:  # noqa: BLE001
+                continue
+        if days:
+            gates, stages, causes = {}, {}, {}
+            for d in days:
+                for k, v in (d.get("dropped_by_gate") or {}).items():
+                    gates[k] = gates.get(k, 0) + v
+                for k, v in (d.get("rejected_by_stage") or {}).items():
+                    stages[k] = stages.get(k, 0) + v
+                c = d.get("cause", "empty")
+                causes[c] = causes.get(c, 0) + 1
+            funnel_week = {
+                "days": len(days),
+                "screened": sum(d.get("screened", 0) for d in days),
+                "considered": sum(d.get("considered", 0) for d in days),
+                "proposed": sum(d.get("proposed", 0) for d in days),
+                "published": sum(d.get("published", 0) for d in days),
+                "dropped_by_gate": dict(sorted(gates.items(),
+                                               key=lambda x: -x[1])),
+                "rejected_by_stage": dict(sorted(stages.items(),
+                                                 key=lambda x: -x[1])),
+                "day_causes": causes,
+                "regimes": sorted({d.get("regime", "?") for d in days}),
+            }
+    scorecard["funnel_week"] = funnel_week
+
+    # ---- invariant: cumulative closed counts can only grow ----
+    warnings = []
+    for key in ("epoch_stats", "alltime_stats"):
+        cur = scorecard[key]["closed"]
+        mk = f"last_{key}_closed_{EPOCH}" if key == "epoch_stats" \
+            else f"last_{key}_closed"
+        prev = conn.execute("SELECT v FROM meta WHERE k=?", (mk,)).fetchone()
+        w = check_invariants({key: int(prev["v"])} if prev else {},
+                             {key: cur})
+        if w:
+            warnings.extend(w)
+            for line in w:
+                print(f"[scorecard] ⚠️  INVARIANT BROKEN: {line}")
+        conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (mk, str(cur)))
+    conn.commit()
+    scorecard["integrity_warnings"] = warnings
+
     with open(os.path.join(OUT, "scorecard.json"), "w") as f:
         json.dump(scorecard, f, indent=1)
     print("[scorecard] written")

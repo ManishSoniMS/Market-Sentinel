@@ -1,182 +1,142 @@
 # Market Sentinel
 
-A ₹0/month agentic pipeline that runs on an old Android phone (POCO M2
-Reloaded). Every weekday before NSE opens it screens Indian equities, US
-stocks and crypto majors, has Claude (on your existing Pro subscription) do
-deep research — news, sentiment, rumours, valuation — and sends 0–5
-decision-ready ideas to your Telegram. Every Sunday it sends an honest
-scorecard of its own calls versus NIFTY 50, S&P 500 and Bitcoin, plus a
-week-ahead calendar. You make and execute every decision manually.
+A ₹0/month market research pipeline that runs on an old Android phone. Twice
+a weekday it screens Indian equities, US stocks and crypto majors, has Claude
+do the research — news, sentiment, rumours, valuation, fundamentals — then
+does all the money arithmetic in Python and sends decision-ready ideas to
+Telegram. Every Sunday it grades its own past calls against NIFTY 50, S&P 500
+and Bitcoin.
 
-```bash
-07:15 cron ──> screener.py (quant scan, free data)
-          ──> claude -p (deep research on your Pro plan)
-          ──> tracker.py (log calls, judge old calls vs real prices)
-          ──> send_telegram.py ──> 📱 your Telegram, ~08:00 IST
+**You make and execute every decision manually.** Nothing here places an
+order.
+
 ```
+07:15 IST  →  India pre-open briefing     (NSE opens 09:15)
+17:30 IST  →  US pre-open briefing        (NYSE opens 19:00 — 18:30/20:00 in winter)
+09:00 Sun  →  scorecard + week ahead + one deep dive
+```
+
+The core design rule, which everything else follows from:
+
+> **The model researches and judges. Python computes and enforces.**
+
+Every rupee figure, every safety gate and every tax calculation is
+deterministic code with tests behind it. A prompt cannot be trusted to do
+arithmetic, and a validator cannot be argued with.
 
 ---
 
-## Part 1 — Prepare the phone (30 min, one time)
+## Documentation
 
-1. **Install Termux from F-Droid** (NOT Play Store — that build is dead).
-   Get F-Droid from <https://f-droid.org>, then install "Termux" and
-   "Termux:Boot" from it.
-2. **Tame MIUI** (or it will kill your 7:15 job):
-   - Settings → Apps → Manage apps → Termux → **Autostart: ON**
-   - Same screen → Battery saver → **No restrictions**
-   - Open Termux once, then in Recents pin/lock it (pull down on the card
-     → lock icon).
-   - Settings → Battery → uncheck aggressive optimizations for Termux.
-3. **Keep it powered safely**: phone plugged in, Wi-Fi on. Old batteries +
-   24/7 charging deserve care — ideally use a smart plug on a schedule
-   (charge to ~80%, pause, resume) or remove the case to keep it cool.
-4. In Termux, allow background wake:
+**Start here**
 
-   ```bash
-   pkg update -y && pkg install -y termux-services cronie proot-distro
-   termux-wake-lock
-   ```
+| Guide                                    | What it covers                                                                                                                                           |
+|------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **[How it works](docs/how-it-works.md)** | The whole system in plain English first, then the technical detail — architecture, every script, the decision gates, and why each design choice was made |
+| **[Complete setup](docs/setup.md)**      | Phone → Linux → Claude Code → Telegram → scheduled, start to finish                                                                                      |
 
-5. **Termux:Boot**: open the Termux:Boot app once. Then:
+**Running it**
 
-   ```bash
-   mkdir -p ~/.termux/boot
-   cat > ~/.termux/boot/start.sh <<'EOF'
-   #!/data/data/com.termux/files/usr/bin/sh
-   termux-wake-lock
-   crond
-   EOF
-   chmod +x ~/.termux/boot/start.sh
-   ```
+| Guide                                      | What it covers                                                                                               |
+|--------------------------------------------|--------------------------------------------------------------------------------------------------------------|
+| **[Indian market run](docs/run-india.md)** | Test run and daily operation of the 07:15 India briefing                                                     |
+| **[US market run](docs/run-us.md)**        | Test run, the 17:30/18:30 timing, and why daylight saving needs two cron slots                               |
+| **[Reading the reports](docs/reports.md)** | What every block on your phone means — ideas, holdings, the no-trade funnel, IPO cards, the weekly scorecard |
 
-   Now cron survives phone reboots.
+**Your money**
 
-## Part 2 — Linux environment with Claude Code (30–45 min)
+| Guide                                                      | What it covers                                                                                        |
+|------------------------------------------------------------|-------------------------------------------------------------------------------------------------------|
+| **[Portfolio, wallet and tax](docs/portfolio-and-tax.md)** | Registering trades over Telegram, the cash wallet, and the fee/tax engine that makes every figure net |
+| **[International investing](docs/international.md)**       | Cheapest route to global equity, the India-listed ETF premium trap, LRS, and Schedule FA compliance   |
 
-Claude Code officially supports macOS/Linux/Windows, not Android — so we
-run it inside a tiny Ubuntu container via proot (no root needed):
+**Keeping it alive**
+
+| Guide                                                    | What it covers                                                                                            |
+|----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
+| **[Operations and troubleshooting](docs/operations.md)** | The doctor, the Android failures that actually happen, encrypted state backup, and what a failed run does |
+| **[Command and config reference](docs/reference.md)**    | Every command, every file, every config key, and a glossary                                               |
+| **[Hardening roadmap](HARDENING.md)**                    | What is still wrong, ranked, and what to fix next                                                         |
+
+---
+
+## Five-minute quickstart
+
+Already set up and just want to see it work?
 
 ```bash
-proot-distro install ubuntu
-proot-distro login ubuntu
-# --- now inside Ubuntu ---
-apt update && apt install -y curl git python3 python3-pip python3-venv nodejs npm
-npm install -g @anthropic-ai/claude-code
-claude --version
-```
-
-**Log in on your Pro subscription** (this is what makes it ₹0/month):
-
-```bash
-claude
-# choose "Log in with Claude account", open the URL it prints in your
-# phone browser, approve, paste the code back. Do NOT set ANTHROPIC_API_KEY
-# anywhere — if that variable exists, you'd be billed API usage instead.
-```
-
-One daily headless run fits comfortably inside Pro usage limits.
-
-## Part 3 — Install the pipeline
-
-Still inside Ubuntu:
-
-```bash
-cd ~ && git init market-sentinel   # or just copy the folder here
-# copy/unzip the project into ~/market-sentinel, then:
 cd ~/market-sentinel
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-python3 scripts/fetch_universe.py     # builds NIFTY500 + US lists
-chmod +x scripts/*.sh cron/setup_cron.sh
+python3 tests/run_tests.py       # the self-test suite, ~2 seconds. Must be green.
+bash scripts/doctor.sh           # checks every requirement, prints exact fixes
+bash scripts/run_daily.sh --force   # India briefing now, ignoring the calendar
+bash scripts/run_us.sh --force      # US briefing now, ignoring the clock
 ```
 
-Add the venv to the run scripts' environment by appending to `~/.bashrc`:
+Setting up from scratch takes about 90 minutes: **[Complete setup](docs/setup.md)**.
 
-```bash
-echo 'source ~/market-sentinel/.venv/bin/activate' >> ~/.bashrc
-```
+---
 
-## Part 4 — Telegram bot (10 min)
+## Honest status
 
-1. In Telegram, talk to **@BotFather** → `/newbot` → pick a name →
-   copy the **token**.
-2. Press **Start** on your new bot (it can't message you until you do).
-3. Get your chat id: message the bot anything, then open
-   `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser and read
-   `"chat":{"id": ... }`.
-4. In the project folder:
+This section is deliberately first-person and unflattering, because the
+numbers matter more than the engineering.
 
-   ```bash
-   cp .env.example .env && nano .env    # paste token + chat id
-   chmod 600 .env
-   ```
+**The engineering is sound.** 83 automated tests cover the fee and tax
+arithmetic, FIFO lot matching, the safety gates, the message renderer and the
+calendar logic. Both run scripts self-test before spending anything. Failures
+announce themselves instead of producing plausible wrong numbers.
 
-5. Optional privacy: in BotFather, `/setjoingroups` → Disable.
+**The predictions are not yet good enough to allocate real money against.**
 
-## Part 5 — Test, then schedule
+| Measure                         | Value                |
+|---------------------------------|----------------------|
+| All-time hit rate               | 41.2%                |
+| All-time average R              | +0.02                |
+| Calls closing red on day one    | 69.3% (chance ≈ 50%) |
+| Average worst drawdown per call | −11.66%              |
 
-```bash
-# smoke tests, run each and read the output:
-python3 scripts/screener.py                 # ~5–10 min on the phone
-python3 scripts/tracker.py export
-bash scripts/run_daily.sh                   # full end-to-end dry run
-```
+That last row is the open problem: entry timing, not thesis quality. It is
+diagnosed but deliberately **not** fixed, because the fix changes what the
+system recommends and that is the owner's call.
+[HARDENING.md](HARDENING.md) ranks it against everything else outstanding.
 
-If the daily report lands on your Telegram — schedule it. Cron must run in
-Termux (outside proot) and reach into Ubuntu, so in **Termux** (not Ubuntu):
+Read that file before increasing position size.
 
-```bash
-cat > ~/run_sentinel_daily.sh <<'EOF'
-#!/data/data/com.termux/files/usr/bin/sh
-proot-distro login ubuntu -- bash -lc "cd ~/market-sentinel && bash scripts/run_daily.sh"
-EOF
-cat > ~/run_sentinel_weekly.sh <<'EOF'
-#!/data/data/com.termux/files/usr/bin/sh
-proot-distro login ubuntu -- bash -lc "cd ~/market-sentinel && bash scripts/run_weekly.sh"
-EOF
-chmod +x ~/run_sentinel_*.sh
-crontab -e
-```
+---
 
-and add (phone clock is already IST):
+## Honest limits
 
-```bash
-15 7 * * 1-5 ~/run_sentinel_daily.sh
-0  9 * * 0   ~/run_sentinel_weekly.sh
-```
-
-Then `sv-enable crond` (or just `crond`) and reboot once to confirm
-Termux:Boot restarts everything.
-
-## Staying on the newest Claude model — automatically
-
-`config.yaml` sets `model: "sonnet"` — an **alias** that always resolves to
-the newest release in that family, and the Sunday job runs `claude update`
-to keep the CLI itself current. When Anthropic ships a whole new model
-family, upgrading is a one-line change in `config.yaml`.
-
-## Failure behavior
-
-Any failed stage sends you a ⚠️ Telegram error message instead of silence.
-Logs live in `out/run_*.log` (last 30 kept). If data sources hiccup, the
-universe/context fall back to cached files.
-
-## Upgrade paths (when you outgrow the phone)
-
-- **Reliability**: move the same scripts to GitHub Actions + Claude API
-  (~$5–15/mo) — only `run_daily.sh` needs edits.
-- **v2 ideas**: reply `took RELIANCE 2450 qty 10` to track real positions;
-  intraday alert runs; portfolio-aware sizing.
-
-## Honest limits (read once)
-
-- This is decision support, not SEBI-registered investment advice. Signals
+- **This is decision support, not SEBI-registered investment advice.** Signals
   will be wrong regularly; the stop-loss and the scorecard exist precisely
-  because of that. Never allocate money you can't afford to see drawn down.
-- Free data (Yahoo/CoinGecko/RSS) can lag or gap; the pipeline degrades
-  gracefully but garbage-in days can happen.
-- The Termux+proot Claude Code setup is community-supported, not official;
-  a CLI update may occasionally need a re-install (10 min).
-- Groww's US catalog is limited — the report flags US names "verify on
-  Groww" for a reason.
+  because of that. Never allocate money you cannot afford to see drawn down.
+- **Free data can lag or gap.** Yahoo, CoinGecko and RSS feeds fail sometimes.
+  The pipeline degrades gracefully and says when it is blind, but garbage-in
+  days happen.
+- **The tax engine is defensible, not authoritative.** It implements the rates
+  in `config.yaml` and the set-off rules of the Act as of FY 2026-27. Rates
+  change every Budget, commodity-fund treatment has changed recently, and your
+  slab is yours. Verify with a CA before filing.
+- **The Termux + proot Claude Code setup is community-supported**, not
+  official. A CLI update may occasionally need a re-install (~10 minutes).
+- **Groww's US catalogue is limited.** US ideas are routed to INDmoney for
+  that reason.
+
+---
+
+## Repository layout
+
+```
+market-sentinel/
+├── README.md              you are here
+├── HARDENING.md           what is still wrong, ranked
+├── CLAUDE.md              instructions the headless analyst reads
+├── config.yaml            every rate, cap, threshold and gate
+├── docs/                  the guides linked above
+├── scripts/               the pipeline (see docs/reference.md for the map)
+├── tests/run_tests.py     self-tests, no dependencies, no network
+├── data/                  SQLite ledgers, universes, lessons
+└── out/                   generated reports, logs, JSON handoffs
+```
+
+Licence: personal project, no warranty. If you fork it, re-verify every tax
+rate against current law before trusting a single figure.

@@ -6,3 +6,4 @@ requests>=2.31
 PyYAML>=6.0
 python-dotenv>=1.0
 lxml>=4.9
+pypdf>=4.0   # IPO offer-document text extraction; pure Python, installs on Termux/proot
