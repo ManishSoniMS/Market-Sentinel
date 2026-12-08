@@ -170,6 +170,19 @@ def analyse() -> None:
     worst = float(port_ret.min()) * 100
     value = float(mv.sum())
 
+    # Rupee figures are on the holdings; the same loss as a share of your real
+    # planning capital (plan.effective_capital) is what tells you how much it
+    # matters, so it is carried alongside, never instead.
+    try:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "plan", os.path.join(ROOT, "scripts", "plan.py"))
+        _pm = ilu.module_from_spec(spec)
+        spec.loader.exec_module(_pm)
+        plan_cap = float(_pm.effective_capital()["capital_inr"])
+    except Exception:  # noqa: BLE001
+        plan_cap = 0.0
+
     # ---- scenario stress tests ----
     scenarios = []
     if betas:
@@ -179,6 +192,8 @@ def analyse() -> None:
                 "scenario": name,
                 "portfolio_pct": round(move, 2),
                 "portfolio_amt": round(value * move / 100, 0),
+                "capital_pct": round(value * move / plan_cap, 2)
+                if plan_cap else None,
             })
         scenarios.sort(key=lambda x: x["portfolio_pct"])
 
@@ -188,6 +203,7 @@ def analyse() -> None:
         "annualised_vol_pct": round(port_vol * 100, 1),
         "var95_daily_pct": round(var95, 2),
         "var95_daily_amt": round(value * var95 / 100, 0),
+        "planning_capital_inr": round(plan_cap),
         "var99_daily_pct": round(var99, 2),
         "worst_day_1y_pct": round(worst, 2),
         "diversification_ratio": round(diversification_ratio, 2),

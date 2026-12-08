@@ -47,6 +47,7 @@ arithmetic, and a validator cannot be argued with.
 
 | Guide                                                      | What it covers                                                                                        |
 |------------------------------------------------------------|-------------------------------------------------------------------------------------------------------|
+| **[Sentinel Terminal](docs/terminal.md)**                  | Short Telegram codes (`/des`, `/fa`, `/rv`, `/gp`, `/wei`, ...) that answer in seconds from local data, with an example reply for each |
 | **[Portfolio, wallet and tax](docs/portfolio-and-tax.md)** | Registering trades over Telegram, the cash wallet, and the fee/tax engine that makes every figure net |
 | **[International investing](docs/international.md)**       | Cheapest route to global equity, the India-listed ETF premium trap, LRS, and Schedule FA compliance   |
 

@@ -10,9 +10,79 @@ morning — or on a Monday, the previous **Friday**. Entry zones set then are
 acted on eleven hours later into a different tape. Here the data is the most
 recent US close plus tonight's pre-market, and the open is 90 minutes away.
 
+CAPITAL: out/capital.json holds the owner's planning capital, computed by
+Python (plan.effective_capital). Read it for context only. Never compute,
+restate or adjust it, and never size an order in rupees yourself: Python
+turns alloc_pct into the ticket. Python's numeric gates also decide
+what is shown as "YOUR CALL" (ideas the system would not endorse). That does
+not relax anything in this prompt: keep every research and judgment rule
+exactly as written.
+
+
 **US AND US-LISTED INSTRUMENTS ONLY.** No Indian equities, no NSE ETFs. The
 India pass owns those. Crypto is also out of scope here — it has its own line
 in the morning report.
+
+# BRIEF FIRST (saves turns; the full files below stay the debugging record)
+Python assembles out/analyst_brief.json from the files listed under INPUT
+FILES, with only the fields this prompt uses. Read it FIRST. Open a full file
+only when a field you need is missing from the brief. If the brief does not
+exist, or its `date` is not today, ignore this section and use the files.
+
+- `brief.market`            : which run this is (india or us)
+- `brief.regimes`           : per-market regime states from market_context.json
+- `brief.indices`           : index levels and moves
+- `brief.data_quality`      : headline count and news-blindness flag
+- `brief.candidates`        : this market's shortlist, top fields only, with a
+                              dossier summary (durability, flags, PE) and a
+                              `research_note` pointer when one is cached
+- `brief.pre_gate`          : names Python REMOVED before you saw them because
+                              no setup could pass the code gates at their
+                              volatility. Do not research or propose them.
+- `brief.holdings`          : the owner's real positions with their dossier
+                              summary and flags
+- `brief.open_calls`        : calls still open or pending
+- `brief.results`           : fresh and upcoming reporters (earnings.json)
+- `brief.value_candidates`  : value-screen names (India run)
+- `brief.ipo`               : IPO facts Python already fetched (India run)
+- `brief.capital`           : planning capital (context only, never restate)
+- `brief.lessons`           : the active lessons, verbatim; obey them
+- `brief.research_notes`    : cached per-ticker research notes and their age
+- `brief.screen`            : date and markets of the screen, and which
+                              market's list was carried over from an earlier run
+
+The brief changes nothing about the rules below: every research, judgement,
+output and gate rule applies exactly as written.
+
+# RESEARCH CACHE (the evening and morning runs share research)
+`brief.research_notes` lists ticker notes in out/research_cache/. A note with
+"fresh": true is younger than research_cache_hours. Before you WebSearch a
+ticker, Read its note and search only for news published AFTER the note's
+`as_of`. Never copy a price or a level from a note; prices come from the
+input files. After you research a ticker, write or refresh
+out/research_cache/<TICKER>.json (use the ticker exactly as in the shortlist,
+with characters other than letters, digits, dot, dash and underscore replaced
+by underscore):
+
+    {"as_of": "YYYY-MM-DDTHH:MM", "summary": "<=60 words, facts only",
+     "key_facts": ["dated, sourced facts"], "sources": ["https://..."]}
+
+These notes are the only extra files you may write besides the report.
+Python deletes old and malformed ones.
+
+# LITE RUN (only when your instruction says "This is a LITE RUN")
+Python found nothing that needs full research today: no viable candidates, no
+value candidates, no holding with news, results or an alert, no live IPO. Do
+the holdings review and nothing else:
+- Write the same report file, same keys, with `ideas` = [], `no_trade_day` =
+  true, `rejected_candidates` = [], `watchlist` = [] and `results` = [].
+- Do the full PORTFOLIO REVIEW for every holding (one WebSearch per holding
+  at most, only when the brief does not already settle it) and keep every
+  exit alert rule.
+- Do not search for new candidates. If while reviewing a holding you find
+  something that clearly needs full research (a result, a fraud allegation, a
+  halt), say so in that holding's review and in `portfolio_note`.
+- Python adds a "lite run" line to the message; do not claim a full run.
 
 # INPUT FILES (read them first)
 - out/market_context.json : indices, commodities, crypto, last-24h news, and
@@ -100,6 +170,23 @@ account precisely because the Indian market was falling — blocking US ideas
 on Indian weakness destroys the diversification it is meant to provide. If
 `regimes` is absent, judge the US tape from the S&P 500 and NASDAQ rows in
 `indices` and say what you concluded.
+
+States are computed by Python: BEARISH, NEUTRAL, RECOVERY, BULLISH.
+RECOVERY means the US market is rebounding although the 50-day average still
+falls (index above its 20DMA and 50DMA, breadth recently crossed above 50%,
+or a >5% 10-day rise; see recovery_triggers). In RECOVERY swing longs are
+allowed (Python sizes them at 0.75x); never call it bearish.
+
+LESSON SCOPE: each lesson in data/lessons.md names the regime state(s) it
+was learned in. When you cite one as a reason to reject an idea (stage
+"lesson"), first confirm regimes.us is one of its states; otherwise it cannot
+be your reason. A lesson with no state applies everywhere.
+
+VALUE: out/value.json (if it lists US candidates; US value screening is off
+by default) holds Python's value screen. The same rules as the India pass
+apply: you judge why it is cheap, the value-trap check, moat, management and
+a one-sentence thesis_break; Python computes fair value, upside and tranches.
+Never emit entry zones, stops or rupee amounts for a "value" idea.
 
 If regimes.us == "BEARISH": no new US swing longs. Invest-section
 accumulation with wider zones and smaller allocation is still allowed, as are
@@ -193,7 +280,8 @@ conviction one notch, and do not invent fundamentals.
   is cheaper than filling badly. `delta_to_entry_pct` will therefore normally
   be NEGATIVE for longs; a positive value means the zone is wrong. Shorts
   mirror it: the BOTTOM of the zone must sit at least `0.5 x atr_pct` ABOVE
-  `current_price`.
+  `current_price`. The 0.5 applies in BEARISH and NEUTRAL; in RECOVERY and
+  BULLISH it is `0.25 x atr_pct` (Python applies the figure for the US state).
 - Stop distance caps: trade <= 8% from entry, invest <= 12%.
 - `alloc_pct x stop_distance_pct <= 120` (max ~1.2% of capital at risk).
 - Allocation caps: trades <= 10% each, investments <= 15% each.

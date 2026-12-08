@@ -16,6 +16,8 @@ Division of labour, same as everywhere else in this repo:
 Usage:
   lifecycle.py build            # for shortlist + holdings + open calls
   lifecycle.py one TICKER       # print one asset's dossier (debug)
+  lifecycle.py universe [N]     # Sunday: dossiers for the whole India
+                                # universe (value screen), 7-day cache
   lifecycle.py show             # summarise out/lifecycle.json
 
 Output: out/lifecycle.json
@@ -41,6 +43,15 @@ CACHE_HOURS = 20          # fundamentals move on quarters, not minutes
 
 
 # --------------------------------------------------------------- helpers
+def _cfg_all() -> dict:
+    try:
+        import yaml
+        with open(os.path.join(ROOT, "config.yaml")) as f:
+            return yaml.safe_load(f) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _num(x):
     """yfinance returns numpy types, None, and NaN interchangeably."""
     try:
@@ -162,7 +173,19 @@ def fundamentals_past(tk) -> dict:
            "op_margin_pct": [], "net_margin_pct": [],
            "revenue_cagr_pct": None, "profit_cagr_pct": None,
            "op_margin_trend": "unknown", "loss_years": None,
-           "profit_jump_warning": False, "source": "annual statements"}
+           "profit_jump_warning": False, "source": "annual statements",
+           "op_cash_flow": []}
+    # Operating cash flow per year, oldest -> newest (value screen: a
+    # business that never turns profit into cash is not a value candidate).
+    try:
+        cf = tk.cashflow
+        row = _row(cf, "Operating Cash Flow",
+                   "Total Cash From Operating Activities")
+        if row is not None:
+            out["op_cash_flow"] = [_num(row.get(c))
+                                   for c in sorted(list(cf.columns)[:5])]
+    except Exception:
+        pass
     try:
         inc = tk.income_stmt
     except Exception:
@@ -217,6 +240,7 @@ def valuation_present(tk, info: dict, past: dict, close) -> dict:
     17' is a decision.
     """
     out = {"pe": _r(info.get("trailingPE")),
+           "eps_ttm": _r(info.get("trailingEps")),
            "forward_pe": _r(info.get("forwardPE")),
            "pb": _r(info.get("priceToBook")),
            "ps": _r(info.get("priceToSalesTrailing12Months")),
@@ -607,28 +631,62 @@ def select(limit: int) -> list[str]:
     return musts + rest[:max(0, limit - len(musts))]
 
 
+def cache_ttl_hours(ticker: str, musts: set, candidate_days: float,
+                    holding_hours: float | None = None) -> float:
+    """How long a cached dossier may be reused: holdings and open calls are
+    rebuilt daily (20h); other candidates are fundamentals that change a
+    quarter at a time, so they keep `candidate_days`. A name that just
+    reported bypasses this (see fresh_reporters)."""
+    h = CACHE_HOURS if holding_hours is None else holding_hours
+    return h if ticker in musts else 24.0 * candidate_days
+
+
+def _load_cache() -> tuple:
+    """(dossiers, built_at) from the cache file. `built_at` is per ticker, so
+    a candidate keeps its own age; entries from an older cache file with no
+    stamp take the file's modification time."""
+    try:
+        with open(CACHE) as f:
+            raw = json.load(f)
+    except Exception:  # noqa: BLE001
+        return {}, {}
+    if not isinstance(raw, dict):
+        return {}, {}
+    built = raw.pop("__built__", None) or {}
+    mtime = dt.datetime.fromtimestamp(os.path.getmtime(CACHE))
+    out = {}
+    for tk, d in raw.items():
+        try:
+            built[tk] = dt.datetime.fromisoformat(built[tk])
+        except Exception:  # noqa: BLE001
+            built[tk] = mtime
+        out[tk] = d
+    return out, built
+
+
 def build(limit: int = 60) -> dict:
     tickers = select(limit)
-    cache = {}
-    if os.path.exists(CACHE):
-        age_h = (dt.datetime.now().timestamp()
-                 - os.path.getmtime(CACHE)) / 3600
-        if age_h < CACHE_HOURS:
-            try:
-                with open(CACHE) as f:
-                    cache = json.load(f)
-            except Exception:
-                cache = {}
+    cache, built_at = _load_cache()
+    musts = set(must_have())
+    cand_days = float((_cfg_all().get("lifecycle") or {}).get(
+        "candidate_cache_days", 7))
+    now = dt.datetime.now()
 
     assets, fresh, cached, failed = {}, 0, 0, []
     stale = fresh_reporters()
+    stamps = {}
     for tk in tickers:
-        if tk in cache and tk not in stale:
+        age_h = ((now - built_at[tk]).total_seconds() / 3600
+                 if tk in built_at else 1e9)
+        if (tk in cache and tk not in stale
+                and age_h < cache_ttl_hours(tk, musts, cand_days)):
             assets[tk] = cache[tk]
+            stamps[tk] = built_at[tk]
             cached += 1
             continue
         try:
             assets[tk] = dossier(tk)
+            stamps[tk] = now
             fresh += 1
         except Exception as e:                      # one bad ticker never
             failed.append(f"{tk}: {type(e).__name__}")   # kills the run
@@ -694,13 +752,86 @@ def build(limit: int = 60) -> dict:
     }
     with open(os.path.join(OUT, "lifecycle.json"), "w") as f:
         json.dump(doc, f, indent=1, default=str)
+    # keep today's names plus any other entry still inside its window, so
+    # a candidate that drops off the shortlist for a day keeps its dossier
+    keep = dict(assets)
+    keepst = dict(stamps)
+    for tk, d in cache.items():
+        if tk not in keep and tk in built_at and (
+                (now - built_at[tk]).total_seconds() / 3600
+                < 24.0 * cand_days):
+            keep[tk], keepst[tk] = d, built_at[tk]
+    keep["__built__"] = {k: v.isoformat(timespec="seconds")
+                         for k, v in keepst.items()}
     with open(CACHE, "w") as f:
-        json.dump(assets, f, default=str)
+        json.dump(keep, f, default=str)
     print(f"[lifecycle] {len(assets)} assets "
           f"({fresh} fresh, {cached} cached), {len(failed)} failed")
     if failed:
         print(f"[lifecycle] failed: {', '.join(failed[:6])}")
     return doc
+
+
+# ------------------------------------------------- whole-universe dossiers
+UNIVERSE_CACHE = os.path.join(OUT, "lifecycle_universe.json")
+
+
+def universe_tickers(csv_path: str | None = None) -> list[str]:
+    import csv
+    import yaml
+    if csv_path is None:
+        with open(os.path.join(ROOT, "config.yaml")) as f:
+            csv_path = yaml.safe_load(f)["universe_india"]
+    with open(os.path.join(ROOT, csv_path)) as f:
+        return [r["ticker"] for r in csv.DictReader(f) if r.get("ticker")]
+
+
+def universe(limit: int | None = None) -> dict:
+    """Dossiers for the whole India universe, for the value screen.
+
+    ~440 names is too heavy for the phone every morning, so the Sunday run
+    builds them and each entry is reused for `value.universe_cache_days`
+    (7). Daily runs never call this; they refresh only holdings, the
+    shortlist and fresh reporters through build(). Resumable: entries still
+    inside the cache window are skipped, and progress is saved as it goes."""
+    import yaml
+    with open(os.path.join(ROOT, "config.yaml")) as f:
+        vcfg = (yaml.safe_load(f).get("value") or {})
+    ttl_h = 24 * float(vcfg.get("universe_cache_days", 7))
+    store = _load("lifecycle_universe.json") or {}
+    now = dt.datetime.now()
+    tickers = universe_tickers()[:limit] if limit else universe_tickers()
+    built = skipped = 0
+    failed = []
+    for n, tk in enumerate(tickers, 1):
+        old = store.get(tk)
+        if old and old.get("_built"):
+            try:
+                age = (now - dt.datetime.fromisoformat(old["_built"])
+                       ).total_seconds() / 3600
+                if age < ttl_h:
+                    skipped += 1
+                    continue
+            except ValueError:
+                pass
+        try:
+            d = dossier(tk)
+            d["_built"] = now.isoformat(timespec="seconds")
+            store[tk] = d
+            built += 1
+        except Exception as e:                       # one bad ticker never
+            failed.append(f"{tk}: {type(e).__name__}")   # stops the sweep
+        if n % 25 == 0:
+            with open(UNIVERSE_CACHE, "w") as f:
+                json.dump(store, f, default=str)
+            print(f"[lifecycle] universe {n}/{len(tickers)} "
+                  f"({built} built, {skipped} cached, {len(failed)} failed)")
+    with open(UNIVERSE_CACHE, "w") as f:
+        json.dump(store, f, default=str)
+    print(f"[lifecycle] universe done: {built} built, {skipped} cached, "
+          f"{len(failed)} failed, {len(store)} on disk")
+    return store
+
 
 
 def show() -> None:
@@ -729,6 +860,8 @@ if __name__ == "__main__":
         build()
     elif cmd == "one":
         print(json.dumps(dossier(sys.argv[2]), indent=1, default=str))
+    elif cmd == "universe":
+        universe(int(sys.argv[2]) if len(sys.argv) > 2 else None)
     elif cmd == "show":
         show()
     else:

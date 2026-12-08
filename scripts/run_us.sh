@@ -17,6 +17,7 @@ export MS_HEADLESS=1
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 [ -f .venv/bin/activate ] && source .venv/bin/activate
+source scripts/lib_usage.sh        # per-stage and per-Claude-call usage log
 MODEL="$(grep '^model:' config.yaml | awk '{print $2}' | tr -d '"')"
 FALLBACKS="$(grep '^model_fallbacks:' config.yaml | cut -d\" -f2)"
 LOG="out/run_us_$(date +%F).log"
@@ -27,21 +28,23 @@ fail() {
   echo "── last 25 log lines (the real error is usually here): ──"
   tail -n 25 "$LOG"
   echo "──────────── run: bash scripts/doctor.sh ────────────────"
-  python3 scripts/send_telegram.py error "US run: $1" || true
+  stage send_telegram_error python3 scripts/send_telegram.py error "US run: $1" || true
+  usage_end us fail
   exit 1
 }
 
 echo "=== Market Sentinel US pre-open $(date) ===" | tee "$LOG"
+usage_begin us
 
 # 0) the self-correcting slot gate (and the US holiday calendar)
 if [ "${1:-}" != "--force" ]; then
-  python3 scripts/market_calendar.py us_gate >>"$LOG" 2>&1
+  stage market_calendar_us_gate python3 scripts/market_calendar.py us_gate >>"$LOG" 2>&1
   if [ $? -eq 3 ]; then
     tail -n 2 "$LOG"
     exit 0                       # not this slot's turn, or market closed
   fi
 else
-  python3 scripts/market_calendar.py status >>"$LOG" 2>&1 || true
+  stage market_calendar_status python3 scripts/market_calendar.py status >>"$LOG" 2>&1 || true
 fi
 
 # 0-) self-test: critical failures stop the run, advisories ride along
@@ -64,36 +67,59 @@ if ! claude -p "Reply with exactly: OK" --model haiku --max-turns 1 \
 fi
 
 # 1) refresh holdings, costs and compliance state
-python3 scripts/portfolio.py poll   >>"$LOG" 2>&1 || echo "[warn] poll failed" | tee -a "$LOG"
-python3 scripts/portfolio.py export >>"$LOG" 2>&1 || echo "[warn] export failed" | tee -a "$LOG"
-python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk failed" | tee -a "$LOG"
-python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl failed" | tee -a "$LOG"
-python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || true
+stage portfolio_poll python3 scripts/portfolio.py poll   >>"$LOG" 2>&1 || echo "[warn] poll failed" | tee -a "$LOG"
+stage portfolio_export python3 scripts/portfolio.py export >>"$LOG" 2>&1 || echo "[warn] export failed" | tee -a "$LOG"
+stage plan_capital python3 scripts/plan.py capital     >>"$LOG" 2>&1 || echo "[warn] planning capital failed" | tee -a "$LOG"
+stage risk_analyse python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk failed" | tee -a "$LOG"
+stage intl_analyse python3 scripts/intl.py analyse     >>"$LOG" 2>&1 || echo "[warn] intl failed" | tee -a "$LOG"
+stage compliance_snapshot python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || true
 
 # 2) evaluate and export open calls (US calls get judged on US closes)
-python3 scripts/tracker.py repair   >>"$LOG" 2>&1 || true
-python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
-python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
+stage tracker_repair python3 scripts/tracker.py repair   >>"$LOG" 2>&1 || true
+stage tracker_evaluate python3 scripts/tracker.py evaluate >>"$LOG" 2>&1 || fail "tracker evaluate failed"
+stage tracker_export python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "tracker export failed"
 
 # 3) fresh screen. The morning run's US rows are from the PREVIOUS US close,
 #    which by the evening is up to 2.5 days stale — the whole reason this run
 #    exists. --force overrides the "already scanned today" shortcut.
-python3 scripts/screener.py --force >>"$LOG" 2>&1 || fail "screener failed"
-python3 scripts/earnings.py scan   >>"$LOG" 2>&1 \
+stage screener python3 scripts/screener.py --force --markets us >>"$LOG" 2>&1 || fail "screener failed"
+stage earnings_scan python3 scripts/earnings.py scan   >>"$LOG" 2>&1 \
   || echo "[warn] earnings scan failed" | tee -a "$LOG"
-python3 scripts/lifecycle.py build  >>"$LOG" 2>&1 \
+stage lifecycle_build python3 scripts/lifecycle.py build  >>"$LOG" 2>&1 \
   || echo "[warn] lifecycle build failed" | tee -a "$LOG"
+stage value python3 scripts/value.py            >>"$LOG" 2>&1 || true
 
-# 4) Claude: US-only analysis
+# 3.5) pre-gate, analyst brief, research-cache housekeeping, lite decision.
+#      Best-effort and failing toward the FULL run (see run_daily.sh).
+python3 scripts/research.py prune >>"$LOG" 2>&1 || true
+stage pregate python3 scripts/pregate.py us >>"$LOG" 2>&1 || \
+  echo "[warn] pre-gate failed — analyst sees every candidate" | tee -a "$LOG"
+rm -f out/analyst_brief.json out/lite_run.json
+MAXT="$(usage_turns us 35)"
+PROMPT="Follow the instructions in scripts/analyst_prompt_us.md exactly."
+if python3 scripts/brief.py lite us >>"$LOG" 2>&1; then
+  MAXT="$(python3 -c "import yaml;print(int(yaml.safe_load(open('config.yaml')).get('lite_max_turns',12)))")"
+  PROMPT="$PROMPT This is a LITE RUN: follow the section 'LITE RUN' of that prompt."
+  echo "[lite] quiet day: holdings-only analyst run, --max-turns $MAXT" | tee -a "$LOG"
+fi
+echo "[claude] --max-turns $MAXT" | tee -a "$LOG"
+
+# 4) Claude: US-only analysis. --output-format json puts one JSON object on
+#    stdout (turns, tokens, cost) for usage.py; the report is still the FILE
+#    the prompt writes, and success is still decided by that file.
 ANALYSIS_OK=0
+CJSON="out/claude_last.json"
 for M in $MODEL $FALLBACKS; do
   echo "[claude] trying model: $M" | tee -a "$LOG"
   rm -f out/report_us.json
-  claude -p "Follow the instructions in scripts/analyst_prompt_us.md exactly." \
+  claude -p "$PROMPT" \
     --model "$M" \
     --allowedTools "WebSearch,WebFetch,Read,Write" \
-    --max-turns 35 \
-    >>"$LOG" 2>&1
+    --max-turns "$MAXT" \
+    --output-format json \
+    >"$CJSON" 2>>"$LOG"
+  cat "$CJSON" >>"$LOG" 2>/dev/null
+  usage_claude "$M" "$CJSON" "$MAXT"
   if [ -s out/report_us.json ] && \
      python3 -c "import json;json.load(open('out/report_us.json'))" 2>/dev/null; then
     echo "[claude] success with model: $M" | tee -a "$LOG"
@@ -105,15 +131,16 @@ done
 [ "$ANALYSIS_OK" -eq 1 ] || fail "claude US analysis failed on all models"
 
 # 5) deterministic cost/tax enrichment, then log and send
-python3 scripts/costs.py enrich --report report_us.json >>"$LOG" 2>&1 \
+stage costs_enrich python3 scripts/costs.py enrich --report report_us.json >>"$LOG" 2>&1 \
   || fail "cost enrichment failed"
-python3 scripts/earnings.py enrich --report report_us.json >>"$LOG" 2>&1 \
+stage earnings_enrich python3 scripts/earnings.py enrich --report report_us.json >>"$LOG" 2>&1 \
   || echo "[warn] results block failed" | tee -a "$LOG"
-python3 scripts/plan.py enrich --report report_us.json >>"$LOG" 2>&1 \
+stage plan_enrich python3 scripts/plan.py enrich --report report_us.json >>"$LOG" 2>&1 \
   || echo "[warn] deployment math failed" | tee -a "$LOG"
-python3 scripts/tracker.py log --report report_us.json >>"$LOG" 2>&1 \
+stage tracker_log python3 scripts/tracker.py log --report report_us.json >>"$LOG" 2>&1 \
   || fail "tracker log failed"
-python3 scripts/send_telegram.py us >>"$LOG" 2>&1 || fail "telegram send failed"
+stage send_telegram_us python3 scripts/send_telegram.py us >>"$LOG" 2>&1 || fail "telegram send failed"
 
-bash scripts/sync.sh push >>"$LOG" 2>&1 || echo "[warn] state sync failed" | tee -a "$LOG"
+stage sync bash scripts/sync.sh push >>"$LOG" 2>&1 || echo "[warn] state sync failed" | tee -a "$LOG"
+usage_end us ok
 echo "=== done $(date) ===" | tee -a "$LOG"

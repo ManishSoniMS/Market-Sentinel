@@ -64,11 +64,27 @@ Think of it as an assembly line with seven stations.
 your Claude usage, the system tests its own arithmetic. If the tax maths is
 broken, it stops here and tells you. Better a missing report than a wrong one.
 
-**Station 2 — The screen (5–10 minutes).** Downloads a year of daily prices
-for about 900 stocks (roughly 440 Indian, 460 US) and scores each one on
-simple, mechanical measures: is it trending, how volatile is it, is it near a
-high or a low, is volume unusual. This is pure maths, no opinion. It throws
-away the 870 boring ones and keeps about 50 worth a closer look.
+**Station 2 — The screen (minutes, not tens of minutes).** Scores about 900
+stocks (roughly 440 Indian, 460 US) on simple, mechanical measures: is it
+trending, how volatile is it, is it near a high or a low, is volume unusual.
+This is pure maths, no opinion. It throws away the 870 boring ones and keeps
+about 50 worth a closer look.
+
+Prices come from a local store (`data/prices.db`). The first run backfills a
+year; later runs fetch only the days since the last cached one. A split or
+dividend rewrites every past adjusted price, so each run re-reads the last
+completed session it already holds and compares: if the close moved by more
+than 0.1%, that ticker's year is refetched. The morning run screens India
+only and the evening run US only, because each market has its own run; the
+other market keeps its last list, labelled with its date.
+
+**Station 2b — The pre-gate.** Before Claude sees the shortlist, Python
+removes any candidate that *no* setup could ever get through the gates: it
+builds the most favourable setup the gates allow (the farthest reachable
+target, the tightest allowed stop, the lowest tax rate, the largest ticket)
+and checks whether even that passes. A name that cannot is not researched,
+and the funnel shows the count as `pre_gate`. Holdings, open calls, value
+candidates and fresh reporters are never pre-gated.
 
 **Station 3 — The background check.** For each survivor, it pulls several
 years of financial statements and computes what the business has actually
@@ -78,8 +94,10 @@ it take to recover. It also compares today's valuation against that same
 company's own history, which is far more useful than comparing it to the
 sector.
 
-**Station 4 — The research (the slow, clever bit).** Claude receives all of
-the above and goes to work: searching the news, checking earnings dates,
+**Station 4 — The research (the slow, clever bit).** Claude receives a
+compact brief (`out/analyst_brief.json`: only the fields the prompt uses; the
+full files stay on disk) and goes to work. Notes from earlier runs
+(`out/research_cache/`) save it repeating a search done 18 hours ago: searching the news, checking earnings dates,
 reading what analysts have said, judging whether a rumour has a credible
 source. Then it picks at most three ideas — often zero — and for each one
 writes down the entry price, the stop-loss, the target, the reasoning, the
@@ -169,6 +187,21 @@ Nothing, beyond electricity. It runs on an old Android phone, uses free price
 data, and uses the Claude Pro subscription you already pay for rather than
 the metered API. One daily run fits comfortably inside Pro limits.
 
+The two real costs are Pro usage (turns and tokens of the analyst calls) and
+phone time and data (the price download). Both are logged per run to
+`out/usage.jsonl`; `python3 scripts/usage.py show` prints the last ten, and
+the weekly review carries one line (`⚙️ Last 5 runs: ...`). What reduces
+them, in order: no US screen in the morning, the local price store, the
+pre-gate, the compact brief, shared research notes, cached dossiers by kind
+(holdings 20 hours, others 7 days), a `--max-turns` sized to measured runs,
+and a *lite run* on a genuinely quiet day (no viable candidates, no value
+candidates, no holding with news, results or an alert, no live IPO): the
+analyst does the holdings review only, a report is still sent, and it says
+"lite run — nothing needed full research today". Any doubt, such as a stale
+screen, means the full run. None of this lowers `max_ideas`, the holdings
+review, the news sources, or the model that does the main analysis. See
+[Operations](operations.md#resource-use).
+
 ## What it deliberately does not do
 
 - **Place orders.** You execute everything by hand. Given a 41% hit rate,
@@ -197,6 +230,7 @@ Three processes, no server, no database server, no web framework.
 │  30 18 * * 1-5   run_us.sh       US pre-open (gate decides)    │
 │  0  9  * * 0     run_weekly.sh   scorecard + week ahead        │
 │  */15 7-23 * * * portfolio.py poll   Telegram command intake   │
+│  0 7 * * *       portfolio.py listen  answers in seconds       │
 └────────────────────────────────────────────────────────────────┘
                               │
               proot-distro login ubuntu -- bash -lc ...
@@ -267,6 +301,8 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 | Script                | Role                                                                                                                                                                                                                                                                                                     |
 |-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `screener.py`         | Downloads 1y OHLCV for the universe, computes RSI/ATR/SMA/volume metrics, scores a TRADE and an INVEST score per name, writes the shortlist. Also builds market context: indices, commodities, crypto, RSS headlines, and a **per-market regime** (India from NIFTY, US from S&P 500).                   |
+| `value.py`            | Value screen over the whole India universe: durability, ROE, debt/equity (not for banks), cash flow, valuation against the name's own history; fair-value range, after-tax upside, staged-buying plan; target-weight rebalance lines for gold and silver. Writes `out/value.json`. |
+| `lessons.py`          | Reads `data/lessons.md` (never edits it): each lesson's date, evidence count and regime state(s); flags unscoped and stale (older than 8 weeks) lessons. |
 | `lifecycle.py`        | Per-asset dossier: revenue/profit trajectory, margin direction, loss years, one-off-profit detection, max drawdown and recovery months, valuation vs the asset's own 5y median, sector PE median, debt direction, interest coverage, consensus spread, and an 8-component durability score. Cached ~20h. |
 | `earnings.py`         | Finds every universe company that reported in the last few sessions (NSE filings, Google News, Nasdaq calendar), measures the price reaction, computes result growth and the stance, and lists reporters due in the next five sessions.                                                              |
 | `costs.py`            | Round-trip cost models per venue and ticket size; the geometry, patient-entry, post-earnings, ETF-premium, classification, stop-cap, risk-budget and net-edge gates; the funnel record.                                                                                                                                 |
@@ -276,6 +312,8 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 | `attribution.py`      | Follow-through, P&L attribution between system picks and your own, maximum adverse excursion.                                                                                                                                                                                                            |
 | `risk.py`             | Factor regression, correlation clustering, risk contribution vs capital weight, historical VaR, scenario stress tests.                                                                                                                                                                                   |
 | `portfolio.py`        | Telegram command intake (`/buy`, `/sell`, `/wallet`, `/fx`…), the transaction ledger, FIFO-derived positions, price resolution.                                                                                                                                                                          |
+| `terminal.py`         | Sentinel Terminal: `/des`, `/fa`, `/rv`, `/gp`, `/hp`, `/eqs`, `/wei`, `/most`, `/eco`, `/ern`, `/n`, `/port`, `/dvd` answered from local caches with no Claude call; `/ask` is the only one that uses Claude (off by default). See [terminal.md](terminal.md). |
+| `pricecache.py`       | `out/price_cache.json`: a year of close and volume per screened name, written by the screener from the download it already makes; a cache miss fetches one name. |
 | `intl.py`             | Route cost comparison by amount, AMFI NAV premium checks on India-listed global ETFs, crossover analysis.                                                                                                                                                                                                |
 | `compliance.py`       | Daily foreign-asset snapshots (peak value cannot be reconstructed later), LRS remittance log, Schedule FA figures.                                                                                                                                                                                       |
 | `ipo.py`              | Mainboard IPO affordability, allotment probability, net-of-tax listing gain, expected value.                                                                                                                                                                                                             |
@@ -302,6 +340,55 @@ The first line asks whether the move is plausible given how much the stock
 actually moves. The second puts the stop outside one day's normal range.
 With unknown volatility the gate **fails closed** — an unmeasured idea is not
 a publishable idea.
+
+### The RECOVERY state
+
+A V-shaped rebound keeps the 50-day average falling for weeks, so "above a
+rising 50DMA" called the November 2026 rally NEUTRAL for days. `screener.py`
+therefore computes RECOVERY per market (index above its 20 and 50-day
+averages while the 50DMA still falls, or breadth, the share of the universe
+above its own 50DMA, crossing above 50% within 15 sessions, or a 10-session
+return above 5%). In RECOVERY swing longs are allowed at 0.75x size, and the
+patient-entry gap is 0.25 ATR instead of 0.5, because the 69.3% day-one-red
+figure was measured on a falling tape. Lessons name the regime state they were
+learned in and the analyst may cite one only in those states.
+
+### The value section and its gate
+
+`value.py` screens the India universe from the dossiers (durability, ROE,
+debt/equity except banks and NBFCs, three years of positive operating cash
+flow, cheap or in line against the name's own history, and either 15% below
+its 52-week high or a PEG under 1.2), computes a fair-value range (latest EPS
+x own 5-year median P/E, and x sector median P/E) and the upside to the
+midpoint after long-term capital gains tax. The analyst judges why it is
+cheap, whether that is a value trap, moat, management, and writes a checkable
+thesis-break condition. `value_verdict()` in `costs.py` replaces the swing
+geometry gate and stop caps for `section: "value"`: dossier present, durability
+and upside above their minimums, cheap against its own history, and a
+thesis-break sentence. The market regime does not block it. Buying is staged
+(40/30/30 at 0, 5 and 10% below the publication price, or after 30 days),
+sized from planning capital with a per-name cap; the total-book cap only flags.
+Each tranche is tracked on its own against NIFTY 50.
+
+### Two kinds of gates
+
+**Quality gates** ask whether the setup is sound: classification, geometry,
+patient entry, ETF premium, stop cap, net R:R, net edge, the post-earnings
+rules. They decide what the system **endorses**. In `advise` mode the best
+failures are still shown in YOUR CALL, never endorsed, and followed as paper
+calls so the scorecard can tell whether a gate is too strict.
+
+**Owner's-choice limits** are about how much money and how many positions:
+the portfolio governor, `max_alloc_pct_per_*`, the IPO budget, concentration.
+They never hide an idea; they attach a flag. Hard invariants (F&O, leverage,
+penny stocks, leveraged or inverse ETFs, pending fraud or regulatory action)
+belong to neither kind and are never shown.
+
+Ticket size follows capital: `plan.effective_capital()` × the idea's own
+`alloc_pct`, within the floor and cap, and the cost model is evaluated at that
+ticket. This changed which ideas pass the net-profit gate, so
+`ruleset_version` became `v2.7`; the v2.6 sample stays in the all-time and
+by-epoch scorecard lines.
 
 ### The post-earnings setup
 
@@ -435,6 +522,7 @@ So robustness here means making wrong answers loud:
 | `data/compliance.db`  | Daily foreign-asset snapshots, LRS log      | Yes, encrypted — peak values are irreplaceable |
 | `data/lessons.md`     | Post-mortem lessons, max 10 active          | Yes                                            |
 | `data/universe_*.csv` | Screening universes                         | No — regenerable                               |
+| `data/prices.db`      | Daily price history, one year per ticker    | No — regenerable, delete freely                |
 | `out/*`               | Reports, logs, JSON handoffs                | No — regenerable                               |
 | `.env`                | Bot token, passphrase                       | **Never** — gitignored by design               |
 

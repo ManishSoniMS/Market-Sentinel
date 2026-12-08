@@ -26,6 +26,14 @@ read that makes them fast forever.
 start this week. No momentum longs, no shorts into a rebound.
 ```
 
+```
+💼 Planning capital ₹1,50,000 (from config) · invested ₹23,969 · cash ₹40,000 · unallocated ₹86,031
+```
+
+The capital line sits at the top of the India and US reports. It comes from
+`plan.effective_capital()`. When the source is the portfolio value or an
+assumption, a second line tells you to set `capital.investable_inr`.
+
 **Regime** is the frame for everything below it. If it says BEARISH, no new
 swing longs will appear in that market — only invest-section accumulation,
 defensive rotations, intraday shorts and exits. From v3.6 it names each
@@ -97,6 +105,57 @@ most when a book is concentrated.
 
 ---
 
+## YOUR CALL: ideas the system would not take
+
+```
+🗳 YOUR CALL — the system would NOT take these, here is why
+├ TICKER · BUY ₹98–99 · SL 92 · T 112 · net +4.1% · failed: net R:R 1.05 < 1.2
+└ TICKER · BUY …       · failed: target 11% unreachable in 21d at 2% ATR
+```
+
+Ideas that failed a **quality** gate (geometry, patient entry, classification,
+stop cap, net edge, net R:R, ETF premium, post-earnings rules) are listed here
+when `decision_mode` is `advise`, best net R:R first, at most
+`max_near_misses` lines, each with the one rule it failed and both numbers.
+They are not endorsed and `/card TICKER` shows the full card marked NOT
+ENDORSED. They are tracked as paper calls (`tier near_miss`) and reported
+separately; the weekly review says when 20+ closed near-misses beat the
+published ideas, which would mean a gate is too strict. Anything breaking a
+hard invariant (F&O, leverage, penny stocks, leveraged or inverse ETFs,
+pending fraud or regulatory action) never appears here. Owner's-choice limits
+(book full, allocation cap, IPO budget, concentration) never hide an idea;
+they attach a flag to its card.
+
+## Value cards and the rebalance line
+
+```
+💎 VALUE · HDFCBANK.NS · durability 78/100
+├ Price ₹1,640 · fair value ₹1,850–2,050 (own median P/E 18.7, sector 21.0)
+├ Upside to midpoint +19% · after LTCG tax ≈ +17% · horizon 1–3 years
+├ Why it's cheap: … · Trap risk: low — …
+├ Moat: … · Management: …
+├ Buy in 3 parts: ₹6,000 now · ₹4,500 at ₹1,558 (−5%) · ₹4,500 at ₹1,476 (−10%) — each part also fires after 30 days, whichever comes first
+├ Exit if: …
+└ Index alternative: NIFTY 50 index fund, same ₹15,000 in 3 parts (expense ratio 0.20%)
+```
+
+A value idea has no swing stop: it is held 1–3 years and exited when the
+**Exit if** sentence comes true. Every figure is Python's; the words (why
+cheap, trap risk, moat, management, exit condition) are the analyst's. If the
+analyst moved the fair-value range, the card shows the system's own range
+beside it with the reason. A flag appears when the value book would pass the
+total cap (your choice, shown anyway). The index alternative is on every
+value card.
+
+```
+⚖️ REBALANCE
+└ Silver is 8.5% of your capital vs a 0% target: reduce about ₹2,986.
+```
+
+Gold and silver have no earnings, so there is no fair value; the line appears
+only when a metal drifts more than `value.rebalance_band_pct` points from
+`value.target_alloc`.
+
 ## Results just out
 
 Placed after your holdings (India report) or after your US holdings (US report):
@@ -136,6 +195,12 @@ BUY @ ₹1400–₹1425  (now ₹1420, Δentry 0.35%)
 🛑 SL ₹1370  |  R:R 2.0  |  ⏱ 6-12 months
 💼 Alloc 12% | min ₹5000 | Valuation: fair (PE 22.4 vs own median 19.1)
 ```
+
+A card also carries a **keep it** line, computed by Python:
+`🏦 Or keep it: ₹15,000 in a liquid fund for ~3 weeks ≈ +₹39 after tax`. It
+uses `costs.liquid_fund_rate_pct` for the same holding period, taxed at your
+slab. When an idea's `alloc_pct` is above your cap, the card shows the
+full-size and the capped ticket.
 
 | Line           | What it tells you                                                                                                                           |
 |----------------|---------------------------------------------------------------------------------------------------------------------------------------------|
@@ -242,7 +307,9 @@ Then the per-candidate stages: `regime`, `lesson` (a rule in
 `data/lessons.md`, cited by number), `theme_cap`, `catalyst`, `valuation`,
 `geometry`, `news`, `fx_cost`.
 
-Gate labels you may see: `post-earnings setup rules not met` (v3.14),
+Gate labels you may see: `no setup could pass at this volatility` (`pre_gate`,
+v3.18: removed by Python before Claude researched it, and counted in the funnel
+so screened → pre-gate → considered adds up), `post-earnings setup rules not met` (v3.14),
 `label didn't match holding period`, `target
 unreachable / stop inside noise`, `entry not patient enough (chasing
 strength)` (v3.8), `ETF premium unverified or above cap` (v3.9), `stop too far away`, `reward too small vs risk after costs`,
@@ -251,6 +318,12 @@ strength)` (v3.8), `ETF premium unverified or above cap` (v3.9), `stop too far a
 The weekly 🔬 block also shows day-one redness per ruleset epoch, e.g.
 `v2.5: 69.3% red day one (88 calls)` against `v2.6: ... — sample still
 small`. Below 20 measured calls it refuses to quote a conclusion.
+
+A **lite run** (v3.18) opens with `🪶 lite run — nothing needed full research
+today` and the reason. It means Python found no viable candidate, no value
+candidate, no holding with news, results or an alert, and no live IPO, so the
+analyst reviewed your holdings and did not search for new ideas. The holdings
+review and exit alerts are the same as on a full day.
 
 Gate drops are listed separately, with plain-language labels — "target
 unreachable / stop inside noise", "profit too small after costs & tax".
@@ -418,6 +491,11 @@ be checked against what was said at the time.
 
 Sunday 09:00, or any time via `bash scripts/run_weekly.sh`.
 
+**0. Resource line** — `⚙️ Last 5 runs: avg 7m40s, 41 Claude turns, ~2.1M
+tokens; per run 0.8 ideas, 6.4 candidates researched, 4.0 holdings covered`.
+The last three figures are the ones that must not fall when a run gets
+cheaper. From `out/usage.jsonl`; absent until a run has been logged.
+
 **1. Your real money** — portfolio value, P&L, and per-position verdicts for
 the coming week.
 
@@ -436,6 +514,19 @@ rules change materially the epoch is bumped and reported separately, while
 all-time history is preserved. The epoch is deliberately *not* bumped for
 changes that do not affect which ideas get published — that would reset the
 sample and measure nothing.
+
+**Day-one red by regime state** — the share of triggered calls that closed
+red on day one, split by the market state each was published into
+(BEARISH, NEUTRAL, RECOVERY, BULLISH), with "sample small" under 20. This is
+how the 0.25 ATR patient-entry gap used in rising markets is judged.
+
+**Value book** — each filled value tranche against NIFTY 50 since its fill
+(3, 6 and 12-month figures are kept once those dates have passed). Judged on
+return versus the index, never on a hit rate.
+
+**Why the portfolio is where it is** — from `attribution.py diagnose`: how
+much of your P&L came from the market and how much from the picks, the biggest
+drag, and system picks against your own over the same windows.
 
 **3. Attribution** — the uncomfortable block, from `attribution.py`:
 

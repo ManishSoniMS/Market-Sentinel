@@ -312,16 +312,18 @@ def check_premiums() -> list:
 
 # ---------------------------------------------------------------- analyse
 def capital() -> float:
-    p = os.path.join(OUT, "portfolio.json")
-    if os.path.exists(p):
-        try:
-            with open(p) as f:
-                d = json.load(f)
-            return float(d.get("market_value_total")
-                         or d.get("invested_total") or 0) or 25000.0
-        except Exception:  # noqa: BLE001
-            pass
-    return float(ICFG.get("assumed_capital_inr", 25000))
+    """Planning capital from plan.effective_capital (the one shared number);
+    assumed_capital_inr is only the fallback when nothing can be computed."""
+    try:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "plan", os.path.join(ROOT, "scripts", "plan.py"))
+        mod = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return float(mod.effective_capital(
+            ICFG.get("assumed_capital_inr", 25000))["capital_inr"])
+    except Exception:  # noqa: BLE001
+        return float(ICFG.get("assumed_capital_inr", 25000))
 
 
 def analyse() -> None:

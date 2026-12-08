@@ -29,7 +29,10 @@ max_hold_days:
 
 # Ruleset epoch. Bump this whenever rules change materially — the scorecard
 # then reports THIS epoch separately, while all-time history is preserved.
-ruleset_version: "v2.6"   # v2.6: patient-entry gate (selection changed)
+ruleset_version: "v2.7"   # v2.7: ticket size follows real capital, so the
+                          #   net-profit gate sees realistic costs (selection
+                          #   changed). v2.6 calls stay visible in the scorecard.
+                          # v2.6: patient-entry gate
 
 # Trade geometry, code-enforced (the 0W/7L fix). A target must be reachable
 # within the hold window given the stock's own volatility, and a stop must
@@ -47,6 +50,122 @@ geometry:
   patient_entry_enabled: true
   patient_entry_x_atr: 0.5        # zone must sit this many ATRs below price
   patient_entry_skip_invest: false  # no data says invest is exempt; testable
+
+# ------------------------------------------------------------------
+# Your real capital. ONE number, computed by plan.effective_capital(), used
+# by IPO affordability, ticket sizing, international allocation and the
+# report header, so no two parts of a report disagree about your money.
+# ------------------------------------------------------------------
+capital:
+  investable_inr: 0      # <- OWNER SETS THIS: total money you are willing to
+                         #    invest, EXCLUDING emergency savings. 0 = not set.
+  source: "auto"         # auto: investable_inr if set, else wallet + portfolio,
+                         #       else portfolio value (the old behaviour)
+                         # config | wallet | portfolio: force one source
+  reserve_pct: 0         # share of capital never suggested for use
+
+# advise = ideas that fail a QUALITY gate are listed (never endorsed) in a
+#          "YOUR CALL" section and tracked as paper calls (tier near_miss)
+# strict = hide them (the old behaviour)
+# Owner's-choice limits (book full, allocation cap, IPO budget) never hide an
+# idea in either mode; they only attach a flag.
+decision_mode: "advise"
+max_near_misses: 3
+
+# ------------------------------------------------------------------
+# Market regime: BEARISH -> RECOVERY -> BULLISH (plus NEUTRAL). A V-shaped
+# rebound keeps the 50-day average FALLING for weeks, so the plain
+# "above a rising 50DMA" test called the Nov 2026 rally NEUTRAL; RECOVERY
+# notices it from breadth, the 20/50DMA position and the 10-day return.
+# Computed per market in screener.py, never by the analyst.
+# ------------------------------------------------------------------
+regime:
+  recovery_breadth_pct: 50      # share of the universe above its own 50DMA
+  recovery_lookback: 15         # sessions in which breadth must have crossed up
+  recovery_10d_return_pct: 5    # or the index rose this much in 10 sessions
+  recovery_alloc_multiplier: 0.75   # swing longs in RECOVERY: x this size
+  # How far BELOW price a long's entry zone must sit, in ATRs. The 0.5 came
+  # from a falling tape (69.3% of calls red on day one); a rising tape has
+  # no pullback to wait for, so those states ask for less. Measured: the
+  # scorecard reports day-one-red BY REGIME STATE to show whether 0.25 was
+  # right. geometry.patient_entry_x_atr is the fallback for a missing state.
+  patient_entry_x_atr_by_state:
+    BEARISH: 0.5
+    NEUTRAL: 0.5
+    RECOVERY: 0.25
+    BULLISH: 0.25
+
+# ------------------------------------------------------------------
+# Value investing: a good business bought below what it is normally worth,
+# held 1-3 years, exited when the REASON for owning it breaks, not when a
+# swing stop is touched. A BEARISH market does not block it; staged buying
+# and size do the risk control. value.py screens, the analyst judges.
+# ------------------------------------------------------------------
+value:
+  enabled: true
+  include_us: false             # US names are optional; off by default
+  min_durability: 65            # lifecycle durability score
+  min_roe_pct: 15
+  max_de: 0.7                   # debt/equity; NOT applied to banks and NBFCs
+  max_peg: 1.2
+  min_below_52w_high_pct: 15    # needs this OR PEG < max_peg
+  min_upside_pct: 20            # after-tax upside to the fair-value midpoint
+  max_value_ideas: 2            # per run
+  tranches: [0.4, 0.3, 0.3]     # staged buying
+  tranche_drops_pct: [0, 5, 10] # price level of each tranche below publication
+  tranche_days: 30              # or this many days, whichever comes first
+  max_per_name_pct: 15          # of planning capital, per name
+  max_total_pct: 40             # value positions + open tranches; flags only
+  universe_cache_days: 7        # Sunday builds dossiers for the whole universe
+  index_fund_expense_pct: 0.20  # NIFTY 50 index fund alternative (VERIFY yours)
+  # Metals have no earnings, so no fair value: hold them to a target instead.
+  target_alloc: {gold: 10, silver: 0}   # % of planning capital
+  rebalance_band_pct: 5         # show a rebalance line past this many points
+
+# ------------------------------------------------------------------
+# Sentinel Terminal (task 10): /des /fa /rv /gp /hp /eqs /wei /most /eco
+# /ern /n /port /dvd answer from local caches with no Claude call. /ask is
+# the one exception: it spends Pro usage, so it is off and capped.
+# ------------------------------------------------------------------
+terminal:
+  ask_enabled: false
+  ask_model: "haiku"            # cheapest model; used only by /ask
+  ask_daily_limit: 5
+  listen_hours: "07:00-23:30"   # IST window in which `portfolio.py listen` runs
+
+# ------------------------------------------------------------------
+# Resource use (task 11). Every item here saves Pro usage or phone time;
+# none of them reduces max_ideas, the holdings review, the news sources or
+# the model that does the main analysis.
+# ------------------------------------------------------------------
+screener:
+  markets: [india, us]          # default for manual and weekly runs. The
+                                #   morning run passes --markets india, the
+                                #   evening run --markets us.
+price_cache:                    # data/prices.db (regenerable, never synced)
+  adjust_tolerance_pct: 0.1     # overlap close differing more than this means
+                                #   a split/dividend rewrote the past: the
+                                #   ticker's year is refetched
+  max_age_days: 30              # older cache -> full refetch
+lifecycle:
+  candidate_cache_days: 7       # dossiers of non-holdings; holdings 20h, and
+                                #   a name that just reported is rebuilt
+usage:
+  max_turns: {india: 40, us: 35, weekly: 30}   # ceilings, never exceeded
+  auto_turns: true              # tighten to measured p90 x 1.25 once
+  auto_turns_min_runs: 5        #   this many good runs are logged
+pre_gate:
+  enabled: true                 # drop candidates no setup could ever pass
+brief:
+  max_candidates: 0             # 0 = every shortlisted candidate (the brief
+                                #   trims FIELDS, not names)
+research_cache_hours: 18        # reuse a per-ticker research note this fresh
+research_cache_prune_days: 3    # Python deletes notes older than this
+lite_mode: true                 # quiet day -> holdings-only run, and a report
+                                #   that says so. Any doubt -> the full run.
+lite_max_turns: 12
+lite_alert_proximity_pct: 3     # an open call this close to stop/target is
+                                #   an "alert" and forces the full run
 
 # ------------------------------------------------------------------
 # IPO analysis
@@ -71,7 +190,8 @@ ipo:
                                 # before it is treated as released
   listing_window_trading_days: 10  # an 'ipo' holding gets a listing-day
                                 # decision, not a generic cap breach, this long
-  assumed_capital_inr: 25000    # fallback if portfolio.json is missing
+  assumed_capital_inr: 25000    # last-resort fallback, used only when
+                                # plan.effective_capital() finds nothing
   min_days_before_close: 1      # ignore issues closing today (no time to act)
   analyse_sme: false            # SME lots are ~Rs 1.2L — far out of range
   # Shares issued in the 12 months before the issue at a price this far below
@@ -106,7 +226,7 @@ earnings:
 intl:
   enabled: true
   planned_allocation_pct: 15      # % of capital you'd put abroad
-  assumed_capital_inr: 25000
+  assumed_capital_inr: 25000      # last-resort fallback (see capital: above)
   min_test_amount: 2000
   max_acceptable_premium_pct: 2.0 # above this, an ETF is overpriced vs NAV
   # costs.py drops a watchlist ETF idea when its premium is above the cap OR
@@ -201,8 +321,11 @@ universe_us: "data/universe_us.csv"
 # Budget-day changes = edit here, no code change.
 # ------------------------------------------------------------------
 costs:
-  assumed_ticket_inr: 3000        # ₹ used for net math & money illustration —
-                                  # SET THIS TO YOUR TYPICAL ORDER SIZE
+  assumed_ticket_inr: 3000        # fallback only, for an idea with no alloc_pct.
+                                  # Normally the ticket is capital x alloc_pct
+                                  # (see plan.ticket_for), floored at min_ticket_inr
+  liquid_fund_rate_pct: 6.5       # "or keep it" baseline on every idea card —
+                                  # UPDATE when liquid-fund yields move
   min_net_target_pct: 2.0         # ideas netting less than this are dropped
   india:                          # NSE delivery via Groww
     brokerage_pct: 0.1            # per order, capped

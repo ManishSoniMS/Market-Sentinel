@@ -25,6 +25,8 @@ with open(os.path.join(ROOT, "config.yaml")) as f:
 C = _CFG["costs"]
 GOV_MODE = _CFG.get("governor_mode", "advise")
 MAX_OPEN = _CFG.get("max_open_positions", 10)
+DECISION_MODE = _CFG.get("decision_mode", "advise")
+MAX_NEAR_MISSES = int(_CFG.get("max_near_misses", 3))
 
 
 # ------------------------------------------------- round-trip cost models
@@ -190,8 +192,23 @@ def geometry_verdict(idea: dict, entry: float, atr_pct: float | None) -> str:
     return ""
 
 
+REGIME_CFG = _CFG.get("regime", {})
+
+
+def patient_entry_x(state: str | None = None) -> float:
+    """ATRs below price a long's zone must sit, for this regime state.
+
+    0.5 was measured on a falling tape; a rising tape (RECOVERY, BULLISH)
+    has no pullback to wait for, so it asks for less. A missing or unknown
+    state falls back to geometry.patient_entry_x_atr."""
+    by = (REGIME_CFG.get("patient_entry_x_atr_by_state") or {})
+    fallback = GEO.get("patient_entry_x_atr", 0.5)
+    return float(by.get(state, fallback)) if state else float(fallback)
+
+
 def patient_entry_verdict(idea: dict, entry: float,
-                          atr_pct: float | None) -> str:
+                          atr_pct: float | None,
+                          state: str | None = None) -> str:
     """'' if the entry zone is patient enough, else the reason to drop it.
 
     Root cause of the 69.3% day-one-red record (88 calls): the analyst placed
@@ -211,7 +228,7 @@ def patient_entry_verdict(idea: dict, entry: float,
         return "volatility unknown — entry placement cannot be verified"
     if not isinstance(price, (int, float)) or price <= 0:
         return "current price unknown — entry placement cannot be verified"
-    x = GEO.get("patient_entry_x_atr", 0.5)
+    x = patient_entry_x(state)
     gap = x * atr_pct / 100
     is_short = (idea.get("section") == "short"
                 or idea.get("action") in ("SELL", "SHORT"))
@@ -379,7 +396,7 @@ def tax_pct(section: str, ticker: str = "", currency: str = "INR",
         return t["intraday_slab_pct"]            # speculative income @ slab
 
     # Does the stated horizon actually reach long-term for THIS asset?
-    if section == "invest":
+    if section in ("invest", "value"):
         if hold_days is None:
             is_long = threshold <= EQUITY_LT_DAYS   # unknown: assume 12m+
         else:
@@ -467,6 +484,272 @@ def report_path(default: str = "report.json") -> str:
     return os.path.join(OUT, default)
 
 
+
+# ------------------------------------------------ capital, ticket, near-miss
+_PLAN = None
+
+
+def _plan_mod():
+    """scripts/plan.py owns capital, wallet and the keep-it baseline."""
+    global _PLAN
+    if _PLAN is None:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "plan", os.path.join(ROOT, "scripts", "plan.py"))
+        mod = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PLAN = mod
+    return _PLAN
+
+
+# Things that are never "the owner's call": a near-miss list must not become
+# a back door for instruments the project forbids (CLAUDE.md invariant 9).
+_LEVERAGED_TICKERS = {
+    "TQQQ", "SQQQ", "SOXL", "SOXS", "UPRO", "SPXU", "SPXL", "SPXS", "TECL",
+    "TECS", "FNGU", "FNGD", "LABU", "LABD", "UVXY", "SVXY", "TNA", "TZA",
+    "UDOW", "SDOW", "NUGT", "DUST", "YINN", "YANG", "BOIL", "KOLD", "FAS",
+    "FAZ", "TMF", "TMV", "QLD", "QID", "SSO", "SDS"}
+_LEVERAGED_NAME = re.compile(
+    r"\b[23]x\b|\b-[123]x\b|leverag|inverse|ultra\s?(pro|short)|"
+    r"\bbear\s?\d?x\b|\bbull\s?\d?x\b|daily\s+(short|inverse)", re.I)
+_FNO_TICKER = re.compile(r"\d{2}[A-Z]{3}\d{0,2}.*(FUT|CE|PE)$|(FUT|OPT)$", re.I)
+_FRAUD_TEXT = re.compile(
+    r"\bfraud|forensic audit|sebi (order|probe|investigation|show[- ]cause)|"
+    r"regulatory action|enforcement (action|directorate)|\bED (raid|probe)|"
+    r"accounting irregularit|auditor resign|ban(ned)? by sebi", re.I)
+
+
+def _lifecycle_flag_text(ticker: str) -> str:
+    try:
+        with open(os.path.join(OUT, "lifecycle.json")) as f:
+            lc = json.load(f)
+        a = (lc.get("assets") or lc).get(ticker) or {}
+        return " ".join(str(x) for x in (a.get("flags") or []))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def hard_invariant_break(idea: dict, entry: float | None = None,
+                         flag_text: str | None = None) -> str:
+    """'' if the idea may appear in YOUR CALL, else which invariant it
+    breaks. Anything returned here is dropped silently-by-design: it is
+    not the owner's call."""
+    tk = str(idea.get("ticker", "")).upper()
+    base = tk.split(".")[0]
+    name = str(idea.get("name", ""))
+    if _FNO_TICKER.search(base) or str(idea.get("instrument", "")).lower() in (
+            "future", "futures", "option", "options", "f&o", "fno"):
+        return "F&O instrument"
+    if base in _LEVERAGED_TICKERS or _LEVERAGED_NAME.search(name) or \
+            _LEVERAGED_NAME.search(tk):
+        return "leveraged or inverse product"
+    if tk.endswith(".MCX"):
+        return "MCX instrument"
+    section = idea.get("section")
+    is_short = section == "short" or idea.get("action") in ("SELL", "SHORT")
+    if section != "crypto" and entry:
+        usd = (idea.get("currency") or "INR").upper() == "USD"
+        if entry < (5.0 if usd else 50.0):
+            return f"penny stock ({'$' if usd else 'Rs '}{entry:g})"
+    if is_short and section != "crypto" and section != "short":
+        return "multi-day equity short"
+    text = " ".join(str(idea.get(k, "")) for k in ("risks", "sentiment"))
+    text += " " + (flag_text if flag_text is not None
+                   else _lifecycle_flag_text(idea.get("ticker", "")))
+    if _FRAUD_TEXT.search(text):
+        return "pending fraud or regulatory action"
+    return ""
+
+
+def price_idea(i: dict, cap: dict, entry: float, is_short: bool) -> dict:
+    """Ticket from real capital x this idea's alloc_pct, then net maths at
+    that ticket. Called again after alloc_pct is final, so the net figures
+    always describe the money actually used."""
+    P = _plan_mod()
+    t = P.ticket_for(cap["capital_inr"], i.get("alloc_pct"),
+                     i.get("section", "trade"), _CFG)
+    ticket = max(t["ticket_inr"], i.get("min_amount_inr") or 0)
+    nn = net_numbers(i["section"], i.get("currency", "INR"), entry,
+                     i["target_1"], i["stop_loss"], ticket, is_short,
+                     i.get("ticker", ""),
+                     hold_days=horizon_days(i.get("horizon", "")))
+    i.update(nn)
+    i["ticket_inr"] = ticket
+    if t["capped"]:
+        i["ticket_full_inr"] = t["full_inr"]
+        i["alloc_flag"] = (
+            f"Full size would be \u20b9{t['full_inr']:,} "
+            f"({i.get('alloc_pct')}% of capital); your cap is "
+            f"{t['cap_pct']:g}%, so the ticket shown is \u20b9{ticket:,}.")
+    else:
+        i.pop("alloc_flag", None)
+        i.pop("ticket_full_inr", None)
+    return nn
+
+
+def _near_miss(i: dict, gate: str, rule: str, entry: float) -> dict | None:
+    """A quality-gate failure worth showing as 'your call'. None when the
+    idea breaks a hard invariant."""
+    if hard_invariant_break(i, entry):
+        return None
+    keep = {k: v for k, v in i.items() if not k.startswith("_")}
+    return {
+        "ticker": i.get("ticker"), "name": i.get("name", ""),
+        "section": i.get("section"), "action": i.get("action", "BUY"),
+        "currency": i.get("currency", "INR"),
+        "entry_zone": i.get("entry_zone"), "stop_loss": i.get("stop_loss"),
+        "target_1": i.get("target_1"),
+        "net_target_pct": i.get("net_target_pct"),
+        "net_risk_reward": i.get("net_risk_reward"),
+        "failed_gate": gate, "failed_rule": rule, "idea": keep,
+    }
+
+
+
+# ------------------------------------------------------------ value section
+_VALUE = None
+
+
+def _value_mod():
+    """scripts/value.py: Python's fair value, tranche plan and screen."""
+    global _VALUE
+    if _VALUE is None:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "value", os.path.join(ROOT, "scripts", "value.py"))
+        mod = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _VALUE = mod
+    return _VALUE
+
+
+def _value_dossiers() -> dict:
+    return _value_mod().load_dossiers()
+
+
+def _open_value_inr() -> float:
+    """Rupees already committed to value names: filled plus still-pending
+    tranches. Used only for the total-cap FLAG (an owner's-choice limit)."""
+    try:
+        import sqlite3
+        conn = sqlite3.connect(os.path.join(ROOT, "data", "calls.db"))
+        r = conn.execute("SELECT COALESCE(SUM(planned_inr),0) FROM "
+                         "value_tranches WHERE status IN "
+                         "('PENDING','FILLED')").fetchone()
+        conn.close()
+        return float(r[0] or 0)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def value_verdict(idea: dict, dossier: dict | None, fv: dict | None,
+                  vcfg: dict | None = None) -> str:
+    """'' if a value idea may be published, else the reason to drop it.
+
+    This REPLACES the swing geometry gate and stop caps for section "value":
+    a 1-3 year hold bought because the business is cheap is judged on the
+    business, not on whether a target is reachable in 90 days at the stock's
+    own volatility. It does not look at the market regime: buying when others
+    are fearful is the point, and tranches control the risk instead."""
+    v = (_CFG.get("value") or {}) if vcfg is None else vcfg
+    if not dossier:
+        return "no lifecycle dossier for this name"
+    score = (dossier.get("durability") or {}).get("score")
+    need = v.get("min_durability", 65)
+    if score is None or score < need:
+        return f"durability {score if score is not None else 'n/a'} < {need}"
+    own = (dossier.get("present") or {}).get("vs_own_history")
+    if own not in ("cheap vs own history", "in line with own history"):
+        return f"valuation is '{own or 'unknown'}', not cheap vs its own history"
+    if fv is None:
+        return "fair value cannot be computed (no EPS or own median P/E)"
+    up_min = v.get("min_upside_pct", 20)
+    if fv["after_tax_upside_pct"] < up_min:
+        return (f"after-tax upside {fv['after_tax_upside_pct']:g}% < "
+                f"{up_min:g}% minimum")
+    tb = str(idea.get("thesis_break") or "").strip()
+    if len(tb) < 15:
+        return "no checkable thesis-break condition from the analyst"
+    return ""
+
+
+def price_value_idea(i: dict, d: dict, cap: dict) -> dict | None:
+    """Fill a value idea's numbers from Python: fair value (original kept
+    beside any analyst adjustment), staged buys in rupees, net-of-tax
+    upside. Returns the fair-value dict used for the verdict."""
+    V, vc = _value_mod(), (_CFG.get("value") or {})
+    ltcg = float(C["tax"]["ltcg_equity_pct"])
+    price = d.get("price") or i.get("current_price")
+    sector_pe = ((d.get("present") or {}).get("sector_pe_median")
+                 or V.sector_pe_medians(_value_dossiers()).get(d.get("sector")))
+    fv = V.fair_value(d, sector_pe, price, ltcg)
+    i["currency"] = i.get("currency") or "INR"
+    i["horizon"] = "1-3 years"
+    i["hold_days"] = 365
+    i["current_price"] = price
+    if fv is None:
+        return None
+    original = dict(fv)
+    adj = i.get("fair_value_adjusted") or {}
+    if adj.get("low") and adj.get("high") and str(adj.get("reason", "")
+                                                   ).strip():
+        lo, hi = sorted((float(adj["low"]), float(adj["high"])))
+        mid = (lo + hi) / 2
+        up = (mid / price - 1) * 100
+        fv = {**fv, "low": round(lo, 2), "high": round(hi, 2),
+              "mid": round(mid, 2), "upside_pct": round(up, 1),
+              "after_tax_upside_pct": round(
+                  up * (1 - ltcg / 100) if up > 0 else up, 1),
+              "adjusted_by_analyst": True, "adjust_reason": adj["reason"]}
+    capital = float(cap["capital_inr"])
+    pct = min(float(i.get("alloc_pct") or vc.get("max_per_name_pct", 15)),
+              float(vc.get("max_per_name_pct", 15)))
+    planned = capital * pct / 100
+    plan = V.build_plan(price, planned, vc,
+                        float(_CFG.get("min_ticket_inr", 3000)))
+    i["alloc_pct"] = round(pct, 1)
+    i["ticket_inr"] = plan["planned_inr"]
+    i["entry_zone"] = [plan["tranches"][-1]["level"], round(price, 2)]
+    i["target_1"] = fv["mid"]
+    i["stop_loss"] = None                 # no swing stop: exit on thesis break
+    first = plan["tranches"][0]["amount_inr"]
+    cost = cost_pct("invest", first)
+    gross = fv["upside_pct"]
+    pre = gross - cost
+    tax = tax_pct("value", i.get("ticker", ""), i["currency"], 365)
+    i["roundtrip_cost_pct"] = round(cost, 2)
+    i["gross_target_pct"] = round(gross, 2)
+    i["tax_rate_applied_pct"] = tax
+    i["net_target_pct"] = round(pre * (1 - tax / 100) if pre > 0 else pre, 2)
+    total_open = _open_value_inr() + plan["planned_inr"]
+    cap_pct = float(vc.get("max_total_pct", 40))
+    share = 100 * total_open / capital if capital else 0
+    if share > cap_pct:
+        i["value_cap_flag"] = (
+            f"Value book would be {share:.0f}% of your capital (cap "
+            f"{cap_pct:g}%). Your choice: shown anyway.")
+    idx = (_CFG.get("value") or {})
+    i["value"] = {
+        "price": round(price, 2), "fair_low": fv["low"],
+        "fair_high": fv["high"], "fair_mid": fv["mid"],
+        "original_fair": {"low": original["low"], "high": original["high"]},
+        "adjusted": bool(fv.get("adjusted_by_analyst")),
+        "adjust_reason": fv.get("adjust_reason"),
+        "own_median_pe": fv["own_median_pe"], "sector_pe": fv["sector_pe"],
+        "sector_missing": fv["sector_missing"],
+        "upside_pct": fv["upside_pct"],
+        "after_tax_upside_pct": fv["after_tax_upside_pct"],
+        "durability": (d.get("durability") or {}).get("score"),
+        "tranches": plan["tranches"], "tranche_days": plan["tranche_days"],
+        "planned_inr": plan["planned_inr"],
+        "index_alt": {"expense_ratio_pct": idx.get("index_fund_expense_pct"),
+                      "amount_inr": plan["planned_inr"],
+                      "tranches": len(plan["tranches"])},
+    }
+    i["keep_it"] = _plan_mod().keep_it_baseline(plan["planned_inr"], 365)
+    return fv
+
+
 # ----------------------------------------------------------------- enrich
 STOP_CAPS = {"trade": 8.0, "invest": 12.0, "short": 3.0, "crypto": 10.0}
 MAX_RISK_BUDGET = 120.0        # alloc_pct x stop_dist_pct ceiling (~1.2%)
@@ -486,26 +769,46 @@ def enrich() -> None:
     slots = max(0, MAX_OPEN - open_count)
 
     ATR_MAP = _atr_lookup()
-    proposed_count = len(rep.get("ideas", []))
+    cap = _plan_mod().effective_capital()
+    rep["capital"] = cap
+    all_ideas = rep.get("ideas", [])
+    value_ideas = [i for i in all_ideas if i.get("section") == "value"]
+    swing_ideas = [i for i in all_ideas if i.get("section") != "value"]
+    proposed_count = len(all_ideas)
     dropped = []
     kept = []
+    near = []                       # quality-gate failures, shown as YOUR CALL
     ecfg = {**_earnings_mod().DEFAULTS, **(_CFG.get("earnings") or {})}
     edata = _earnings_mod().load()
     pe_kept = 0
-    for i in rep.get("ideas", []):
+    for i in swing_ideas:
         # every idea carries a setup so results can be split by it later
         if i.get("setup") != "post_earnings":
             i["setup"] = "general"
         is_short = i["section"] == "short" or i.get("action") in ("SELL", "SHORT")
         # conservative fill: worst end of the zone for the direction
         entry = i["entry_zone"][0] if is_short else i["entry_zone"][1]
-        ticket = max(i.get("min_amount_inr", 0), C["assumed_ticket_inr"])
         stated_days = horizon_days(i.get("horizon", ""))
-        nn = net_numbers(i["section"], i.get("currency", "INR"),
-                         entry, i["target_1"], i["stop_loss"],
-                         ticket, is_short, i.get("ticker", ""),
-                         hold_days=stated_days)
-        i.update(nn)
+        # the regime this idea was published into: recorded on the call so
+        # day-one-red can be reported BY STATE (was 0.25 ATR right?)
+        mstate = regime_state(market_of(i))
+        i["regime_state"] = mstate
+        if (mstate == "RECOVERY" and i["section"] == "trade"
+                and not is_short):
+            rm = float(REGIME_CFG.get("recovery_alloc_multiplier", 0.75))
+            i["alloc_pct"] = round(i.get("alloc_pct", 5) * rm, 1)
+            i["alloc_note"] = (f"RECOVERY market: swing long at x{rm:g} "
+                               f"size")
+        nn = price_idea(i, cap, entry, is_short)
+
+        def miss(gate: str, rule: str) -> None:
+            """Record a QUALITY-gate failure. The owner's-choice limits
+            (book full, allocation cap) never come through here: they flag
+            and keep the idea."""
+            nm = _near_miss(i, gate, rule, entry)
+            if nm:
+                near.append(nm)
+
         if is_short:
             i["validity_days"] = 0               # intraday only, always
         # Kill-switch: an idea whose net edge is dust is not an idea.
@@ -517,6 +820,7 @@ def enrich() -> None:
         cv = classification_verdict(i)
         if cv:
             dropped.append(f"{i['ticker']} (classification: {cv})")
+            miss("classification", cv)
             continue
         i["hold_days"] = effective_hold_days(i)
 
@@ -532,6 +836,7 @@ def enrich() -> None:
                       f"post-earnings idea(s) reached")
             if pr:
                 dropped.append(f"{i['ticker']} (post-earnings: {pr})")
+                miss("post_earnings", pr)
                 continue
             pe_kept += 1
             if mult != 1.0:
@@ -546,41 +851,84 @@ def enrich() -> None:
         gv = geometry_verdict(i, entry, atr)
         if gv:
             dropped.append(f"{i['ticker']} (geometry: {gv})")
+            miss("geometry", gv)
             continue
         i["atr_pct"] = atr
 
         # patient-entry gate: buy the pullback, not the print
-        pv = patient_entry_verdict(i, entry, atr)
+        pv = patient_entry_verdict(i, entry, atr, mstate)
         if pv:
             dropped.append(f"{i['ticker']} (patient entry: {pv})")
+            miss("patient_entry", pv)
             continue
 
         # ETF premium gate: unverifiable premium is a block, not a shrug
         iv = intl_etf_premium_verdict(i)
         if iv:
             dropped.append(f"{i['ticker']} (intl premium: {iv})")
+            miss("intl_premium", iv)
             continue
 
         # hard stop-distance cap: wide stops are wrong-sized ideas
-        cap = STOP_CAPS.get(i["section"], 10.0)
-        if risk > cap:
-            i["_drop_reason"] = f"stop {risk:.1f}% > cap {cap}%"
+        cap_stop = STOP_CAPS.get(i["section"], 10.0)
+        if risk > cap_stop:
+            i["_drop_reason"] = f"stop {risk:.1f}% > cap {cap_stop}%"
             dropped.append(f"{i['ticker']} ({i['_drop_reason']})")
+            miss("stop_cap", f"stop {risk:.1f}% > cap {cap_stop:g}%")
             continue
         # risk budget: scale allocation so alloc x stop_dist <= ceiling
         if risk > 0 and i.get("alloc_pct", 0) * risk > MAX_RISK_BUDGET:
             i["alloc_pct"] = round(MAX_RISK_BUDGET / risk, 1)
             i["alloc_note"] = "alloc reduced to fit 1.2% risk budget"
 
+        # alloc_pct is final now: re-price at the ticket it implies, so the
+        # net edge below describes the money that will actually be used.
+        nn = price_idea(i, cap, entry, is_short)
+        i["net_risk_reward"] = round(nn["net_target_pct"] / risk, 2) \
+            if risk > 0 else None
+        i["keep_it"] = _plan_mod().keep_it_baseline(
+            i["ticket_inr"], i["hold_days"])
+
+        min_rr = GEO.get("min_net_rr", 1.2)
         if (i["net_risk_reward"] is not None
-                and i["net_risk_reward"] < GEO.get("min_net_rr", 1.2)):
+                and i["net_risk_reward"] < min_rr):
             dropped.append(f"{i['ticker']} (net R:R {i['net_risk_reward']} "
-                           f"< {GEO.get('min_net_rr', 1.2)})")
+                           f"< {min_rr})")
+            miss("net_rr", f"net R:R {i['net_risk_reward']} < {min_rr:g}")
             continue
         if nn["net_target_pct"] < C["min_net_target_pct"]:
             dropped.append(f"{i['ticker']} (net {nn['net_target_pct']}% < min)")
+            miss("net_edge", f"net edge {nn['net_target_pct']}% < "
+                 f"{C['min_net_target_pct']:g}% minimum")
         else:
             kept.append(i)
+
+    # ---- value section: its own gate, no swing geometry, no stop ----
+    value_kept = []
+    if value_ideas:
+        dossiers = _value_dossiers()
+        max_v = int((_CFG.get("value") or {}).get("max_value_ideas", 2))
+        order = []
+        for i in value_ideas:
+            d = dossiers.get(i.get("ticker", ""))
+            fv = price_value_idea(i, d, cap) if d else None
+            order.append((i, d, fv))
+        order.sort(key=lambda t: (t[2] or {}).get("after_tax_upside_pct", -99),
+                   reverse=True)
+        for i, d, fv in order:
+            i["setup"] = "value"
+            i["regime_state"] = regime_state(market_of(i))
+            ventry = i.get("current_price") or 0
+            why = value_verdict(i, d, fv)
+            if not why and len(value_kept) >= max_v:
+                why = f"daily cap of {max_v} value idea(s) reached"
+            if why:
+                dropped.append(f"{i.get('ticker')} (value: {why})")
+                nm = _near_miss(i, "value", why, ventry)
+                if nm:
+                    near.append(nm)
+                continue
+            value_kept.append(i)
 
     # portfolio governor
     kept.sort(key=lambda x: (x.get("net_risk_reward") or 0), reverse=True)
@@ -600,13 +948,30 @@ def enrich() -> None:
     rep["governor"] = {"open_count": open_count, "cap": MAX_OPEN,
                        "mode": GOV_MODE}
 
-    rep["ideas"] = kept
+    rep["ideas"] = kept + value_kept
+    # YOUR CALL: best near-misses by net R:R, never a duplicate of a
+    # published idea, never more than max_near_misses. strict mode hides them.
+    shown = {k["ticker"] for k in kept + value_kept}
+    nm_out, seen = [], set()
+    for nm in sorted(near, key=lambda x: (x.get("net_risk_reward")
+                                          if x.get("net_risk_reward")
+                                          is not None else -99),
+                     reverse=True):
+        if nm["ticker"] in shown or nm["ticker"] in seen:
+            continue
+        seen.add(nm["ticker"])
+        nm_out.append(nm)
+    rep["near_misses"] = (nm_out[:MAX_NEAR_MISSES]
+                          if DECISION_MODE == "advise" else [])
+    rep["decision_mode"] = DECISION_MODE
     if dropped:
         rep.setdefault("cost_filtered_out", []).extend(dropped)
-    if not kept:
+    if not kept and not value_kept:
         rep["no_trade_day"] = True
 
-    rep["funnel"] = build_funnel(rep, proposed_count, dropped, len(kept))
+    rep["funnel"] = build_funnel(rep, proposed_count, dropped,
+                                 len(kept) + len(value_kept))
+    rep["funnel"]["near_misses"] = len(rep["near_misses"])
     save_funnel(rep["funnel"])
 
     with open(path, "w") as f:
@@ -616,6 +981,7 @@ def enrich() -> None:
 
 
 GATE_LABELS = {
+    "pre_gate": "no setup could pass the gates at this volatility",
     "classification": "label didn't match holding period",
     "geometry": "target unreachable / stop inside noise",
     "patient_entry": "entry not patient enough (chasing strength)",
@@ -625,12 +991,16 @@ GATE_LABELS = {
     "net_rr": "reward too small vs risk after costs",
     "net_edge": "profit too small after costs & tax",
     "portfolio_full": "book already full",
+    "value": "value rules not met (durable, cheap vs own history, upside, "
+             "thesis-break)",
     "other": "other",
 }
 
 
 def gate_of(reason: str) -> str:
     r = reason.lower()
+    if "pre-gate:" in r:
+        return "pre_gate"
     if "classification:" in r:
         return "classification"
     if "geometry:" in r:
@@ -639,6 +1009,8 @@ def gate_of(reason: str) -> str:
         return "patient_entry"
     if "post-earnings:" in r:
         return "post_earnings"
+    if "(value:" in r:
+        return "value"
     if "intl premium:" in r:
         return "intl_premium"
     if "> cap" in r:
@@ -660,7 +1032,9 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int) -> dic
     try:
         with open(os.path.join(OUT, "shortlist.json")) as f:
             sl = json.load(f)
-        screened = len(sl.get("india", [])) + len(sl.get("us", []))
+        # only markets screened this run: a carried-over list is not today's
+        screened = sum(len(sl.get(m, [])) for m in
+                       (sl.get("markets") or ["india", "us"]))
     except Exception:  # noqa: BLE001
         pass
     regime = "UNKNOWN"
@@ -671,6 +1045,18 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int) -> dic
     except Exception:  # noqa: BLE001
         pass
     by_gate: dict = {}
+    # candidates the pre-gate removed BEFORE the analyst saw them: they are
+    # part of the funnel (screened -> pre_gate -> considered), not invisible
+    mkt = "us" if "us_regime" in rep else "india"
+    try:
+        with open(os.path.join(OUT, "pre_gate.json")) as f:
+            pg = json.load(f)
+        sec = (pg.get("markets") or {}).get(mkt) or {}
+        if sec.get("date") == dt.date.today().isoformat() and sec.get(
+                "dropped"):
+            by_gate["pre_gate"] = len(sec["dropped"])
+    except Exception:  # noqa: BLE001
+        pass
     for d in dropped:
         g = gate_of(d)
         by_gate[g] = by_gate.get(g, 0) + 1

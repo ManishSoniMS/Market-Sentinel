@@ -72,19 +72,16 @@ def _load_script(name: str):
 
 
 # --------------------------------------------------------------- portfolio
-def portfolio_value() -> float:
-    """Your real deployable base. Falls back to the configured assumption."""
-    p = os.path.join(OUT, "portfolio.json")
-    if os.path.exists(p):
-        try:
-            with open(p) as f:
-                d = json.load(f)
-            v = d.get("market_value_total") or d.get("invested_total")
-            if v:
-                return float(v)
-        except Exception:  # noqa: BLE001
-            pass
-    return float(IPO_CFG.get("assumed_capital_inr", 25000))
+def planning_capital() -> float:
+    """Your planning capital, from the ONE function every module shares
+    (plan.effective_capital). It used to read portfolio value here, so an
+    owner with Rs 1.5 lakh available but Rs 24k invested was sized as if he
+    had Rs 24k. assumed_capital_inr is only the last-resort fallback."""
+    try:
+        return float(_load_script("plan").effective_capital(
+            IPO_CFG.get("assumed_capital_inr", 25000))["capital_inr"])
+    except Exception:  # noqa: BLE001
+        return float(IPO_CFG.get("assumed_capital_inr", 25000))
 
 
 def wallet_inr() -> float | None:
@@ -444,7 +441,7 @@ def enrich() -> None:
     with open(src) as f:
         data = json.load(f)
 
-    capital = portfolio_value()
+    capital = planning_capital()
     cap_pct = IPO_CFG.get("max_position_pct", 25)
     mode = IPO_CFG.get("budget_mode", "absolute")
     wallet = wallet_inr()
@@ -616,7 +613,7 @@ def calendar() -> None:
 
 # ------------------------------------------------------------------ check
 def check() -> None:
-    capital = portfolio_value()
+    capital = planning_capital()
     cap_pct = IPO_CFG.get("max_position_pct", 25)
     mode = IPO_CFG.get("budget_mode", "absolute")
     budget = float(IPO_CFG.get("max_application_inr", 20000))

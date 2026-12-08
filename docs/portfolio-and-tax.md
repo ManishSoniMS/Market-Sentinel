@@ -91,10 +91,60 @@ start of each run. Only messages from your own chat id are accepted.
 | `/ipo released NAME`                     | Funds unblocked: not allotted, or refunded           |
 | `/ipo allotted NAME QTY PRICE`           | Allotted: closes the application and registers a buy |
 | `/ipo doc NAME URL`                      | Supply the offer document when it cannot be found    |
+| `/diagnose`                              | Why the portfolio is at a loss: market vs picks      |
+| `/card TICKER`                           | Full idea card from today's report                   |
+| `/des TICKER`                            | Terminal: price, range, P/E, results date, holding   |
+| `/fa TICKER`                             | Terminal: financials table and durability            |
+| `/rv TICKER`                             | Terminal: same-industry peers ranked                 |
+| `/gp TICKER [3m\|6m\|1y]`                | Terminal: chart with averages and levels             |
+| `/hp TICKER`                             | Terminal: last 10 sessions                           |
+| `/eqs [preset]`                          | Terminal: screens over the universe                  |
+| `/wei`                                   | Terminal: world indices, FX, commodities, regimes    |
+| `/most`                                  | Terminal: top gainers, losers, volume spikes         |
+| `/eco`                                   | Terminal: this week's calendar                       |
+| `/ern TICKER`                            | Terminal: last results and reaction                  |
+| `/n TICKER`                              | Terminal: cached headlines                           |
+| `/port`                                  | Terminal: portfolio risk                             |
+| `/dvd TICKER`                            | Terminal: dividend history                           |
+| `/ask TICKER question`                   | Terminal: one Claude answer (off by default)         |
 | `/help`                                  | The command list                                     |
+
+The Terminal commands are read-only and answer from local caches; see
+[terminal.md](terminal.md).
 
 Each `/buy` and `/sell` returns a confirmation with its transaction ID, the
 cash movement including fees, and the resulting wallet balance.
+
+### Your capital: one number everywhere
+
+Set `capital.investable_inr` in `config.yaml` to the total you are willing to
+invest, excluding emergency savings. It is `0` until you set it. Every sizing
+and affordability figure (the ticket on each idea, IPO lot checks, the
+international allocation, the "% of capital" lines) reads it through
+`plan.effective_capital()`, so no two parts of a report disagree. With
+`source: "auto"` and no figure set it falls back to wallet plus portfolio, then
+to portfolio value (the old behaviour), and the report header says which.
+
+The order size is capital × the idea's own `alloc_pct`, floored at
+`min_ticket_inr` and capped by `max_alloc_pct_per_trade` / `_per_invest`. The
+cost model follows the ticket, so a ₹15,000 order is judged on its real ~0.5%
+round trip rather than the ~1.3% of a ₹3,000 one.
+
+### Why is my portfolio at a loss? (`/diagnose`)
+
+`/diagnose` (or `python3 scripts/attribution.py diagnose`) lists each holding
+with its first-buy date, whether you bought before the system's first run,
+whether it matched a system call or was your own pick, cost, value and P&L,
+and the benchmark over the same holding window (NIFTY 50 for Indian equity,
+S&P 500 for US, the metal price for gold and silver ETFs). The market part is
+`beta × benchmark return` (beta 1.0 unless `risk.py` supplies one, and the
+output says which), the stock part is the rest, and the rupee parts add up to
+the total. It ends with a three-line summary and is repeated as a short block
+in the weekly review. US holdings use the current USD/INR rate.
+
+`/card TICKER` renders the full card for an idea in today's India or US
+report. A ticker that appears under YOUR CALL is marked NOT ENDORSED with the
+rule it failed.
 
 ### Listing, deleting and restoring entries
 

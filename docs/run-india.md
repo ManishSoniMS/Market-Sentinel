@@ -138,11 +138,14 @@ Everything in the pipeline except the US-specific prompt. Specifically:
 | IPO offer documents | `ipo.py docs`                           | `out/ipo_docs/<slug>/` (RHP, pages, sections)   |
 | Route costs         | `intl.py analyse`                       | `out/intl.json`                                 |
 | Call evaluation     | `tracker.py evaluate`                   | grades yesterday's calls                        |
-| Quant screen        | `screener.py`                           | `out/shortlist.json`, `out/market_context.json` |
+| Quant screen        | `screener.py --markets india`           | `out/shortlist.json`, `out/market_context.json`; prices from `data/prices.db` (US is screened by the evening run) |
 | Fresh results       | `earnings.py scan`                      | `out/earnings.json`                             |
 | Fundamentals        | `lifecycle.py build`                    | `out/lifecycle.json`                            |
+| Value screen        | `value.py`                              | `out/value.json`                                |
+| Pre-gate            | `pregate.py india`                      | `out/pre_gate.json`: candidates no setup could pass |
+| Brief + lite check  | `brief.py lite india`                   | `out/analyst_brief.json`; on a quiet day `out/lite_run.json` and a 12-turn holdings-only run |
 | Results block       | `earnings.py enrich`                    | the 📊 block and stances in `out/report.json`   |
-| Research            | `claude -p` + `analyst_prompt_daily.md` | `out/report.json`                               |
+| Research            | `claude -p --output-format json` + `analyst_prompt_daily.md` | `out/report.json`; the JSON result goes to `out/claude_last.json` for the usage log |
 | Gates + net figures | `costs.py enrich`                       | drops unsound ideas                             |
 | Deployment maths    | `plan.py enrich`                        | the 💸 block                                    |
 | Record              | `tracker.py log`                        | so it can be graded later                       |
@@ -222,6 +225,12 @@ bash scripts/run_weekly.sh
 Safe on **any** day at **any** time — it always covers the trailing seven
 days. And if a Sunday is ever missed (phone off, you forgot), the next daily
 run detects it via `data/.last_weekly` and runs the weekly automatically.
+
+The Sunday job also builds dossiers for the **whole India universe**
+(`lifecycle.py universe`, about 440 names, a 7-day cache, resumable if the
+phone stops partway), runs the value screen and `lessons.py check`. Daily runs
+reuse those dossiers and refresh only holdings, the shortlist and companies
+that just reported, so the morning run stays light.
 
 The Sunday job adds: the scorecard against NIFTY 50 / S&P 500 / BTC, a
 post-mortem that rewrites `data/lessons.md`, the week-ahead calendar, the
