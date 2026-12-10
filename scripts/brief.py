@@ -33,6 +33,8 @@ import sys
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 BASE = os.path.dirname(ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 OUT = os.path.join(BASE, "out")
 
 CAND_FIELDS = ("ticker", "name", "price", "bucket_hint", "atr_pct", "rsi14",
@@ -58,9 +60,7 @@ def _load(name: str, out: str | None = None, default=None):
 
 def _cfg() -> dict:
     try:
-        import yaml
-        with open(os.path.join(BASE, "config.yaml")) as f:
-            return yaml.safe_load(f) or {}
+        return load_config(BASE)
     except Exception:  # noqa: BLE001
         return {}
 

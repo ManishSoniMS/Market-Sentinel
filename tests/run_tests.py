@@ -17,6 +17,7 @@ a database builds a throwaway one in a temp directory.
   python3 tests/run_tests.py            # everything
   python3 tests/run_tests.py plan       # only tests whose name matches
   python3 tests/run_tests.py -v         # show every passing test
+  python3 tests/run_tests.py --profile  # also print the slowest tests
 """
 from __future__ import annotations
 
@@ -27,6 +28,10 @@ import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
+# Critical tests see the TRACKED config only. A device's config.local.yaml
+# (its tax slab, its capital) must never change what the suite asserts, or
+# the phone and the Mac would disagree about whether the code is correct.
+os.environ["MS_IGNORE_LOCAL_CONFIG"] = "1"
 
 TESTS: list[tuple[str, callable]] = []
 ADVISORY: set[str] = set()
@@ -1197,7 +1202,11 @@ def critical_tests_depend_only_on_code():
     survive the third time.
     """
     import inspect
-    SUBPROCESS_FIXTURE_TESTS = {"docs_gate_exits_clean_when_headless"}
+    # these shell out only against temp-dir fixtures (a throwaway git
+    # origin/clone, a reaped `true` process), never this repo or the network
+    SUBPROCESS_FIXTURE_TESTS = {
+        "docs_gate_exits_clean_when_headless",
+        "run_lock_blocks_concurrent_update_and_clears_stale_locks"}
     FORBIDDEN = (
         ('join(ROOT, "data"', "reads a data file"),
         ("load_holidays(", "reads a holiday CSV"),
@@ -1380,7 +1389,8 @@ def holiday_csv_overrides_look_sane_if_present():
     """The CSVs are now an optional ADDITION for unscheduled closures only.
     Advisory, because the computed calendar is what the run depends on."""
     mc = load("market_calendar")
-    nse = mc.load_holidays("nse_holidays.csv")
+    # the TRACKED list alone: a fresh clone has no data/ copy
+    nse = mc.load_holidays("nse_holidays.csv", dirs=("calendar",))
     true(len(nse) >= 10,
          f"NSE holidays cannot be computed from rules and must be "
          f"maintained — found only {len(nse)}. Verify against the NSE "
@@ -5052,6 +5062,609 @@ def lifecycle_cache_ttl_follows_the_kind_of_name():
     eq(lc.cache_ttl_hours("CAND.NS", musts, 7), 168, "candidates: 7 days")
     eq(lc.cache_ttl_hours("CAND.NS", musts, 3), 72, "configurable")
 
+
+
+# =====================================================================
+#  Task 12 — self-update, run lock, local config
+#  The git tests build a bare "origin", a "mac" clone and a "phone" clone in
+#  a temp folder. They never touch this repo, its remote or the network.
+# =====================================================================
+def _su_git(cwd: str, *args) -> str:
+    import subprocess
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                       text=True, env={**os.environ, "LC_ALL": "C",
+                                       "GIT_TERMINAL_PROMPT": "0"})
+    if r.returncode != 0:
+        raise AssertionError(f"fixture git {args}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def _su_write(root: str, rel: str, text: str) -> None:
+    p = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as f:
+        f.write(text)
+
+
+def _su_read(root: str, rel: str) -> str:
+    with open(os.path.join(root, rel)) as f:
+        return f.read()
+
+
+def _su_identity(repo: str) -> None:
+    for k, v in (("user.name", "fixture"), ("user.email", "fixture@example.invalid"),
+                 ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")):
+        _su_git(repo, "config", k, v)
+
+
+_SU_TEMPLATE: list = []
+
+
+def _su_fixture(role: str = "writer") -> tuple:
+    """(origin, mac, phone): one good commit pushed, phone cloned from it.
+
+    Built once per suite run and then COPIED per test, with the remote
+    paths rewritten in each .git/config: every git process costs time on the
+    phone, and this suite runs at the start of every run."""
+    import shutil
+    import tempfile
+    if not _SU_TEMPLATE:
+        _SU_TEMPLATE.append(_su_build_template())
+    tpl = _SU_TEMPLATE[0]
+    base = tempfile.mkdtemp(prefix="selfupdate_")
+    for n in ("mac", "phone"):
+        shutil.copytree(os.path.join(tpl, n), os.path.join(base, n),
+                        symlinks=True)
+    for n in ("phone",):
+        cfg = os.path.join(base, n, ".git", "config")
+        with open(cfg) as f:
+            txt = f.read()
+        with open(cfg, "w") as f:
+            f.write(txt.replace(tpl, base))
+    mac, phone = (os.path.join(base, n) for n in ("mac", "phone"))
+    if role:
+        _su_write(phone, "data/device_role", role + "\n")
+    return mac, mac, phone
+
+
+def _su_build_template() -> str:
+    """The phone's origin IS the mac repo: a fetch from a plain repository
+    is real git, and it saves a push (several processes) per commit."""
+    import tempfile
+    base = tempfile.mkdtemp(prefix="selfupdate_tpl_")
+    mac, phone = (os.path.join(base, n) for n in ("mac", "phone"))
+    _su_git(base, "init", "-q", mac)
+    _su_git(mac, "checkout", "-q", "-b", "main")
+    _su_identity(mac)
+    _su_write(mac, "code.py", "v1\n")
+    _su_write(mac, "VERDICT", "good\n")
+    _su_write(mac, "requirements.txt", "pyyaml\n")
+    _su_write(mac, "state/calls.sql", "row1\n")
+    _su_write(mac, ".gitignore", "/data\n/out\n")
+    _su_git(mac, "add", "-A")
+    _su_git(mac, "commit", "-q", "-m", "first")
+    _su_git(base, "clone", "-q", mac, phone)
+    _su_identity(phone)
+    return base
+
+
+def _su_push(mac: str, rel: str, text: str, msg: str) -> str:
+    """A commit on the mac = a push: the phone fetches from it directly.
+    Only files the template tracks are changed, so `commit -a` is enough."""
+    _su_write(mac, rel, text)
+    _su_git(mac, "commit", "-qam", msg)
+    return _su_git(mac, "rev-parse", "HEAD")
+
+
+class _SuTests:
+    """Fake critical self-test: passes while VERDICT says good."""
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, root):
+        self.calls += 1
+        good = _su_read(root, "VERDICT").strip() == "good"
+        return good, "" if good else "  FAIL fake_money_test\n"
+
+
+def _su_run(phone: str, tests=None, pid=None, **cfg) -> tuple:
+    su = load("self_update")
+    alerts = []
+    tests = tests or _SuTests()
+    c = {"enabled": True, "branch": "main", "fetch_timeout_s": 30,
+         "lock_wait_s": 0}
+    c.update(cfg)
+    r = su.run(root=phone, pid=pid or os.getpid(), cfg=c, test_runner=tests,
+               pip_runner=lambda root: (True, ""), notify=alerts.append,
+               lock_poll_s=0.01)
+    return r, alerts, tests
+
+
+@test
+def self_update_fast_forwards_clean_tree():
+    _, mac, phone = _su_fixture()
+    new = _su_push(mac, "code.py", "v2\n", "better code")
+    r, alerts, tests = _su_run(phone)
+    eq(r["action"], "updated", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), new, "fast-forwarded to origin")
+    eq(_su_read(phone, "data/.last_good_commit").strip(), new,
+       "verified code is recorded as last good")
+    true(r["line"].startswith("\U0001F504 Updated to " + new[:7]), r["line"])
+    true('"better code"' in r["line"], "the report line names the commit")
+    true(r["code_changed"], "the run script must restart on new code")
+    eq(tests.calls, 1, "critical tests ran once on the new code")
+    eq(alerts, [], "a good update sends no alert")
+    r2, _, t2 = _su_run(phone)
+    eq(r2["action"], "up_to_date")
+    eq(t2.calls, 0, "nothing pulled, nothing to test")
+
+
+@test
+def self_update_rebases_state_only_local_commits():
+    _, mac, phone = _su_fixture()
+    _su_write(phone, "state/calls.sql", "row1\nrow2-from-phone\n")
+    _su_git(phone, "add", "-A")
+    _su_git(phone, "commit", "-q", "-m", "state: phone")
+    mac_new = _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "updated", r["line"])
+    head = _su_git(phone, "rev-parse", "HEAD")
+    eq(_su_git(phone, "merge-base", "--is-ancestor", mac_new, head), "",
+       "mac commit is under the phone's HEAD")
+    eq(_su_read(phone, "code.py"), "v2\n", "new code is live")
+    eq(_su_read(phone, "state/calls.sql"), "row1\nrow2-from-phone\n",
+       "the phone's state commit survived the rebase")
+    eq(_su_git(phone, "log", "-1", "--format=%s"), "state: phone",
+       "the state commit sits on top, ready for sync.sh to push")
+    true(r["line"].endswith(f'{mac_new[:7]} "code from mac"'),
+         f"the report names the PULLED code, not the state commit: {r['line']}")
+    eq(_su_read(phone, "data/.last_good_commit").strip(), head,
+       "last good is the commit actually checked out")
+
+
+@test
+def self_update_refuses_when_local_commits_touch_code():
+    _, mac, phone = _su_fixture()
+    _su_write(phone, "code.py", "hotfix typed on the phone\n")
+    _su_git(phone, "add", "-A")
+    _su_git(phone, "commit", "-q", "-m", "phone hotfix")
+    local = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, tests = _su_run(phone)
+    eq(r["action"], "diverged_code", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), local, "current code kept")
+    true(any(local[:7] in h and "phone hotfix" in h for h in r["health"]),
+         f"the health line must name the commit: {r['health']}")
+    eq(tests.calls, 0)
+    gd = os.path.join(phone, ".git")
+    true(not os.path.exists(os.path.join(gd, "rebase-merge")),
+         "never left mid-rebase")
+
+
+@test
+def self_update_skips_on_dirty_code_files_and_never_stashes():
+    _, mac, phone = _su_fixture()
+    _su_write(phone, "code.py", "edited on the phone, not committed\n")
+    before = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "dirty", r["line"])
+    true("code.py" in r["line"] and any("code.py" in h for h in r["health"]),
+         "the dirty file is named")
+    eq(_su_read(phone, "code.py"), "edited on the phone, not committed\n",
+       "the edit is untouched")
+    eq(_su_git(phone, "stash", "list"), "", "nothing was stashed")
+    eq(_su_git(phone, "rev-parse", "HEAD"), before)
+    # a dirty state/ dump is runtime, not code: it must not block the update
+    _su_git(phone, "checkout", "--", "code.py")
+    _su_write(phone, "state/calls.sql", "row1\nuncommitted dump\n")
+    r2, _, _ = _su_run(phone)
+    eq(r2["action"], "updated", r2["line"])
+    eq(_su_read(phone, "state/calls.sql"), "row1\nuncommitted dump\n",
+       "the uncommitted state dump is carried across the update")
+    eq(_su_git(phone, "stash", "list"), "", "autostash leaves no stash")
+
+
+@test
+def self_update_rolls_back_when_new_code_fails_tests():
+    _, mac, phone = _su_fixture()
+    # no last-good record yet: the pre-update HEAD is the fallback
+    first = _su_git(phone, "rev-parse", "HEAD")
+    bad = _su_push(mac, "VERDICT", "bad\n", "broken push")
+    r, alerts, tests = _su_run(phone)
+    eq(r["action"], "rolled_back", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), first, "back on the old code")
+    eq(_su_read(phone, "VERDICT").strip(), "good")
+    eq(_su_read(phone, "data/.bad_commit").strip(), bad)
+    true(not os.path.exists(os.path.join(phone, "data/.last_good_commit")),
+         "last-good is only ever written after tests PASS")
+    eq(len(alerts), 1, "one Telegram alert")
+    true(alerts[0].startswith("⚠️ New code failed its self-tests — running "
+                              "the previous version " + first[:7]), alerts[0])
+    true("fake_money_test" in alerts[0], "the failing test is named")
+    eq(tests.calls, 2, "new code tested, then the old code re-tested")
+    true(not r["code_changed"], "back on the code the run started with")
+    # with a recorded last-good commit, that is the target
+    good = _su_push(mac, "VERDICT", "good\n", "fixed")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "updated")
+    eq(_su_read(phone, "data/.last_good_commit").strip(), good)
+    true(not os.path.exists(os.path.join(phone, "data/.bad_commit")),
+         "a passing update clears the bad marker")
+    _su_push(mac, "VERDICT", "bad\n", "broken again")
+    r, alerts, _ = _su_run(phone)
+    eq(r["action"], "rolled_back")
+    eq(_su_git(phone, "rev-parse", "HEAD"), good, "reset to last good")
+
+
+@test
+def self_update_does_not_retry_a_known_bad_head():
+    _, mac, phone = _su_fixture()
+    first = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "VERDICT", "bad\n", "broken push")
+    _su_run(phone)
+    r, alerts, tests = _su_run(phone)
+    eq(r["action"], "known_bad", r["line"])
+    eq(tests.calls, 0, "the known-bad head is not re-tested every run")
+    eq(alerts, [], "and not re-alerted")
+    eq(_su_git(phone, "rev-parse", "HEAD"), first)
+    true(r["health"], "the report still says the phone runs old code")
+    fix = _su_push(mac, "VERDICT", "good\n", "the fix")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "updated", "a NEW remote head is tried")
+    eq(_su_git(phone, "rev-parse", "HEAD"), fix)
+
+
+@test
+def self_update_skips_on_reader_device_and_when_offline():
+    _, mac, phone = _su_fixture(role="reader")
+    before = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "reader")
+    eq(_su_git(phone, "rev-parse", "HEAD"), before, "a reader never pulls")
+    eq(r["health"], [], "a reader is not a problem")
+    os.remove(os.path.join(phone, "data", "device_role"))
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "no_role")
+    true(any("echo writer > data/device_role" in h for h in r["health"]),
+         "a missing role asks the owner to set it")
+    _su_write(phone, "data/device_role", "writer\n")
+    _su_git(phone, "remote", "set-url", "origin",
+            os.path.join(phone, "no-such-remote.git"))
+    r, _, tests = _su_run(phone)
+    eq(r["action"], "offline", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), before, "offline runs current code")
+    eq(r["health"], [], "offline is not an error")
+    eq(tests.calls, 0)
+    # on another branch: never switched, never pulled
+    _su_git(phone, "checkout", "-q", "-b", "experiment")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "wrong_branch")
+    eq(_su_git(phone, "rev-parse", "--abbrev-ref", "HEAD"), "experiment")
+
+
+@test
+def run_lock_blocks_concurrent_update_and_clears_stale_locks():
+    import subprocess
+    su = load("self_update")
+    _, mac, phone = _su_fixture()
+    lock = os.path.join(phone, "data", ".run.lock")
+    other = os.getppid()                   # a live process that is not us
+    _su_write(phone, "data/.run.lock", f"{other}\n")
+    ok, msg = su.acquire_lock(lock, os.getpid(), 0, poll_s=0.01)
+    true(not ok and str(other) in msg, msg)
+    before = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "lock_busy", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), before, "no pull under a live lock")
+    eq(su.lock_holder(lock), other, "the other run's lock is left alone")
+    true(not su.release_lock(lock, os.getpid()), "only the holder releases")
+    p = subprocess.Popen(["true"])         # a PID that has certainly exited
+    p.wait()
+    _su_write(phone, "data/.run.lock", f"{p.pid}\n")
+    ok, msg = su.acquire_lock(lock, os.getpid(), 0, poll_s=0.01)
+    true(ok and "stale" in msg, msg)
+    eq(su.lock_holder(lock), os.getpid())
+    true(su.acquire_lock(lock, os.getpid(), 0)[0], "re-entrant for its owner")
+    true(su.release_lock(lock, os.getpid()))
+    true(not os.path.exists(lock))
+
+
+@test
+def run_scripts_self_update_before_selftest_and_gate():
+    for script in ("run_daily.sh", "run_us.sh", "run_weekly.sh"):
+        src = open(os.path.join(SCRIPTS, script), encoding="utf-8").read()
+        true("self_update_first" in src, f"{script} must self-update")
+        i = src.index("self_update_first")
+        for later in ("tests/run_tests.py", "market_calendar.py"):
+            if later in src:
+                true(i < src.index(later),
+                     f"{script}: self-update must come before {later}")
+    lib = open(os.path.join(SCRIPTS, "lib_update.sh"), encoding="utf-8").read()
+    true("MS_SELF_UPDATED" in lib and "exec bash" in lib,
+         "restart on new code, guarded against a loop")
+    true("data/.run.lock" in lib and "trap" in lib, "lock released on exit")
+    sync = open(os.path.join(SCRIPTS, "sync.sh"), encoding="utf-8").read()
+    true(sync.index(".bad_commit") < sync.index('git rebase "origin/'),
+         "sync.sh must not rebase onto a head that failed its self-tests")
+
+
+@test
+def config_local_overrides_merge_over_tracked_config():
+    import tempfile
+    cl = load("config_loader")
+    d = tempfile.mkdtemp(prefix="cfg_")
+    _su_write(d, "config.yaml",
+              "capital: {investable_inr: 0, reserve_pct: 0, source: auto}\n"
+              "costs: {tax: {intraday_slab_pct: 31.2, crypto_pct: 31.2}}\n"
+              "benchmarks: [a, b]\nmodel: m\n")
+    base = cl.load(d, local=True)
+    eq(base["capital"]["investable_inr"], 0, "no local file: tracked values")
+    _su_write(d, "config.local.yaml",
+              "capital: {investable_inr: 250000}\n"
+              "costs: {tax: {intraday_slab_pct: 20.8}}\n"
+              "benchmarks: [c]\n")
+    eq(cl.load(d)["capital"]["investable_inr"], 0,
+       "inside the suite the local file is ignored by default")
+    c = cl.load(d, local=True)
+    eq(c["capital"]["investable_inr"], 250000, "local value wins")
+    eq(c["capital"]["source"], "auto", "sibling keys survive the merge")
+    eq(c["costs"]["tax"]["intraday_slab_pct"], 20.8, "deep merge")
+    eq(c["costs"]["tax"]["crypto_pct"], 31.2)
+    eq(c["benchmarks"], ["c"], "a list is replaced, not appended")
+    eq(c["model"], "m")
+    eq(cl.load(d, local=False)["capital"]["investable_inr"], 0,
+       "the suite can ask for tracked values only")
+    eq(sorted(cl.dotted_keys(cl.local_overrides(d))),
+       ["benchmarks", "capital.investable_inr", "costs.tax.intraday_slab_pct"],
+       "doctor lists keys, never values")
+    _su_write(d, "config.local.yaml", "capital: [unclosed\n")
+    raises(lambda: cl.load(d, local=True), "a broken local file must be loud, not "
+           "silently ignored")
+    eq(os.environ.get("MS_IGNORE_LOCAL_CONFIG"), "1",
+       "the suite must never see a device's local values")
+
+
+@test
+def every_config_reader_uses_the_shared_loader():
+    import glob
+    import re
+    allowed = {"config_loader.py",   # the loader itself
+               "docs_check.py",      # docs coverage of TRACKED keys only
+               "ab_check.sh"}        # copies the file, does not read it
+    bad = []
+    files = (glob.glob(os.path.join(SCRIPTS, "*.py"))
+             + glob.glob(os.path.join(SCRIPTS, "*.sh"))
+             + glob.glob(os.path.join(ROOT, "cron", "*.sh")))
+    py_pat = re.compile(r"""["']config\.yaml["']|safe_load\(""")
+    sh_pat = re.compile(r"(grep|awk|sed|cut|safe_load|open\().*config\.yaml"
+                        r"|config\.yaml.*\|")
+    for f in files:
+        if os.path.basename(f) in allowed:
+            continue
+        for no, ln in enumerate(open(f, encoding="utf-8"), 1):
+            code = ln.split("#", 1)[0] if f.endswith(".sh") else ln
+            pat = sh_pat if f.endswith(".sh") else py_pat
+            if pat.search(code):
+                bad.append(f"{os.path.basename(f)}:{no}: {ln.strip()[:70]}")
+    eq(bad, [], "read config through scripts/config_loader.py so "
+       "config.local.yaml applies everywhere")
+    for s in ("run_daily.sh", "run_us.sh", "run_weekly.sh"):
+        src = open(os.path.join(SCRIPTS, s), encoding="utf-8").read()
+        true("config_loader.py get model" in src, f"{s}: model via loader")
+
+
+@test
+def backup_health_line_while_role_or_passphrase_missing():
+    import tempfile
+    t = load("send_telegram")
+    d = tempfile.mkdtemp(prefix="bk_")
+    got = t.backup_health_lines(d, env={})
+    eq(len(got), 1, "no role, no passphrase: say so")
+    true("STATE_PASSPHRASE" in got[0] and "echo writer" in got[0], got[0])
+    _su_write(d, "data/device_role", "writer\n")
+    eq(len(t.backup_health_lines(d, env={})), 1, "writer without passphrase")
+    eq(t.backup_health_lines(d, env={"STATE_PASSPHRASE": "x"}), [],
+       "both set: silent")
+    _su_write(d, "data/device_role", "reader\n")
+    eq(t.backup_health_lines(d, env={}), [], "a reader backs nothing up")
+
+
+
+
+# =====================================================================
+#  Task 12 — speed: one price entry point, closed-call timing stored once,
+#  lifecycle dossiers in parallel
+# =====================================================================
+@test
+def no_direct_daily_price_downloads_outside_the_cache():
+    """Every daily price read goes through scripts/prices.py. Before this,
+    19 call sites downloaded from Yahoo directly, several once per ticker
+    inside a loop, re-fetching what the screener had stored minutes before."""
+    import glob
+    import re
+    pat = re.compile(r"yf\.download\(|yf\.Ticker\(|\.history\(\s*period"
+                     r"|import yfinance")
+    # (file, exact source fragment) that may stay: NOT daily price reads
+    allow = {
+        ("lifecycle.py", "import yfinance as yf"),          # dossier fetch:
+        ("lifecycle.py", "tk = yf.Ticker(ticker)"),         # fundamentals and
+        ("lifecycle.py", 'hist = tk.history(period="10y"'), # 10y history,
+                                                            # own 20h/7d cache
+        ("terminal.py", "import yfinance as yf"),           # /dvd dividends
+        ("terminal.py", "s = yf.Ticker(ticker).dividends"),
+    }
+    bad = []
+    for f in sorted(glob.glob(os.path.join(SCRIPTS, "*.py"))):
+        name = os.path.basename(f)
+        if name == "prices.py":                             # the store itself
+            continue
+        for no, ln in enumerate(open(f, encoding="utf-8"), 1):
+            code = ln.strip()
+            if code.startswith("#") or not pat.search(code):
+                continue
+            if any(name == a and code.startswith(b) for a, b in allow):
+                continue
+            bad.append(f"{name}:{no}: {code[:70]}")
+    eq(bad, [], "read prices through prices.frames() / prices.last_close()")
+
+
+@test
+def price_frames_serve_fresh_names_without_a_request():
+    pr = load("prices")
+    full = _px_frame("2026-01-01", 120)
+    db, calls = _px_db("fresh"), []
+    dl = _px_downloader({"ACME.NS": full, "BETA.NS": full}, calls)
+    pr.frames(["ACME.NS"], downloader=dl, path=db, today="2026-07-01",
+              fresh_s=600, now=1000.0)
+    eq(len(calls), 1, "first read fetches")
+    calls.clear()
+    got = pr.frames(["ACME.NS", "BETA.NS"], downloader=dl, path=db,
+                    today="2026-07-01", fresh_s=600, now=1300.0)
+    eq([c["tickers"] for c in calls], [["BETA.NS"]],
+       "the fresh name is served from the store; only the new one is fetched")
+    eq(sorted(got), ["ACME.NS", "BETA.NS"])
+    calls.clear()
+    pr.frames(["ACME.NS"], downloader=dl, path=db, today="2026-07-01",
+              fresh_s=600, now=1000.0 + 601)
+    eq(len(calls), 1, "past the window it asks again")
+    # a start older than the store reaches: fetched from start, not cut short
+    calls.clear()
+    old = pr.frames(["ACME.NS"], start="2025-12-01", downloader=dl, path=db,
+                    today="2026-07-01", fresh_s=600, now=2000.0)
+    true(any(c["start"] == "2025-12-01" for c in calls),
+         "a window the store cannot cover is fetched from its start")
+    eq(str(old["ACME.NS"].index[0].date()), "2026-01-01")
+    lc = pr.last_close(["ACME.NS"], downloader=dl, path=db,
+                       today="2026-07-01", fresh_s=600, now=2000.0)
+    eq(lc, {}, "a close older than max_age_days is no price (was '5d')")
+    lc = pr.last_close(["ACME.NS"], downloader=dl, path=db,
+                       today=str(full.index[-1].date()), fresh_s=600,
+                       now=2000.0)
+    close(lc["ACME.NS"], float(full["Close"].iloc[-1]), 0.001)
+
+
+def _timing_bars(days: int = 10):
+    import pandas as pd
+    idx = pd.bdate_range("2026-03-02", periods=days)
+    close_ = [100.0 + i for i in range(days)]
+    return pd.DataFrame({"Open": close_, "High": [c + 2 for c in close_],
+                         "Low": [c - 3 for c in close_], "Close": close_,
+                         "Volume": [1000] * days}, index=idx)
+
+
+@test
+def closed_call_timing_is_computed_once_and_stored():
+    import sqlite3
+    import tempfile
+    tr = load("tracker")
+    at = load("attribution")
+    tr.DB = os.path.join(tempfile.mkdtemp(prefix="timing_"), "calls.db")
+    conn = tr.db()
+    cols = [c[1] for c in conn.execute("PRAGMA table_info(calls)")]
+    for c in ("day1_pct", "mae_pct", "mfe_pct", "timing_days"):
+        true(c in cols, f"migration adds {c}")
+    conn.execute("INSERT INTO calls (id, ticker, section, action, entry_fill,"
+                 " trigger_date, close_date, stop_loss, status) VALUES "
+                 "(1,'ACME.NS','trade','BUY',101,'2026-03-02','2026-03-04',95,"
+                 "'WON'), (2,'OPEN.NS','trade','BUY',101,'2026-03-02',NULL,95,"
+                 "'TRIGGERED')")
+    conn.commit()
+    bars = _timing_bars()
+    fetched = []
+
+    def frames_fn(syms, start=None):
+        fetched.append(list(syms))
+        return {s: bars for s in syms}
+
+    def store(cid, fig):
+        c2 = tr.db()
+        tr.store_timing(c2, cid, fig)
+        c2.commit()
+        c2.close()
+
+    def calls():
+        c = sqlite3.connect(tr.DB)
+        c.row_factory = sqlite3.Row
+        return [dict(r) for r in c.execute("SELECT * FROM calls ORDER BY id")]
+
+    out = at.entry_timing(calls(), frames_fn=frames_fn, store=store,
+                          timing_fn=tr.timing_of)
+    eq(fetched, [["ACME.NS", "OPEN.NS"]], "first run: one batched read")
+    row = calls()[0]
+    # window 2026-03-02..03-04: lows 97,98,99 -> MAE vs 101 = -3.96%
+    close(row["mae_pct"], -3.96, 0.01, "closed call's MAE stored")
+    close(row["day1_pct"], -0.99, 0.01)
+    eq(row["timing_days"], 3, "window ends at the close, not today")
+    eq(calls()[1]["mae_pct"], None, "an open call is never stored")
+    eq(out["calls_measured"], 2)
+    fetched.clear()
+    out2 = at.entry_timing(calls(), frames_fn=frames_fn, store=store,
+                           timing_fn=tr.timing_of)
+    eq(fetched, [["OPEN.NS"]], "second run fetches only the OPEN call")
+    eq(out2["avg_mae_pct"], out["avg_mae_pct"], "same answer from storage")
+    # the tracker computes it at the moment it closes a call
+    t = tr.timing_of(bars, "2026-03-02", 101.0, False, "2026-03-04")
+    eq(t, {"mae_pct": -3.96, "mfe_pct": 2.97, "day1_pct": -0.99,
+           "days_tracked": 3})
+    eq(tr.timing_of(bars.iloc[:1], "2026-03-02", 101.0, False, None), None,
+       "an open call needs two bars")
+    true(tr.timing_of(bars.iloc[:1], "2026-03-02", 101.0, False,
+                      "2026-03-02") is not None,
+         "a call that closed on its trigger day is still measurable")
+
+
+@test
+def lifecycle_parallel_build_matches_sequential():
+    lc = load("lifecycle")
+    names = [f"T{i}.NS" for i in range(13)]
+
+    def fetcher(tk):
+        if tk == "T5.NS":
+            raise ValueError("no data")
+        return {"ticker": tk, "score": len(tk)}
+    seq = lc.fetch_dossiers(names, fetcher=fetcher, workers=1, pause=0,
+                            sleep=lambda s: None)
+    par = lc.fetch_dossiers(names, fetcher=fetcher, workers=4, pause=0,
+                            sleep=lambda s: None)
+    eq(par, seq, "same dossiers, same order, same failures")
+    eq(list(par[0]), [n for n in names if n != "T5.NS"], "input order kept")
+    eq(par[1], ["T5.NS: ValueError"])
+    # a 429 drops to one worker after a pause and still gets every name
+    import threading
+    lock, state, slept = threading.Lock(), {"n": 0}, []
+
+    def limited(tk):
+        with lock:
+            state["n"] += 1
+            first = state["n"] == 3
+        if first:
+            raise RuntimeError("429 Client Error: Too Many Requests")
+        return fetcher(tk)
+    got, bad = lc.fetch_dossiers(names, fetcher=limited, workers=4, pause=0,
+                                 backoff_s=7, sleep=slept.append)
+    eq(sorted(got), sorted(seq[0]), "every name still built")
+    eq(bad, ["T5.NS: ValueError"], "rate limiting is not a failure")
+    true(7 in slept, "backed off before going sequential")
+
+
+@test
+def poll_does_not_long_poll_telegram():
+    """The run-time poll waited 10 s on every run with no new messages
+    (getUpdates long-poll): ~11 s of every morning run. It must ask for what
+    is queued and return at once; live replies are the listener's job."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.LOCK_FILE = os.path.join(tmp, "consumer.lock")
+        net = _fail_http(pf)
+        pf.poll()
+        eq(len(net), 1, "one getUpdates call")
+        eq(net[0][1]["params"]["timeout"], 0, "a short poll, not a long one")
+
+
 # ---------------------------------------------------------------- runner
 def main() -> int:
     global _TMP, _TMP2
@@ -5060,6 +5673,9 @@ def main() -> int:
     verbose = "-v" in sys.argv
 
     critical_only = "--critical-only" in sys.argv
+    profile = "--profile" in sys.argv
+    import time as _time
+    timings = []
 
     with tempfile.TemporaryDirectory() as t1, tempfile.TemporaryDirectory() as t2:
         _TMP, _TMP2 = t1, t2
@@ -5069,6 +5685,7 @@ def main() -> int:
             selected = [(n, f) for n, f in selected if n not in ADVISORY]
         crit_failed, adv_failed = [], []
         for name, fn in selected:
+            t0 = _time.perf_counter()
             try:
                 fn()
                 if verbose:
@@ -5081,8 +5698,14 @@ def main() -> int:
                 else:
                     crit_failed.append(rec)
                     print(f"  FAIL {name}")
+            timings.append((_time.perf_counter() - t0, name))
 
         failed = crit_failed + adv_failed
+        if profile:
+            total = sum(t for t, _ in timings)
+            print(f"\nslowest tests (of {total:.1f}s in tests):")
+            for t, n in sorted(timings, reverse=True)[:15]:
+                print(f"  {t:6.2f}s  {n}")
         print(f"\n{len(selected) - len(failed)}/{len(selected)} passed"
               + (f", {len(crit_failed)} FAILED" if crit_failed else "")
               + (f", {len(adv_failed)} advisory warning(s)"

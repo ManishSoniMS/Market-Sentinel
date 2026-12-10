@@ -59,6 +59,16 @@ fi
 # rebase on remote so a manual commit elsewhere is not lost
 git fetch origin -q 2>/dev/null || { echo "[sync] offline — will push next run"; exit 0; }
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+# self_update.py rolled this device back from origin/$BRANCH because that
+# code failed its self-tests. Rebasing onto it here would put the broken code
+# straight back under the next run. The state commit stays local and is
+# pushed once a fixed push arrives.
+if [ -f data/.bad_commit ] && \
+   [ "$(head -n1 data/.bad_commit)" = "$(git rev-parse "origin/$BRANCH" 2>/dev/null)" ]; then
+  echo "[sync] origin/$BRANCH failed its self-tests on this device — state"
+  echo "       committed locally, NOT pushed; it goes up after the fix."
+  exit 0
+fi
 if ! git rebase "origin/$BRANCH" -q 2>/dev/null; then
   git rebase --abort 2>/dev/null
   echo "[sync] ⚠️  rebase conflict — resolve manually, state NOT pushed."

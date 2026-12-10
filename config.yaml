@@ -56,9 +56,13 @@ geometry:
 # by IPO affordability, ticket sizing, international allocation and the
 # report header, so no two parts of a report disagree about your money.
 # ------------------------------------------------------------------
+# PERSONAL VALUES: set investable_inr and reserve_pct in the gitignored
+# config.local.yaml (see config.local.example.yaml), never here. This file is
+# tracked and pulled onto the phone before every run.
 capital:
-  investable_inr: 0      # <- OWNER SETS THIS: total money you are willing to
-                         #    invest, EXCLUDING emergency savings. 0 = not set.
+  investable_inr: 0      # <- OWNER SETS THIS in config.local.yaml: total money
+                         #    you are willing to invest, EXCLUDING emergency
+                         #    savings. 0 = not set.
   source: "auto"         # auto: investable_inr if set, else wallet + portfolio,
                          #       else portfolio value (the old behaviour)
                          # config | wallet | portfolio: force one source
@@ -147,9 +151,15 @@ price_cache:                    # data/prices.db (regenerable, never synced)
                                 #   a split/dividend rewrote the past: the
                                 #   ticker's year is refetched
   max_age_days: 30              # older cache -> full refetch
+  fresh_minutes: 20             # a name refreshed this recently is served
+                                #   from data/prices.db with no request, so
+                                #   one run's stages share one download
 lifecycle:
   candidate_cache_days: 7       # dossiers of non-holdings; holdings 20h, and
                                 #   a name that just reported is rebuilt
+  workers: 4                    # dossiers fetched in parallel (each ~5 Yahoo
+                                #   requests). A 429/block drops to 1 worker.
+  request_pause_s: 0.3          # polite pause per worker between dossiers
 usage:
   max_turns: {india: 40, us: 35, weekly: 30}   # ceilings, never exceeded
   auto_turns: true              # tighten to measured p90 x 1.25 once
@@ -166,6 +176,19 @@ lite_mode: true                 # quiet day -> holdings-only run, and a report
 lite_max_turns: 12
 lite_alert_proximity_pct: 3     # an open call this close to stop/target is
                                 #   an "alert" and forces the full run
+
+# ------------------------------------------------------------------
+# Self-update (task 12): every run first pulls the latest code from GitHub,
+# verifies it with the critical self-tests, and rolls back if they fail.
+# Writer device only (data/device_role). See docs/operations.md.
+# ------------------------------------------------------------------
+self_update:
+  enabled: true
+  branch: "main"                # only this branch is ever pulled; a device on
+                                #   another branch is left alone
+  fetch_timeout_s: 60           # offline -> run the current code, no error
+  lock_wait_s: 600              # another run holds data/.run.lock: wait this
+                                #   long, then skip the update (not the run)
 
 # ------------------------------------------------------------------
 # IPO analysis
@@ -232,7 +255,8 @@ intl:
   # costs.py drops a watchlist ETF idea when its premium is above the cap OR
   # cannot be measured. false lets an unmeasurable premium through (don't).
   block_unknown_premium: true
-  # Your LRS broker. INDmoney enrolled 2026-10-11.
+  # Your LRS broker. INDmoney enrolled 2026-10-11. Set YOUR broker's figures
+  # in config.local.yaml (intl.broker.*); these are generic defaults.
   # VERIFY these three numbers in the app's own fee schedule — competitor
   # blogs disagree on brokerage, and the FX markup is where the real cost is.
   broker:
@@ -369,7 +393,9 @@ costs:
     stcg_equity_pct: 20.8         # <12m, Sec 111A
     ltcg_equity_pct: 13.0         # >12m, Sec 112A (₹1.25L/yr exempt — bonus)
     crypto_pct: 31.2              # flat 30% + cess, NO loss set-off
-    nonequity_etf_short_pct: 31.2 # <12m: taxed at YOUR slab (set to yours)
+    nonequity_etf_short_pct: 31.2 # <12m: taxed at YOUR slab (set yours in
+                                  #   config.local.yaml)
     nonequity_etf_long_pct: 12.5  # >12m: 12.5%, no 1.25L equity exemption
     intraday_slab_pct: 31.2       # shorts = speculative income at YOUR slab
-                                  # (set to your actual slab: 20.8 / 31.2)
+                                  # (set your actual slab, 20.8 / 31.2, in
+                                  #   config.local.yaml)

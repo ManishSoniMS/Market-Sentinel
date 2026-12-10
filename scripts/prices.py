@@ -18,7 +18,16 @@ refetched for that ticker. A ticker whose cache is older than
 refetched in full too (unverifiable means refetch, never trust).
 
 Regenerable: gitignored, never synced, safe to delete (the next run
-backfills). One function reads it for everybody: `history()`.
+backfills). One function reads it for everybody: `history()`. Every other
+script asks through `frames()` / `last_close()` (task 12): before them, 19
+call sites downloaded straight from Yahoo, several one ticker at a time in a
+loop, re-fetching what the screener had stored minutes earlier.
+
+Freshness: table `fetched` records when each ticker was last refreshed.
+`frames()` skips the network for a ticker refreshed within
+`price_cache.fresh_minutes`, across processes, so the tracker, portfolio,
+risk, earnings and screener stages of one run share one download per name.
+MS_PRICE_FRESH_S overrides it (ab_check.sh sets 0 to measure real fetches).
 
   python3 scripts/prices.py status          # rows, tickers, newest date
   python3 scripts/prices.py show TICKER     # cached tail
@@ -32,6 +41,8 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 DB = os.path.join(ROOT, "data", "prices.db")
 CHUNK = 50
 KEEP_DAYS = 400                   # rows older than this are pruned
@@ -43,14 +54,13 @@ COLS = ["Open", "High", "Low", "Close", "Volume"]
 # What the last history() call did; the screener prints it and usage.py
 # logs it, so "how much did the cache save" is a number, not a feeling.
 STATS = {"requests": 0, "rows": 0, "incremental": 0, "full": 0,
-         "refetched_adjusted": 0, "up_to_date": 0, "failed": 0}
+         "refetched_adjusted": 0, "up_to_date": 0, "failed": 0,
+         "fresh_hits": 0}
 
 
 def _cfg() -> dict:
     try:
-        import yaml
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            return (yaml.safe_load(f) or {}).get("price_cache") or {}
+        return load_config().get("price_cache") or {}
     except Exception:  # noqa: BLE001
         return {}
 
@@ -63,6 +73,8 @@ def connect(path: str | None = None) -> sqlite3.Connection:
         ticker TEXT NOT NULL, date TEXT NOT NULL,
         open REAL, high REAL, low REAL, close REAL, volume REAL,
         PRIMARY KEY (ticker, date))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS fetched (
+        ticker TEXT PRIMARY KEY, at REAL)""")
     return con
 
 
@@ -165,15 +177,42 @@ def read(con, ticker: str, rows: int = YEAR_ROWS):
 
 
 # ----------------------------------------------------------------- history
+def fresh_seconds() -> float:
+    """How long a refreshed ticker is trusted without asking Yahoo again."""
+    env = os.environ.get("MS_PRICE_FRESH_S")
+    if env not in (None, ""):
+        try:
+            return max(0.0, float(env))
+        except ValueError:
+            pass
+    return 60.0 * float(_cfg().get("fresh_minutes", 20))
+
+
+def _recent(con, tickers: list, fresh_s: float, now: float) -> set:
+    if fresh_s <= 0 or not tickers:
+        return set()
+    got = set()
+    for i in range(0, len(tickers), 500):
+        sub = tickers[i:i + 500]
+        q = ",".join("?" * len(sub))
+        for t, at in con.execute(
+                f"SELECT ticker, at FROM fetched WHERE ticker IN ({q})", sub):
+            if at is not None and now - float(at) < fresh_s:
+                got.add(t)
+    return got
+
+
 def history(tickers: list, downloader=None, path: str | None = None,
             today: str | None = None, tolerance_pct: float | None = None,
             max_age_days: int | None = None, rows: int = YEAR_ROWS,
-            chunk: int = CHUNK, sleep: float = 0.0) -> dict:
+            chunk: int = CHUNK, sleep: float = 0.0, fresh_s: float = 0.0,
+            now: float | None = None) -> dict:
     """{ticker: DataFrame of up to `rows` sessions} for every ticker that has
     data. The ONE function everything reads prices through.
 
     `downloader(tickers, start=None, period=None)` is injectable so tests
-    run on fixtures with no network."""
+    run on fixtures with no network. `fresh_s` > 0 skips the network for
+    tickers refreshed that recently (see the module docstring)."""
     cfg = _cfg()
     tol = float(cfg.get("adjust_tolerance_pct", TOLERANCE_PCT)
                 if tolerance_pct is None else tolerance_pct)
@@ -183,10 +222,14 @@ def history(tickers: list, downloader=None, path: str | None = None,
     today = today or dt.date.today().isoformat()
     tdate = dt.date.fromisoformat(today)
     con = connect(path)
+    now = time.time() if now is None else now
     try:
-        for i in range(0, len(tickers), chunk):
-            sub = tickers[i:i + chunk]
-            _refresh(con, sub, dl, today, tdate, tol, max_age)
+        skip = _recent(con, list(tickers), float(fresh_s or 0), now)
+        STATS["fresh_hits"] = STATS.get("fresh_hits", 0) + len(skip)
+        need = [t for t in tickers if t not in skip]
+        for i in range(0, len(need), chunk):
+            sub = need[i:i + chunk]
+            _refresh(con, sub, dl, today, tdate, tol, max_age, now)
             con.commit()
             if sleep:
                 time.sleep(sleep)
@@ -200,8 +243,13 @@ def history(tickers: list, downloader=None, path: str | None = None,
         con.close()
 
 
+def _mark(con, t: str, now: float) -> None:
+    con.execute("INSERT OR REPLACE INTO fetched VALUES (?,?)", (t, now))
+
+
 def _refresh(con, sub: list, dl, today: str, tdate, tol: float,
-             max_age: int) -> None:
+             max_age: int, now: float | None = None) -> None:
+    now = time.time() if now is None else now
     state = _state(con, sub, today)
     full, inc = [], []
     for t in sub:
@@ -231,6 +279,7 @@ def _refresh(con, sub: list, dl, today: str, tdate, tol: float,
                 full.append(t)             # split/dividend rewrote the past
                 continue
             _upsert(con, t, df)
+            _mark(con, t, now)
             if len(df) <= 1 or ds[-1] == ref_date:
                 STATS["up_to_date"] += 1
             else:
@@ -247,9 +296,78 @@ def _refresh(con, sub: list, dl, today: str, tdate, tol: float,
                     continue
                 con.execute("DELETE FROM ohlcv WHERE ticker=?", (t,))
                 _upsert(con, t, df)
+                _mark(con, t, now)
                 STATS["full"] += 1
     cutoff = (tdate - dt.timedelta(days=KEEP_DAYS)).isoformat()
     con.execute("DELETE FROM ohlcv WHERE date<?", (cutoff,))
+
+
+# ------------------------------------------------------ consumer entry point
+ALL_ROWS = 100000                 # "everything stored" (KEEP_DAYS bounds it)
+COVER_SLACK_DAYS = 5              # weekend + holiday between start and bar 1
+
+
+def frames(tickers: list, start: str | None = None, downloader=None,
+           path: str | None = None, today: str | None = None,
+           fresh_s: float | None = None, rows: int | None = None,
+           retry: bool = True, now: float | None = None) -> dict:
+    """{ticker: DataFrame (Open/High/Low/Close/Volume, DatetimeIndex)} for
+    every daily price read outside the screener. One batched request per 50
+    names, none at all for names refreshed within the freshness window.
+
+    `start` (ISO date) trims each frame to bars on or after it. When the
+    store does not reach back that far (a call opened 13 months ago, a
+    holding bought before the cache existed), those names are fetched once
+    from `start` directly, so a short cache can never silently shorten a
+    window. `retry` repeats one batched request for names that came back
+    empty (Yahoo drops NSE symbols intermittently)."""
+    import pandas as pd
+    tickers = list(dict.fromkeys(t for t in tickers if t))
+    if not tickers:
+        return {}
+    fs = fresh_seconds() if fresh_s is None else fresh_s
+    n = rows or (ALL_ROWS if start else YEAR_ROWS)
+    kw = dict(downloader=downloader, path=path, today=today, rows=n, now=now)
+    got = history(tickers, fresh_s=fs, **kw)
+    missing = [t for t in tickers if t not in got]
+    if missing and retry:
+        got.update(history(missing, fresh_s=0, **kw))
+    if not start:
+        return got
+    s0 = pd.Timestamp(start)
+    late = [t for t, df in got.items()
+            if (df.index[0] - s0).days > COVER_SLACK_DAYS]
+    if late:
+        dl = downloader or yf_downloader
+        try:
+            extra = dl(late, start=start)
+        except Exception:  # noqa: BLE001
+            extra = {}
+        for t, df in (extra or {}).items():
+            if df is not None and len(df):
+                got[t] = df[[c for c in COLS if c in df.columns]]
+    return {t: df[df.index >= s0] for t, df in got.items()
+            if len(df[df.index >= s0])}
+
+
+def last_close(tickers: list, max_age_days: int | None = 7, **kw) -> dict:
+    """{ticker: newest close} for the tickers that have one no older than
+    `max_age_days` calendar days. The callers used to ask Yahoo for "5d": a
+    name with no bar in that window (suspended, delisted) got NO price and
+    fell through to the manual price or UNRESOLVED. A year-deep store must
+    not quietly turn that into a months-old close, hence the age limit."""
+    import pandas as pd
+    today = kw.get("today") or dt.date.today().isoformat()
+    oldest = pd.Timestamp(today) - pd.Timedelta(days=max_age_days or 0)
+    out = {}
+    for t, df in frames(tickers, **kw).items():
+        c = df["Close"].dropna()
+        if not len(c):
+            continue
+        if max_age_days is not None and c.index[-1] < oldest:
+            continue
+        out[t] = float(c.iloc[-1])
+    return out
 
 
 def summary() -> str:
@@ -257,7 +375,8 @@ def summary() -> str:
     return (f"requests={s['requests']} rows={s['rows']} "
             f"incremental={s['incremental']} full={s['full']} "
             f"adjusted_refetch={s['refetched_adjusted']} "
-            f"up_to_date={s['up_to_date']} failed={s['failed']}")
+            f"up_to_date={s['up_to_date']} failed={s['failed']} "
+            f"fresh_hits={s.get('fresh_hits', 0)}")
 
 
 if __name__ == "__main__":

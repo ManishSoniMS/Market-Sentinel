@@ -12,8 +12,13 @@ ROOT="$(pwd)"
 # activate venv if present (cron does NOT source .bashrc)
 [ -f .venv/bin/activate ] && source .venv/bin/activate
 source scripts/lib_usage.sh        # per-stage and per-Claude-call usage log
-MODEL="$(grep '^model:' config.yaml | awk '{print $2}' | tr -d '"')"
-FALLBACKS="$(grep '^model_fallbacks:' config.yaml | cut -d\" -f2)"
+# 0--) self-update FIRST, before the self-test and the calendar gate: pull the
+#      latest code, verified, or keep the last good code (docs/operations.md)
+source scripts/lib_update.sh
+self_update_first "$@"
+# config.yaml + the gitignored config.local.yaml, through the one loader
+MODEL="$(python3 scripts/config_loader.py get model)"
+FALLBACKS="$(python3 scripts/config_loader.py get model_fallbacks)"
 LOG="out/run_$(date +%F).log"
 
 fail() {
@@ -27,6 +32,7 @@ fail() {
 }
 
 echo "=== Market Sentinel daily $(date) ===" | tee "$LOG"
+cat out/self_update.log >>"$LOG" 2>/dev/null; tail -n 1 out/self_update.log 2>/dev/null
 usage_begin india
 
 # 0-) self-check: a broken script must fail HERE, in two seconds, not after
@@ -115,7 +121,7 @@ rm -f out/analyst_brief.json out/lite_run.json
 MAXT="$(usage_turns india 40)"
 PROMPT="Follow the instructions in scripts/analyst_prompt_daily.md exactly."
 if python3 scripts/brief.py lite india >>"$LOG" 2>&1; then
-  MAXT="$(python3 -c "import yaml;print(int(yaml.safe_load(open('config.yaml')).get('lite_max_turns',12)))")"
+  MAXT="$(python3 scripts/config_loader.py get lite_max_turns 12)"
   PROMPT="$PROMPT This is a LITE RUN: follow the section 'LITE RUN' of that prompt."
   echo "[lite] quiet day: holdings-only analyst run, --max-turns $MAXT" | tee -a "$LOG"
 fi

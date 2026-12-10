@@ -15,6 +15,8 @@ Conventions (deliberately conservative):
 - If stop and target are both touched the same day, it counts as a LOSS.
 - Crypto tickers map to Yahoo symbols (BTC -> BTC-USD).
 """
+from __future__ import annotations
+
 import datetime as dt
 import json
 import os
@@ -22,12 +24,11 @@ import sqlite3
 import sys
 import time
 
-import yaml
-import yfinance as yf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-with open(os.path.join(ROOT, "config.yaml")) as _f:
-    _C = yaml.safe_load(_f)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
+_C = load_config()
 EPOCH = _C.get("ruleset_version", "v1")
 MAX_OPEN = _C.get("max_open_positions", 10)
 RUNAWAY_PCT = 4.0          # cancel a PENDING call if price runs this far away
@@ -86,7 +87,17 @@ def db() -> sqlite3.Connection:
                      ("tier", "TEXT DEFAULT 'published'"),
                      # the market regime state the call was published into
                      # (BEARISH/NEUTRAL/RECOVERY/BULLISH); older rows are NULL
-                     ("regime_state", "TEXT")):
+                     ("regime_state", "TEXT"),
+                     # entry timing of a CLOSED call (attribution.py): day-one
+                     # move, worst drawdown and best run-up from trigger to
+                     # close. They can never change once the call closes, so
+                     # they are computed once and stored instead of
+                     # re-downloading every call's history every week. NULL
+                     # = not computed yet (attribution backfills it).
+                     ("day1_pct", "REAL"),
+                     ("mae_pct", "REAL"),
+                     ("mfe_pct", "REAL"),
+                     ("timing_days", "INTEGER")):
         if col not in cols:
             conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {ddl}")
     conn.execute("UPDATE calls SET setup='general' WHERE setup IS NULL")
@@ -94,6 +105,40 @@ def db() -> sqlite3.Connection:
     conn.commit()
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def timing_of(hist, trigger_date: str, fill: float, is_short: bool,
+              close_date: str | None = None) -> dict | None:
+    """Entry timing of one triggered call over [trigger_date, close_date]
+    (to the newest bar while the call is open). Pure, so it is testable.
+
+    mae_pct: worst move against the position from the fill, always <= 0.
+    mfe_pct: best move in its favour. day1_pct: the trigger day's close vs
+    the fill. None when the window has no bars, or an OPEN call has fewer
+    than two (a closed call may legitimately close on its trigger day)."""
+    import pandas as pd
+    try:
+        h = hist[hist.index >= pd.Timestamp(trigger_date)]
+        if close_date:
+            h = h[h.index <= pd.Timestamp(close_date)]
+        h = h.dropna(subset=["Low", "High", "Close"])
+    except Exception:  # noqa: BLE001
+        return None
+    if len(h) == 0 or (not close_date and len(h) < 2) or not fill:
+        return None
+    fill = float(fill)
+    lows, highs = h["Low"].astype(float), h["High"].astype(float)
+    closes = h["Close"].astype(float)
+    if is_short:
+        mae = float((highs.max() / fill - 1) * 100)
+        mfe = float((1 - lows.min() / fill) * 100)
+        d1 = float((1 - closes.iloc[0] / fill) * 100)
+    else:
+        mae = float((1 - lows.min() / fill) * 100)      # worst drawdown
+        mfe = float((highs.max() / fill - 1) * 100)     # best run-up
+        d1 = float((closes.iloc[0] / fill - 1) * 100)   # day 1 close
+    return {"mae_pct": round(-abs(mae), 2), "mfe_pct": round(mfe, 2),
+            "day1_pct": round(d1, 2), "days_tracked": len(h)}
 
 
 def yahoo_symbol(ticker: str, section: str) -> str:
@@ -292,14 +337,21 @@ def evaluate_value() -> None:
     if not rows:
         return
     today = dt.date.today().isoformat()
+    # one batched read through the shared price store (task 12) for every
+    # tranche and NIFTY, instead of a download per tranche
+    import prices
+    try:
+        got = prices.frames(sorted({r["ticker"] for r in rows} | {"^NSEI"}),
+                            start=min(r["pub_date"] for r in rows))
+    except Exception:  # noqa: BLE001
+        got = {}
 
     def bars_of(sym, start):
         try:
-            h = yf.download(sym, start=start, interval="1d", progress=False,
-                            auto_adjust=True)
-            if hasattr(h.columns, "levels"):
-                h.columns = h.columns.get_level_values(0)
-            h = h.dropna()
+            h = got.get(sym)
+            if h is None:
+                return []
+            h = h[h.index >= start].dropna()
             return [(i.date().isoformat(), float(r["Open"]), float(r["Low"]),
                      float(r["Close"])) for i, r in h.iterrows()]
         except Exception:  # noqa: BLE001
@@ -337,10 +389,9 @@ def value_book() -> list:
     if not rows:
         return []
     try:
-        h = yf.download("^NSEI", start=min(r["fill_date"] for r in rows),
-                        interval="1d", progress=False, auto_adjust=True)
-        if hasattr(h.columns, "levels"):
-            h.columns = h.columns.get_level_values(0)
+        import prices                    # the shared price store (task 12)
+        h = prices.frames(["^NSEI"],
+                          start=min(r["fill_date"] for r in rows))["^NSEI"]
         h = h.dropna()
         ser = [(i.date().isoformat(), float(v)) for i, v in h["Close"].items()]
     except Exception:  # noqa: BLE001
@@ -378,16 +429,16 @@ def evaluate() -> None:
         return
     today = dt.date.today()
 
-    # ---- batch fetch: one download for all symbols, with retries ----
+    # ---- one batched read through the shared price store (task 12). It
+    #      retries the names that come back empty once, which replaces the
+    #      old per-symbol retry downloads.
     syms = sorted({yahoo_symbol(r["ticker"], r["section"]) for r in rows})
     earliest = min(r["trigger_date"] or r["pub_date"] for r in rows)
     batch = None
     for attempt in range(3):
         try:
-            batch = yf.download(
-                syms, start=earliest, interval="1d", group_by="ticker",
-                threads=True, progress=False, auto_adjust=True,
-            )
+            import prices
+            batch = prices.frames(syms, start=earliest)
             break
         except Exception as e:  # noqa: BLE001
             print(f"[tracker] batch fetch attempt {attempt+1} failed: {e}")
@@ -395,10 +446,10 @@ def evaluate() -> None:
 
     def hist_for(sym: str, start: str):
         try:
-            df = batch[sym] if len(syms) > 1 else batch
+            df = batch.get(sym)
+            if df is None:
+                return None
             df = df.dropna(how="all")
-            if hasattr(df.columns, "levels"):
-                df.columns = df.columns.get_level_values(0)
             df = df[df.index >= start]
             return df if not df.empty else None
         except Exception:  # noqa: BLE001
@@ -409,16 +460,6 @@ def evaluate() -> None:
         sym = yahoo_symbol(r["ticker"], r["section"])
         start = r["trigger_date"] or r["pub_date"]
         hist = hist_for(sym, start) if batch is not None else None
-        if hist is None:
-            # single-symbol retry before declaring stale
-            try:
-                hist = yf.download(sym, start=start, interval="1d",
-                                   progress=False, auto_adjust=True)
-                if hasattr(hist.columns, "levels"):
-                    hist.columns = hist.columns.get_level_values(0)
-                hist = hist.dropna(how="all")
-            except Exception:  # noqa: BLE001
-                hist = None
         if hist is None or len(hist) == 0:
             stale.append(sym)
             continue  # keep previous state/last_price; never silently reset
@@ -494,6 +535,11 @@ def evaluate() -> None:
                   ).days > r["validity_days"]:
                 status = "EXPIRED"
 
+        timing = None
+        if close_price and entry_fill and trigger_date and close_date:
+            # closing now: its entry timing is final, store it once
+            timing = timing_of(hist, trigger_date, entry_fill, is_short,
+                               close_date)
         if close_price and entry_fill:
             if is_short:
                 pct = (entry_fill / close_price - 1) * 100
@@ -515,11 +561,20 @@ def evaluate() -> None:
                 round(last, 4), today.isoformat(), exit_reason, r["id"],
             ),
         )
+        if timing:
+            store_timing(conn, r["id"], timing)
     conn.commit()
     msg = f"[tracker] evaluated {len(rows)} live calls"
     if stale:
         msg += f" | STALE (no price data, stops NOT checked): {', '.join(stale)}"
     print(msg)
+
+
+def store_timing(conn, call_id: int, t: dict) -> None:
+    conn.execute("UPDATE calls SET day1_pct=?, mae_pct=?, mfe_pct=?, "
+                 "timing_days=? WHERE id=?",
+                 (t["day1_pct"], t["mae_pct"], t["mfe_pct"],
+                  t["days_tracked"], call_id))
 
 
 def repair() -> None:

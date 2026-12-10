@@ -22,8 +22,6 @@ import feedparser
 import numpy as np
 import pandas as pd
 import requests
-import yaml
-import yfinance as yf
 
 warnings.filterwarnings("ignore")
 
@@ -34,8 +32,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 os.makedirs(OUT, exist_ok=True)
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
+CFG = load_config()
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -216,7 +214,8 @@ def screen(universe_csv: str, top_n: int, tag: str,
     uni = pd.read_csv(os.path.join(ROOT, universe_csv))
     names = dict(zip(uni["ticker"], uni["name"]))
     tickers = list(names)
-    get = frames_fn or (lambda ts: prices.history(ts, sleep=1))
+    get = frames_fn or (lambda ts: prices.history(
+        ts, sleep=1, fresh_s=prices.fresh_seconds()))
     rows = []
 
     def take(frames: dict) -> int:
@@ -281,10 +280,10 @@ def indices_snapshot(breadth: dict | None = None) -> list[dict]:
     regimes = {}
     REGIME_OF = {"^NSEI": ("india", "NIFTY"), "^GSPC": ("us", "S&P 500")}
     try:
-        data = yf.download(
-            list(symbols), period="6mo", interval="1d",
-            group_by="ticker", progress=False, auto_adjust=True,
-        )
+        # the shared price store (task 12): no re-download of a year the
+        # store already holds; ~6 months, as the old period="6mo" read
+        data = prices.frames(list(symbols), start=(
+            dt.date.today() - dt.timedelta(days=183)).isoformat())
         for s, label in symbols.items():
             try:
                 c = data[s]["Close"].dropna()
@@ -322,10 +321,8 @@ def commodities_snapshot() -> list[dict]:
     }
     out = []
     try:
-        data = yf.download(
-            list(symbols), period="3mo", interval="1d",
-            group_by="ticker", progress=False, auto_adjust=True,
-        )
+        data = prices.frames(list(symbols), start=(
+            dt.date.today() - dt.timedelta(days=92)).isoformat())
         for s, label in symbols.items():
             try:
                 c = data[s]["Close"].dropna()

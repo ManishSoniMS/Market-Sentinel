@@ -15,13 +15,13 @@ import os
 import re
 import sys
 
-import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    _CFG = yaml.safe_load(f)
+_CFG = load_config()
 C = _CFG["costs"]
 GOV_MODE = _CFG.get("governor_mode", "advise")
 MAX_OPEN = _CFG.get("max_open_positions", 10)
@@ -144,13 +144,13 @@ def fetch_atr_pct(ticker: str) -> float | None:
     """Volatility for a ticker that wasn't in today's shortlist (e.g. one the
     analyst found through its own research)."""
     try:
-        import yfinance as yf
+        import prices                    # the shared price store (task 12)
         sym = ticker if not ticker.upper() in ("BTC", "ETH", "SOL") \
             else ticker.upper() + "-USD"
-        h = yf.download(sym, period="3mo", interval="1d", progress=False,
-                        auto_adjust=True)
-        if hasattr(h.columns, "levels"):
-            h.columns = h.columns.get_level_values(0)
+        start = (dt.date.today() - dt.timedelta(days=92)).isoformat()
+        h = prices.frames([sym], start=start).get(sym)
+        if h is None:
+            return None
         h = h.dropna()
         if len(h) < 20:
             return None

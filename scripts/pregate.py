@@ -36,6 +36,8 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 OUT = os.path.join(ROOT, "out")
 SCRIPTS = os.path.join(ROOT, "scripts")
 LONG_HOLD_DAYS = 730            # reaches long-term status for every asset
@@ -138,9 +140,7 @@ def run(markets: list | None = None, out: str | None = None,
         cfg: dict | None = None, write: bool = True) -> dict:
     out = out or OUT
     markets = markets or ["india", "us"]
-    import yaml
-    cfg = cfg if cfg is not None else yaml.safe_load(
-        open(os.path.join(ROOT, "config.yaml")))
+    cfg = cfg if cfg is not None else load_config()
     if not (cfg.get("pre_gate") or {}).get("enabled", True):
         return {"enabled": False}
     costs = costs or _mod("costs")

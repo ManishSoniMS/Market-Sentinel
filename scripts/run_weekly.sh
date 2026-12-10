@@ -11,10 +11,15 @@ cd "$(dirname "$0")/.."
 # activate venv if present (cron does NOT source .bashrc)
 [ -f .venv/bin/activate ] && source .venv/bin/activate
 source scripts/lib_usage.sh        # per-stage and per-Claude-call usage log
+# 0--) self-update FIRST, before the self-test and the calendar gate: pull the
+#      latest code, verified, or keep the last good code (docs/operations.md)
+source scripts/lib_update.sh
+self_update_first "$@"
 # Safe to run ANY day, any time — the scorecard always covers the trailing
 # 7 days and lessons cover calls closed since the last run.
-MODEL="$(grep '^model:' config.yaml | awk '{print $2}' | tr -d '"')"
-FALLBACKS="$(grep '^model_fallbacks:' config.yaml | cut -d\" -f2)"
+# config.yaml + the gitignored config.local.yaml, through the one loader
+MODEL="$(python3 scripts/config_loader.py get model)"
+FALLBACKS="$(python3 scripts/config_loader.py get model_fallbacks)"
 LOG="out/run_weekly_$(date +%F).log"
 
 fail() {
@@ -27,6 +32,7 @@ fail() {
 }
 
 echo "=== Market Sentinel weekly $(date) ===" | tee "$LOG"
+cat out/self_update.log >>"$LOG" 2>/dev/null; tail -n 1 out/self_update.log 2>/dev/null
 usage_begin weekly
 
 # self-check first: a broken script must fail in seconds, not after the

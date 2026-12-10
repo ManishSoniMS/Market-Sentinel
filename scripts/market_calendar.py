@@ -11,9 +11,12 @@ Market calendar — is each market open, and how long until it opens?
   market_calendar.py us       print the US session in IST for the next 10
                               weekdays — use this to sanity-check cron
 
-Holiday lists live in data/nse_holidays.csv, data/us_holidays.csv and
-data/us_early_close.csv — one YYYY-MM-DD per line, # comments allowed.
-VERIFY THEM each January against the official NSE circular and NYSE calendar.
+Holiday lists: calendar/nse_holidays.csv (TRACKED, so a fresh clone knows the
+NSE holidays), plus optional device-local additions in data/<same name>
+(data/us_holidays.csv, data/us_early_close.csv for unscheduled closures). One
+YYYY-MM-DD per line, # comments allowed; both places are read and unioned.
+VERIFY calendar/nse_holidays.csv each January against the official NSE
+circular, and commit it.
 
 WHY THE US GATE EXISTS
 ----------------------
@@ -47,10 +50,18 @@ US_LEAD_MIN = 90
 US_SLOT_TOLERANCE_MIN = 40          # how far off the ideal slot cron may be
 
 
-def load_holidays(name: str) -> set:
-    path = os.path.join(ROOT, "data", name)
+# calendar/ is tracked: data/nse_holidays.csv was gitignored, so a fresh
+# clone (or a phone restored from GitHub) ran the full pipeline on NSE
+# holidays. data/ stays as an optional device-local addition.
+HOLIDAY_DIRS = ("calendar", "data")
+
+
+def load_holidays(name: str, dirs=HOLIDAY_DIRS) -> set:
     days = set()
-    if os.path.exists(path):
+    for d in dirs:
+        path = os.path.join(ROOT, d, name)
+        if not os.path.exists(path):
+            continue
         for line in open(path):
             line = line.strip()
             if line and not line.startswith("#"):

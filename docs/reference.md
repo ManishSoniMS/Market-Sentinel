@@ -22,10 +22,19 @@ bash scripts/run_us.sh --force         # ignore the clock and calendar
 bash scripts/run_weekly.sh             # scorecard + week ahead, safe any day
 ```
 
+Every run script first pulls verified code (see
+[operations: Self-update](operations.md#self-update)):
+
+```bash
+bash scripts/self_update.sh --dry-run        # print what the next run would do: no lock, merge, tests or writes (it does fetch)
+bash scripts/self_update.sh --run-pid PID    # run scripts only: take the run lock, pull, verify, roll back
+python3 scripts/self_update.py --release --run-pid PID   # drop the run lock if PID holds it
+```
+
 ### Resource use
 
 ```bash
-python3 scripts/usage.py show                # last 10 runs: wall time, Claude turns, tokens, output measures
+python3 scripts/usage.py show                # last 10 runs: wall time, Claude turns, tokens, output measures, and the 5 slowest stages per run kind
 python3 scripts/usage.py line                # the weekly review's one-line summary
 python3 scripts/usage.py turns india         # the --max-turns the next run will use (config ceiling, p90 x 1.25 once enough runs)
 python3 scripts/usage.py begin india         # run scripts only: open a run record
@@ -47,9 +56,13 @@ python3 scripts/screener.py --markets india  # screen one market only (india, us
 ### Check health
 
 ```bash
-python3 tests/run_tests.py             # the self-test suite, ~2s
+python3 tests/run_tests.py             # the self-test suite, a few seconds
 python3 tests/run_tests.py plan        # only matching tests
 python3 tests/run_tests.py -v          # show passes too
+python3 tests/run_tests.py --profile   # also list the slowest tests
+python3 tests/run_tests.py --critical-only   # skip advisory tests (what self_update.py runs)
+python3 scripts/config_loader.py get model   # one config value, config.local.yaml applied
+python3 scripts/config_loader.py local-keys  # keys your config.local.yaml overrides (never values)
 bash scripts/doctor.sh                 # every requirement + exact fixes
 python3 scripts/docs_check.py          # docs drift: links, config keys, commands
 bash scripts/install_hooks.sh          # optional pre-commit hook
@@ -204,6 +217,7 @@ python3 scripts/send_telegram.py daily       # send the India report
 python3 scripts/send_telegram.py us          # send the US report
 python3 scripts/send_telegram.py weekly      # send the weekly review
 python3 scripts/send_telegram.py resend      # re-deliver the last report
+python3 scripts/send_telegram.py alert "TEXT"   # one whole message (the self-update rollback alert)
 
 bash scripts/sync.sh push                    # dump, encrypt, commit, push
 bash scripts/sync.sh pull                    # fetch and rebuild databases
@@ -227,8 +241,12 @@ market-sentinel/
 ├── CLAUDE.md                  Part A: analyst rules; Part B: development rules + docs contract
 ├── .claude/settings.json      Stop hook: docs must be in step before a session ends
 ├── CHANGELOG-v*.md            what changed, and which bug it fixed
-├── config.yaml                every rate, cap, threshold and gate
+├── config.yaml                every rate, cap, threshold and gate (tracked: no personal values)
+├── config.local.yaml          YOUR values, deep-merged over config.yaml — gitignored
+├── config.local.example.yaml  which keys belong in config.local.yaml, placeholders only
 ├── requirements.txt
+├── calendar/
+│   └── nse_holidays.csv       NSE holidays, TRACKED (verify each January, commit)
 ├── .env                       secrets — gitignored, never synced
 │
 ├── docs/
@@ -247,7 +265,11 @@ market-sentinel/
 │   ├── run_us.sh              US orchestrator
 │   ├── run_weekly.sh          Sunday orchestrator
 │   ├── doctor.sh              diagnostics
-│   ├── sync.sh                state push/pull
+│   ├── sync.sh                state push/pull; never rebases onto a head that failed its self-tests
+│   ├── self_update.sh         first step of every run: pull verified code (wrapper)
+│   ├── self_update.py         the update decision: lock, role, clean tree, fetch, fast-forward or state-only rebase, verify, roll back
+│   ├── lib_update.sh          sourced by the run scripts: `self_update_first`, restart on new code, lock release
+│   ├── config_loader.py       the one config reader: config.yaml + config.local.yaml
 │   ├── docs_check.py          docs drift detector (links, config keys, commands)
 │   ├── install_hooks.sh       optional git pre-commit hook (docs + critical tests)
 │   ├── hooks/docs_gate.sh     Claude Code Stop hook behind docs_check.py
@@ -261,7 +283,7 @@ market-sentinel/
 │   ├── value.py               value screen, fair value, staged-buying plan, metals rebalance
 │   ├── terminal.py            Sentinel Terminal: /des /fa /rv /gp /hp /eqs /wei /most /eco /ern /n /port /dvd /ask, cache first
 │   ├── pricecache.py          out/price_cache.json: a year of close and volume per screened name
-│   ├── prices.py              data/prices.db: the one price store; first run backfills a year, later runs fetch only new days, split/dividend guard
+│   ├── prices.py              data/prices.db: the one price store; first run backfills a year, later runs fetch only new days, split/dividend guard; `frames()`/`last_close()` serve every other script, skipping names refreshed within `fresh_minutes`
 │   ├── usage.py               per-stage and per-Claude-call usage log (out/usage.jsonl), `show`, the weekly line, --max-turns sizing
 │   ├── lib_usage.sh           sourced by the run scripts: `stage`, `usage_begin`, `usage_claude`, `usage_end`
 │   ├── pregate.py             drops shortlist names no setup could pass the gates at (out/pre_gate.json)
@@ -297,12 +319,15 @@ market-sentinel/
 │   ├── funnel.jsonl           per-day funnel history
 │   ├── ipo_log.jsonl          IPO verdicts, fact sheets and checks for later review
 │   ├── ipo_doc_urls.json      offer-document links you sent with /ipo doc (gitignored with data/)
-│   ├── nse_holidays.csv       maintain each January
+│   ├── nse_holidays.csv       optional device-local additions to calendar/nse_holidays.csv
 │   ├── us_holidays.csv        optional — NYSE is computed from rules
 │   ├── us_early_close.csv     optional — also computed
 │   ├── universe_india.csv     regenerable
 │   ├── universe_us.csv        regenerable
-│   ├── device_role            writer | reader (gitignored)
+│   ├── device_role            writer | reader (gitignored); only a writer self-updates
+│   ├── .run.lock              PID of the run in progress (self-update waits for it)
+│   ├── .last_good_commit      the last code that passed the critical tests here
+│   ├── .bad_commit            a remote head that failed them; not retried until a new push
 │   └── .last_weekly           weekly catch-up marker
 │
 ├── out/                       all generated, all regenerable
@@ -412,6 +437,10 @@ decision_mode: "advise"  # advise = near-misses shown as YOUR CALL; strict = hid
 max_near_misses: 3       # lines in the YOUR CALL section
 ```
 
+Set `investable_inr` and `reserve_pct` in the gitignored `config.local.yaml`
+(see `config.local.example.yaml`), not here: config.yaml is tracked and pulled
+onto the phone before every run.
+
 `plan.effective_capital()` returns `capital_inr`, `source`, `invested_inr`,
 `cash_inr`, `unallocated_inr` and is the only place capital is decided.
 `unallocated_inr` is capital minus what is invested minus what already sits in
@@ -517,7 +546,9 @@ costs:
 ```
 
 > Two of those depend on **your** income: the slab rates. Set them correctly
-> or every short-term figure is wrong for you.
+> or every short-term figure is wrong for you. Set them in `config.local.yaml`
+> (`costs.tax.nonequity_etf_short_pct`, `costs.tax.intraday_slab_pct`), and
+> your broker's figures under `intl.broker`, so they never reach GitHub.
 
 ### International
 
@@ -587,8 +618,12 @@ screener:
 price_cache:                   # data/prices.db, regenerable, never synced
   adjust_tolerance_pct: 0.1    # overlap close differing more than this = split/dividend: refetch the year
   max_age_days: 30             # a cache older than this is refetched in full
+  fresh_minutes: 20            # a name refreshed this recently is served with no request, so
+                               #   one run's stages share one download (MS_PRICE_FRESH_S overrides)
 lifecycle:
   candidate_cache_days: 7      # dossier reuse for non-holdings; holdings keep 20h, fresh reporters rebuild
+  workers: 4                   # dossiers fetched in parallel; a 429/block drops to 1 after a pause
+  request_pause_s: 0.3         # polite pause per worker between dossiers
 usage:
   max_turns: {india: 40, us: 35, weekly: 30}   # ceilings; never exceeded
   auto_turns: true             # tighten to p90 x 1.25 of logged runs ...
@@ -603,6 +638,18 @@ lite_mode: true                # quiet day -> holdings-only run (still sends a r
 lite_max_turns: 12
 lite_alert_proximity_pct: 3    # an open call this close to stop/target forces the full run
 ```
+
+### Self-update
+
+```yaml
+self_update:
+  enabled: true
+  branch: "main"               # only this branch is pulled; a device on another branch is left alone
+  fetch_timeout_s: 60          # offline: run the current code, one log line, not an error
+  lock_wait_s: 600             # another run holds data/.run.lock: wait, then skip the UPDATE (never the run)
+```
+
+Writer device only. See [operations: Self-update](operations.md#self-update).
 
 ### Universe and data
 
@@ -656,6 +703,8 @@ All regenerable; none backed up.
 | `scorecard.json`           | scorecard       | weekly performance, epochs, invariants                                          |
 | `attribution.json`         | attribution     | follow-through, MAE, P&L split                                                  |
 | `health_warnings.txt`      | run scripts     | advisory self-test failures to surface                                          |
+| `self_update.json`         | self_update     | today's update decision: action, the `🔄 Updated to` line, SYSTEM HEALTH lines, rollback alert |
+| `self_update.log`          | run scripts     | the update's log lines, copied into the run log                                 |
 | `run_*.log`                | run scripts     | full run logs, last 30 kept                                                     |
 
 ---

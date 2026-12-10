@@ -5,7 +5,10 @@ Formats report/scorecard JSON into Telegram messages and sends them.
   send_telegram.py daily     out/report.json
   send_telegram.py weekly    out/scorecard.json + out/week_ahead.json
   send_telegram.py error "message"
+  send_telegram.py alert "message"   a whole message (self-update rollback)
 """
+from __future__ import annotations
+
 import datetime as dt
 import html
 import json
@@ -117,29 +120,82 @@ HEALTH_HINTS = {
 }
 
 
-def health_warning_lines() -> list:
-    """Advisory self-test warnings, carried to your phone.
+def health_warning_lines(extra: list | None = None) -> list:
+    """Advisory self-test warnings, carried to your phone, plus `extra`
+    lines (already HTML) from the self-update and the backup check.
 
     These do not make today's figures wrong, which is why they did not stop
     the run — but a warning that only ever lands in a log file is a warning
     nobody reads.
     """
+    names = []
     path = os.path.join(OUT, "health_warnings.txt")
-    if not os.path.exists(path):
-        return []
     try:
-        names = [n.strip() for n in open(path) if n.strip()]
+        if os.path.exists(path):
+            names = [n.strip() for n in open(path) if n.strip()]
     except OSError:
-        return []
-    if not names:
+        names = []
+    extra = [e for e in (extra or []) if e]
+    if not names and not extra:
         return []
     lines = ["\n🔧 <b>SYSTEM HEALTH — needs your attention</b>"]
+    lines += [f"• {e}" for e in extra]
     for n in names:
         lines.append(f"• {HEALTH_HINTS.get(n, f'self-test advisory: <code>{esc(n)}</code>')}")
     lines.append("<i>Today's numbers are unaffected — these are setup "
                  "issues. Run <code>bash scripts/doctor.sh</code> for the "
                  "exact fixes.</i>")
     return lines
+
+
+def _self_update_status() -> dict:
+    """out/self_update.json from TODAY's run (scripts/self_update.py), or {}.
+    An older file says nothing about this run."""
+    try:
+        with open(os.path.join(OUT, "self_update.json")) as f:
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(d, dict) or d.get("dry_run") \
+            or d.get("date") != dt.date.today().isoformat():
+        return {}
+    return d
+
+
+def update_lines() -> list:
+    """One line when this run's code changed: what it now runs."""
+    u = _self_update_status().get("updated") or {}
+    if not u.get("sha"):
+        return []
+    return [f"\n\U0001F504 Updated to <code>{esc(u['sha'])}</code> "
+            f"\"{esc(u.get('subject', ''))}\""]
+
+
+def self_update_health() -> list:
+    """The self-update's warnings (rollback, dirty tree, no role ...)."""
+    return [esc(h) for h in (_self_update_status().get("health") or [])]
+
+
+def backup_health_lines(root: str | None = None,
+                        env: dict | None = None) -> list:
+    """The state backup (sync.sh, state.py) needs both a device role and a
+    passphrase. Until both exist on the writer, the encrypted portfolio,
+    compliance snapshots and lessons never reach GitHub, silently. A reader
+    device (the Mac) is not expected to back anything up."""
+    root = root or ROOT
+    env = os.environ if env is None else env
+    try:
+        with open(os.path.join(root, "data", "device_role")) as f:
+            role = f.read().strip().lower()
+    except OSError:
+        role = ""
+    if role == "reader":
+        return []
+    if role == "writer" and env.get("STATE_PASSPHRASE"):
+        return []
+    return ["Your holdings are not backed up: set <code>STATE_PASSPHRASE</code>"
+            " in <code>.env</code> and run: <code>echo writer &gt; "
+            "data/device_role</code>"]
 
 
 _LIFECYCLE_CACHE: dict | None = None
@@ -991,7 +1047,8 @@ def daily() -> None:
                 f"\n📚 <b>Book status:</b> {gov['open_count']} open vs cap "
                 f"{gov['cap']} — over the limit, so this is a pruning phase: "
                 f"exits first, no new slots.")
-    head += health_warning_lines()
+    head += update_lines()
+    head += health_warning_lines(self_update_health() + backup_health_lines())
     head += lite_lines("india")
     try:
         with open(os.path.join(OUT, "market_context.json")) as f:
@@ -1138,7 +1195,8 @@ def us_daily() -> None:
     if sess.get("early_close"):
         head.append("⏱ <i>Early close today (13:00 ET) — short session, "
                     "thinner afternoon liquidity.</i>")
-    head += health_warning_lines()
+    head += update_lines()
+    head += health_warning_lines(self_update_health())
     head += lite_lines("us")
     head[1:1] = fmt_capital_line(rep)
     head.append(f"\n🌐 <b>US tape:</b> {esc(rep.get('us_regime', ''))}")
@@ -1470,7 +1528,8 @@ def weekly() -> None:
     with open(os.path.join(OUT, "scorecard.json")) as f:
         sc = json.load(f)
     msg = [f"📊 <b>WEEKLY REVIEW — w/e {esc(sc['week_ending'])}</b>"]
-    msg += health_warning_lines()
+    msg += update_lines()
+    msg += health_warning_lines(self_update_health())
     msg += usage_lines()
 
     # ============ PART 1: YOUR REAL MONEY ============
@@ -1841,6 +1900,11 @@ def error(text: str) -> None:
     send(f"⚠️ <b>Market Sentinel error:</b> {esc(text[:1000])}")
 
 
+def alert(text: str) -> None:
+    """A complete message from Python (the self-update rollback alert)."""
+    send(esc(text[:1500]))
+
+
 def test() -> None:
     """Prove the bot can actually reach you, and diagnose if it can't."""
     print(f"Token : ...{TOKEN[-6:]}   Chat id: {CHAT}")
@@ -1889,5 +1953,7 @@ if __name__ == "__main__":
         test()
     elif mode == "resend":
         resend()
+    elif mode == "alert":
+        alert(sys.argv[2] if len(sys.argv) > 2 else "")
     else:
         error(sys.argv[2] if len(sys.argv) > 2 else "unknown error")

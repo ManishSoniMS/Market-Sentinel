@@ -22,9 +22,9 @@ import sys
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 
 # Factor proxies: liquid, free, and each maps to a story you can act on.
@@ -56,13 +56,15 @@ def yahoo_sym(t: str) -> str:
         "BTC", "ETH", "SOL", "XRP", "BNB", "ADA"} else t
 
 
-def fetch(symbols: list, period: str = "1y") -> pd.DataFrame:
-    data = yf.download(symbols, period=period, interval="1d",
-                       group_by="ticker", progress=False, auto_adjust=True)
+def fetch(symbols: list, days: int = 365) -> pd.DataFrame:
+    """A year of closes, from the shared price store (task 12)."""
+    import prices
+    start = (dt.date.today() - dt.timedelta(days=days)).isoformat()
+    data = prices.frames(symbols, start=start)
     closes = {}
     for s in symbols:
         try:
-            c = (data[s]["Close"] if len(symbols) > 1 else data["Close"])
+            c = data[s]["Close"]
             c = c.dropna()
             if len(c) > 30:
                 closes[s] = c

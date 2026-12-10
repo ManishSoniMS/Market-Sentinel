@@ -27,6 +27,8 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 OUT = os.path.join(ROOT, "out")
 HOURS = 18
 PRUNE_DAYS = 3
@@ -44,9 +46,7 @@ def filename(ticker: str) -> str:
 
 def _cfg() -> dict:
     try:
-        import yaml
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            return yaml.safe_load(f) or {}
+        return load_config()
     except Exception:  # noqa: BLE001
         return {}
 

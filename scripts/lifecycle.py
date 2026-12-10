@@ -30,11 +30,14 @@ import math
 import os
 import statistics
 import sys
+import time
 import warnings
 
 warnings.filterwarnings("ignore")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 OUT = os.path.join(ROOT, "out")
 os.makedirs(OUT, exist_ok=True)
 
@@ -45,9 +48,7 @@ CACHE_HOURS = 20          # fundamentals move on quarters, not minutes
 # --------------------------------------------------------------- helpers
 def _cfg_all() -> dict:
     try:
-        import yaml
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            return yaml.safe_load(f) or {}
+        return load_config()
     except Exception:  # noqa: BLE001
         return {}
 
@@ -524,6 +525,80 @@ def dossier(ticker: str) -> dict:
     return d
 
 
+# --------------------------------------------------- parallel fetching
+# Each dossier costs about five Yahoo requests (info, 10y history, three
+# statements), and they used to run one company at a time: the Sunday
+# whole-universe build took most of an hour on the phone. A small pool with
+# a polite pause per worker cuts that; a 429 or a block drops back to ONE
+# worker after a pause, because being banned for the day is far worse than
+# being slow. Results are assembled in input order, so the output files are
+# identical to a sequential build.
+RATE_LIMIT_HINTS = ("429", "too many requests", "rate limit", "ratelimit",
+                    "yfratelimit", "blocked")
+
+
+def _is_rate_limit(e: Exception) -> bool:
+    txt = f"{type(e).__name__} {e}".lower()
+    return any(h in txt for h in RATE_LIMIT_HINTS)
+
+
+def fetch_dossiers(tickers: list, fetcher=None, workers: int | None = None,
+                   pause: float | None = None, backoff_s: float = 30.0,
+                   sleep=time.sleep) -> tuple:
+    """({ticker: dossier}, ["TICKER: ErrorName", ...]) in input order.
+    `fetcher` is injectable so a test can compare parallel and sequential
+    builds on fixtures."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    fetcher = fetcher or dossier
+    lc = _cfg_all().get("lifecycle") or {}
+    workers = max(1, int(lc.get("workers", 4) if workers is None else workers))
+    if pause is None:
+        # politeness is for Yahoo: a fixture fetcher (tests) needs no pause
+        pause = (float(lc.get("request_pause_s", 0.3))
+                 if fetcher is _NETWORK_DOSSIER else 0.0)
+    limited = threading.Event()
+
+    def one(tk):
+        if limited.is_set():
+            return tk, None, "deferred"
+        try:
+            return tk, fetcher(tk), None
+        except Exception as e:  # noqa: BLE001  one bad ticker never kills it
+            if _is_rate_limit(e):
+                limited.set()
+                return tk, None, "deferred"
+            return tk, None, type(e).__name__
+        finally:
+            if pause:
+                sleep(pause)
+
+    if workers == 1:
+        res = [one(tk) for tk in tickers]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            res = list(ex.map(one, tickers))
+    got = {tk: d for tk, d, err in res if err is None}
+    errs = {tk: err for tk, d, err in res if err not in (None, "deferred")}
+    deferred = [tk for tk, d, err in res if err == "deferred"]
+    if deferred:
+        print(f"[lifecycle] Yahoo rate-limited us: pausing {backoff_s:.0f}s, "
+              f"then {len(deferred)} name(s) one at a time")
+        sleep(backoff_s)
+        for tk in deferred:
+            try:
+                got[tk] = fetcher(tk)
+            except Exception as e:  # noqa: BLE001
+                errs[tk] = type(e).__name__
+            if pause:
+                sleep(pause * 2)
+    return ({tk: got[tk] for tk in tickers if tk in got},
+            [f"{tk}: {errs[tk]}" for tk in tickers if tk in errs])
+
+
+_NETWORK_DOSSIER = dossier          # the real fetcher, before any test mock
+
+
 def _load(path):
     try:
         with open(os.path.join(OUT, path)) as f:
@@ -675,22 +750,25 @@ def build(limit: int = 60) -> dict:
     assets, fresh, cached, failed = {}, 0, 0, []
     stale = fresh_reporters()
     stamps = {}
+    use_cache = set()
     for tk in tickers:
         age_h = ((now - built_at[tk]).total_seconds() / 3600
                  if tk in built_at else 1e9)
         if (tk in cache and tk not in stale
                 and age_h < cache_ttl_hours(tk, musts, cand_days)):
+            use_cache.add(tk)
+    # the names that need a fetch go through the pool; assets are then laid
+    # out in the original order, cached or fresh
+    got, failed = fetch_dossiers([tk for tk in tickers if tk not in use_cache])
+    for tk in tickers:
+        if tk in use_cache:
             assets[tk] = cache[tk]
             stamps[tk] = built_at[tk]
             cached += 1
-            continue
-        try:
-            assets[tk] = dossier(tk)
+        elif tk in got:
+            assets[tk] = got[tk]
             stamps[tk] = now
             fresh += 1
-        except Exception as e:                      # one bad ticker never
-            failed.append(f"{tk}: {type(e).__name__}")   # kills the run
-            continue
 
     # sector PE medians across whatever we could price — context the analyst
     # would otherwise have to guess at
@@ -778,10 +856,8 @@ UNIVERSE_CACHE = os.path.join(OUT, "lifecycle_universe.json")
 
 def universe_tickers(csv_path: str | None = None) -> list[str]:
     import csv
-    import yaml
     if csv_path is None:
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            csv_path = yaml.safe_load(f)["universe_india"]
+        csv_path = load_config()["universe_india"]
     with open(os.path.join(ROOT, csv_path)) as f:
         return [r["ticker"] for r in csv.DictReader(f) if r.get("ticker")]
 
@@ -794,16 +870,15 @@ def universe(limit: int | None = None) -> dict:
     (7). Daily runs never call this; they refresh only holdings, the
     shortlist and fresh reporters through build(). Resumable: entries still
     inside the cache window are skipped, and progress is saved as it goes."""
-    import yaml
-    with open(os.path.join(ROOT, "config.yaml")) as f:
-        vcfg = (yaml.safe_load(f).get("value") or {})
+    vcfg = load_config().get("value") or {}
     ttl_h = 24 * float(vcfg.get("universe_cache_days", 7))
     store = _load("lifecycle_universe.json") or {}
     now = dt.datetime.now()
     tickers = universe_tickers()[:limit] if limit else universe_tickers()
     built = skipped = 0
     failed = []
-    for n, tk in enumerate(tickers, 1):
+    todo = []
+    for tk in tickers:
         old = store.get(tk)
         if old and old.get("_built"):
             try:
@@ -814,18 +889,22 @@ def universe(limit: int | None = None) -> dict:
                     continue
             except ValueError:
                 pass
-        try:
-            d = dossier(tk)
-            d["_built"] = now.isoformat(timespec="seconds")
-            store[tk] = d
-            built += 1
-        except Exception as e:                       # one bad ticker never
-            failed.append(f"{tk}: {type(e).__name__}")   # stops the sweep
-        if n % 25 == 0:
-            with open(UNIVERSE_CACHE, "w") as f:
-                json.dump(store, f, default=str)
-            print(f"[lifecycle] universe {n}/{len(tickers)} "
-                  f"({built} built, {skipped} cached, {len(failed)} failed)")
+        todo.append(tk)
+    # batches of 25 through the pool, saved after each: still resumable
+    for i in range(0, len(todo), 25):
+        part = todo[i:i + 25]
+        got, bad = fetch_dossiers(part)
+        for tk in part:
+            if tk in got:
+                d = got[tk]
+                d["_built"] = now.isoformat(timespec="seconds")
+                store[tk] = d
+                built += 1
+        failed += bad
+        with open(UNIVERSE_CACHE, "w") as f:
+            json.dump(store, f, default=str)
+        print(f"[lifecycle] universe {skipped + i + len(part)}/{len(tickers)} "
+              f"({built} built, {skipped} cached, {len(failed)} failed)")
     with open(UNIVERSE_CACHE, "w") as f:
         json.dump(store, f, default=str)
     print(f"[lifecycle] universe done: {built} built, {skipped} cached, "

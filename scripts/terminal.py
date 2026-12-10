@@ -36,6 +36,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pricecache  # noqa: E402
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
 LIMIT = 3800                      # Telegram's cap is 4096; leave headroom
 NET_TIMEOUT = 10
@@ -49,8 +50,7 @@ def cfg() -> dict:
     d = {"ask_enabled": False, "ask_model": "haiku", "ask_daily_limit": 5,
          "listen_hours": "07:00-23:30"}
     try:
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            d.update((yaml.safe_load(f) or {}).get("terminal") or {})
+        d.update(load_config().get("terminal") or {})
     except Exception:  # noqa: BLE001
         pass
     return d
@@ -58,8 +58,7 @@ def cfg() -> dict:
 
 def _full_cfg() -> dict:
     try:
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            return yaml.safe_load(f) or {}
+        return load_config()
     except Exception:  # noqa: BLE001
         return {}
 

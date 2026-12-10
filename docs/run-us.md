@@ -112,6 +112,10 @@ bash scripts/run_us.sh --force
 
 ### What you should see
 
+**0. The self-update** — identical to the India run: verified code is pulled
+on the `writer` before anything else, including the slot gate (so both cron
+slots update; the second finds nothing new).
+
 **1. The slot gate**
 
 ```

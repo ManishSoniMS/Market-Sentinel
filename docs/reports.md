@@ -577,6 +577,30 @@ the briefing to report a side issue is a worse failure than the side issue.
 But a warning that only lands in a log file is a warning nobody reads, so
 they travel to your phone with the actual fix.
 
+The same block carries the self-update's warnings and the backup check
+(India, US and weekly reports; the backup line is in the daily report only):
+
+```
+🔄 Updated to 1a2b3c4 "Fix the fee cap"
+🔧 SYSTEM HEALTH — needs your attention
+• Your holdings are not backed up: set STATE_PASSPHRASE in .env and run:
+  echo writer > data/device_role
+• ⚠️ New code failed its self-tests — running the previous version 9f8e7d6.
+  Failing tests: plan_fee_lines_sum_to_total
+• Self-update skipped: code was edited on this device and is not committed
+  (scripts/costs.py). Commit it from the Mac instead; nothing was stashed or
+  discarded.
+```
+
+- **🔄 Updated to** appears only on a run whose code changed; it names the
+  commit pulled from GitHub.
+- **Not backed up** stays until both `data/device_role` (writer) and
+  `STATE_PASSPHRASE` exist. A `reader` device never shows it.
+- **New code failed its self-tests** also arrives at once as its own
+  message. The line repeats on each report (`New code … failed its
+  self-tests; still running …`) until a fixed push arrives. See
+  [Operations → Self-update](operations.md#self-update).
+
 Critical failures behave in the opposite way: nothing is published at all,
 because the arithmetic is wrong and a plausible report would be worse than
 silence.

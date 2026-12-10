@@ -237,6 +237,8 @@ Three processes, no server, no database server, no web framework.
                               ▼
 ┌─ Ubuntu (proot container) ─────────────────────────────────────┐
 │                                                                │
+│  self_update.sh ──────── pull verified code from GitHub, or    │
+│         │                keep the last good (writer only)      │
 │  tests/run_tests.py ──── fail closed on critical failures      │
 │         │                                                      │
 │  screener.py ─────────▶ out/market_context.json                │
@@ -320,6 +322,9 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 | `ipo_doc.py`          | Downloads each live issue's RHP, locates its standard sections, checks every analyst fact against the page it cites, converts units to ₹ crore, computes P/E and pre-IPO markup, and caps an unverified `APPLY` at `NEUTRAL`.                                                                           |
 | `market_calendar.py`  | NSE/NYSE open/closed, the US session in IST, and the DST-aware slot gate. NYSE holidays are **computed from rules**, not read from a list.                                                                                                                                                               |
 | `send_telegram.py`    | Renders each report type; chunks on line boundaries so HTML tags never split; non-zero exit on delivery failure.                                                                                                                                                                                         |
+| `self_update.py`      | First step of every run on the writer: run lock, clean-tree and branch checks, fetch, fast-forward or a rebase of the phone's state-only commits, `pip install` on a changed `requirements.txt`, the critical self-tests on the new code, rollback to the last good commit with a Telegram alert. |
+| `config_loader.py`    | The one config reader: `config.yaml` with the gitignored `config.local.yaml` (your capital, slab, broker) deep-merged over it. |
+| `prices.py`           | `data/prices.db`, the one price store. The screener backfills a year once and then fetches only new days; every other script reads through `frames()` / `last_close()`, batched, and a name refreshed within `fresh_minutes` costs no request. |
 | `state.py`, `sync.sh` | Text dumps of the databases, AES-256 encryption of the holdings dump, push/pull against a private git repo.                                                                                                                                                                                              |
 | `doctor.sh`           | Environment, packages, network, secrets, delivery, data, self-test, git and scheduler checks, each with its exact fix.                                                                                                                                                                                   |
 
@@ -499,7 +504,8 @@ of damage; each produced plausible, wrong output.
 So robustness here means making wrong answers loud:
 
 - **The self-test suite** runs before anything expensive, in both run scripts and in
-  the doctor. No network, no dependencies, and they never touch real data.
+  the doctor. Its critical tier also gates every code update the phone pulls:
+  new code that fails it is rolled back before the run uses it. No network, no dependencies, and they never touch real data.
 - **Two severity tiers.** *Critical* failures (wrong arithmetic, broken
   delivery) stop the run and publish nothing. *Advisory* failures (setup,
   hygiene) never block a report — they ride along into the Telegram message

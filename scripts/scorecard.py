@@ -5,20 +5,22 @@ index benchmarks — never in rupees (your real position sizes are yours).
 
 Writes out/scorecard.json consumed by send_telegram.py.
 """
+from __future__ import annotations
+
 import datetime as dt
 import json
 import os
+import sys
 import sqlite3
 
-import yaml
-import yfinance as yf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 DB = os.path.join(ROOT, "data", "calls.db")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+CFG = load_config()
 
 
 def check_invariants(previous: dict, current: dict) -> list[str]:
@@ -121,11 +123,15 @@ def _value_book() -> list:
         return []
 
 
-def bench_perf(symbol: str, since: str) -> dict:
-    hist = yf.download(symbol, start=since, interval="1d",
-                       progress=False, auto_adjust=True)
-    if hasattr(hist.columns, "levels"):
-        hist.columns = hist.columns.get_level_values(0)
+def bench_perf(symbol: str, since: str, frames: dict | None = None) -> dict:
+    """Week and since-inception return. `frames` is the batched read main()
+    makes for every benchmark at once (the shared price store, task 12)."""
+    if frames is None:
+        import prices
+        frames = prices.frames([symbol], start=since)
+    hist = frames.get(symbol)
+    if hist is None:
+        return {"week_pct": None, "inception_pct": None}
     c = hist["Close"].dropna()
     if len(c) < 2:
         return {"week_pct": None, "inception_pct": None}
@@ -272,9 +278,15 @@ def main() -> None:
                  "pub_date": w["pub_date"]}
 
     benchmarks = []
+    try:
+        import prices
+        bench_frames = prices.frames([b["symbol"] for b in CFG["benchmarks"]],
+                                     start=inception)
+    except Exception:  # noqa: BLE001
+        bench_frames = {}
     for b in CFG["benchmarks"]:
         try:
-            p = bench_perf(b["symbol"], inception)
+            p = bench_perf(b["symbol"], inception, bench_frames)
         except Exception:  # noqa: BLE001
             p = {"week_pct": None, "inception_pct": None}
         benchmarks.append({"name": b["name"],

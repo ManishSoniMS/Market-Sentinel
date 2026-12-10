@@ -28,13 +28,13 @@ import sys
 import time
 
 import requests
-import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+CFG = load_config()
 C = CFG["costs"]
 ICFG = CFG.get("intl", {})
 
@@ -262,24 +262,20 @@ def check_premiums() -> list:
         return []
     navs, nav_status = fetch_amfi_navs()
     results = []
+    # one batched read through the shared price store (task 12), not one
+    # download per ETF
     try:
-        import yfinance as yf
-    except ImportError:
-        print("[intl] yfinance missing; cannot price ETFs")
-        return []
+        import prices
+        last = prices.last_close([w.get("ticker") for w in watch])
+    except Exception as e:  # noqa: BLE001
+        print(f"[intl] cannot price ETFs: {e}")
+        last = {}
 
     for item in watch:
         ticker, nav_key = item.get("ticker"), item.get("nav_name", "").lower()
         row = {"ticker": ticker, "name": item.get("name", ticker)}
-        try:
-            h = yf.download(ticker, period="5d", interval="1d",
-                            progress=False, auto_adjust=True)
-            if hasattr(h.columns, "levels"):
-                h.columns = h.columns.get_level_values(0)
-            c = h["Close"].dropna()
-            row["market_price"] = round(float(c.iloc[-1]), 2) if len(c) else None
-        except Exception:  # noqa: BLE001
-            row["market_price"] = None
+        px = last.get(ticker)
+        row["market_price"] = round(px, 2) if px is not None else None
 
         nav, near = (match_nav(nav_key, navs) if nav_key else (None, []))
         row["nav"] = round(nav, 2) if nav else None

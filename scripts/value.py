@@ -29,13 +29,13 @@ import os
 import statistics
 import sys
 
-import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
-with open(os.path.join(ROOT, "config.yaml")) as _f:
-    CFG = yaml.safe_load(_f)
+CFG = load_config()
 VCFG = CFG.get("value", {})
 
 # Ordered: the first failing rule is the one named. Test 8 pins every one.

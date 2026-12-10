@@ -24,6 +24,20 @@ bash scripts/run_daily.sh --force
 
 ### What you should see, in order
 
+**0. The self-update**
+
+```
+[self-update] 🔄 Updated to 1a2b3c4 "Fix the fee cap"
+[self-update] code up to date at 1a2b3c4
+[self-update] update skipped: device role is 'reader' (code is written here, not pulled)
+```
+
+The first step of every run, before the calendar and the self-test. On the
+`writer` phone it pulls verified code from GitHub or keeps the last good
+code; anywhere else it says why it skipped. When the code changed, the run
+restarts itself on the new code. See
+[Operations → Self-update](operations.md#self-update).
+
 **1. The calendar check**
 
 ```
@@ -33,7 +47,7 @@ bash scripts/run_daily.sh --force
 Without `--force`, a weekend or NSE holiday exits cleanly here with
 `NSE closed today — skipping run.` That is success, not failure.
 
-**2. The self-test (~2 seconds)**
+**2. The self-test (a few seconds)**
 
 ```
 N/N passed
@@ -128,8 +142,9 @@ Everything in the pipeline except the US-specific prompt. Specifically:
 
 | Stage               | Script                                  | Output                                          |
 |---------------------|-----------------------------------------|-------------------------------------------------|
-| Calendar gate       | `market_calendar.py gate`               | exits 3 if NSE is closed                        |
+| Self-update         | `self_update.sh` (via `lib_update.sh`)  | pulls verified code or keeps the last good; `out/self_update.json` |
 | Self-test           | `tests/run_tests.py`                    | blocks on critical failure                      |
+| Calendar gate       | `market_calendar.py gate`               | exits 3 if NSE is closed                        |
 | Command intake      | `portfolio.py poll`                     | reads your `/buy`, `/sell`, `/wallet` messages  |
 | Holdings export     | `portfolio.py export`                   | `out/portfolio.json`                            |
 | Risk X-ray          | `risk.py analyse`                       | `out/risk.json`                                 |
@@ -206,8 +221,9 @@ Without `--force`, the run checks the NSE calendar and exits cleanly on
 weekends and holidays. No message is sent, which is correct — a trade
 recommendation on a closed market is noise.
 
-Holiday list: `data/nse_holidays.csv`, one `YYYY-MM-DD` per line. **Verify it
-each January** against the official NSE circular — Indian holidays follow no
+Holiday list: `calendar/nse_holidays.csv` (tracked, so a fresh clone has it),
+one `YYYY-MM-DD` per line; `data/nse_holidays.csv`, if present, adds
+device-local dates. **Verify it each January** against the official NSE circular — Indian holidays follow no
 derivable rule, so this file genuinely has to be maintained. The self-test
 warns (advisory) if the list looks too short.
 

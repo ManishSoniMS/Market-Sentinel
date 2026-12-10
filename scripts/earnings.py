@@ -30,6 +30,8 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 OUT = os.path.join(ROOT, "out")
 
 HEADERS = {
@@ -50,9 +52,7 @@ DEFAULTS = {
 
 def cfg() -> dict:
     try:
-        import yaml
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            c = (yaml.safe_load(f) or {}).get("earnings") or {}
+        c = load_config().get("earnings") or {}
     except Exception:  # noqa: BLE001
         c = {}
     return {**DEFAULTS, **c}
@@ -69,7 +69,7 @@ def _script(name: str):
 # ============================================================== calendars
 def is_trading_day(day: dt.date, market: str, holidays=None) -> bool:
     """`holidays` (a set of ISO dates) overrides the real calendar so tests
-    can pin one; otherwise NSE uses data/nse_holidays.csv and NYSE the
+    can pin one; otherwise NSE uses calendar/nse_holidays.csv and NYSE the
     rule-computed holiday set."""
     if day.weekday() >= 5:
         return False
@@ -439,28 +439,22 @@ def _universe(name: str) -> dict:
         return {}
 
 
-def _download(tickers: list, period: str = "6mo") -> dict:
-    """{ticker: DataFrame}, chunked. A failing chunk loses its names only."""
-    import yfinance as yf
+def _download(tickers: list, days: int = 183) -> dict:
+    """{ticker: DataFrame} of the last ~6 months, from the shared price
+    store (task 12). The screener stored these same names minutes earlier,
+    so this is normally no network at all; it used to re-download six months
+    of the whole universe and cost about 30 s of every morning run."""
+    import prices as _prices
+    start = (dt.date.today() - dt.timedelta(days=days)).isoformat()
+    try:
+        got = _prices.frames(tickers, start=start)
+    except Exception:  # noqa: BLE001
+        return {}
     out = {}
-    for i in range(0, len(tickers), 50):
-        chunk = tickers[i:i + 50]
-        try:
-            df = yf.download(chunk, period=period, interval="1d",
-                             group_by="ticker", progress=False,
-                             auto_adjust=True, threads=True)
-        except Exception:  # noqa: BLE001
-            continue
-        for t in chunk:
-            try:
-                d = df[t] if len(chunk) > 1 else df
-                if hasattr(d.columns, "levels"):
-                    d.columns = d.columns.get_level_values(-1)
-                d = d.dropna(subset=["Close"])
-                if len(d) > 30:
-                    out[t] = d
-            except Exception:  # noqa: BLE001
-                continue
+    for t, d in got.items():
+        d = d.dropna(subset=["Close"])
+        if len(d) > 30:
+            out[t] = d
     return out
 
 

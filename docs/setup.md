@@ -122,6 +122,17 @@ echo 'source ~/market-sentinel/.venv/bin/activate' >> ~/.bashrc
 The run scripts activate the venv themselves, because cron does not read
 `.bashrc`. This line is only for when *you* open a shell.
 
+**Your personal values** (capital, tax slab, broker fees) go in a file that
+never leaves the device, not in the tracked `config.yaml`:
+
+```bash
+cp config.local.example.yaml config.local.yaml
+nano config.local.yaml        # capital.investable_inr, your slab, your broker
+```
+
+It is gitignored and deep-merged over `config.yaml` by every script. Why, and
+which keys belong there: [Operations → Personal values](operations.md#personal-values-configlocalyaml).
+
 **If `pip install` fails on lxml:**
 
 ```bash
@@ -335,6 +346,15 @@ your track record and your hand-typed ledger. If it dies, both are gone.
    echo writer > data/device_role    # the phone: production, may push
    # echo reader > data/device_role  # a laptop: restore-only, never pushes
    ```
+
+   The role also switches on **self-update**: from now on every run on the
+   `writer` first pulls the latest code from `origin/main`, verifies it with
+   the critical self-tests and rolls back if they fail
+   ([Operations → Self-update](operations.md#self-update)). Until both the
+   role and `STATE_PASSPHRASE` are set, the daily report carries a 🔧 SYSTEM
+   HEALTH line saying your holdings are not backed up. The phone needs
+   read access to the repo without a password prompt (an SSH deploy key, or
+   the key you already use for `sync.sh push`).
 
 5. First push:
 
