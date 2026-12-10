@@ -234,11 +234,53 @@ def fundamentals_past(tk) -> dict:
 
 
 # --------------------------------------------------------------- PRESENT
-def valuation_present(tk, info: dict, past: dict, close) -> dict:
+def statement_fx(info: dict) -> tuple:
+    """(statement currency, quote currency) when they differ, else (None,
+    None). Yahoo files some companies' statements in another currency than
+    the share price: Infosys (INFY.NS) reports in USD and trades in INR."""
+    fin = str(info.get("financialCurrency") or "").upper()
+    cur = str(info.get("currency") or "").upper()
+    if fin and cur and fin != cur:
+        return fin, cur
+    return None, None
+
+
+def fx_history(frm: str, to: str):
+    """Daily close of `to` per one `frm` (Yahoo "USDINR=X"), ten years, or
+    None, through the shared price store. Only fetched for a company whose
+    statements and price differ."""
+    try:
+        import prices
+        sym = f"{frm}{to}=X"
+        start = (dt.date.today() - dt.timedelta(days=3660)).isoformat()
+        df = prices.frames([sym], start=start).get(sym)
+        c = df["Close"].dropna() if df is not None else None
+        return c if c is not None and len(c) else None
+    except Exception:
+        return None
+
+
+def fx_at(fx, date: str) -> float | None:
+    """The rate on or just before `date` (ISO), or None."""
+    try:
+        s = fx[:date]
+        return float(s.iloc[-1]) if len(s) else None
+    except Exception:
+        return None
+
+
+def valuation_present(tk, info: dict, past: dict, close, fx=None) -> dict:
     """Where valuation sits versus the asset's OWN history, not just the sector.
 
     'PE 28' means nothing on its own. 'PE 28 against its own 5-year median of
     17' is a decision.
+
+    `fx` is the statement-to-quote exchange-rate series, needed when the two
+    currencies differ (statement_fx). Without it the historic EPS was in
+    dollars and the price in rupees: INFY's own median P/E came out at 1714.5
+    against a real ~20, it read as "cheap vs own history", and the value
+    screen published a 5,292% upside. A mismatch with no rate now leaves the
+    own-history P/E unknown, never guessed.
     """
     out = {"pe": _r(info.get("trailingPE")),
            "eps_ttm": _r(info.get("trailingEps")),
@@ -261,6 +303,12 @@ def valuation_present(tk, info: dict, past: dict, close) -> dict:
     # PE against its own history, built from annual EPS and the price on the
     # day each fiscal year closed. Share count drift makes this approximate,
     # so it is labelled as such and only used as a band, never as a target.
+    fin, cur = statement_fx(info)
+    if fin and fx is None:
+        out["pe_history_note"] = (
+            f"statements in {fin}, price in {cur}, and no exchange-rate "
+            "history: own-history P/E not computed")
+        return _finish_valuation(out, past)
     try:
         shares = _num(info.get("sharesOutstanding"))
         pes = []
@@ -268,7 +316,12 @@ def valuation_present(tk, info: dict, past: dict, close) -> dict:
             for y, ni in zip(past["years"], past["net_income"]):
                 if not ni or ni <= 0:
                     continue
-                eps = ni / shares
+                rate = 1.0
+                if fin:
+                    rate = fx_at(fx, y)
+                    if not rate:
+                        continue          # no rate that year: skip, not guess
+                eps = ni * rate / shares
                 stamp = close[:y]
                 if len(stamp) == 0:
                     continue
@@ -279,7 +332,10 @@ def valuation_present(tk, info: dict, past: dict, close) -> dict:
             med = statistics.median(pes)
             out["pe_own_median_5y"] = round(med, 1)
             out["pe_history_note"] = ("approximate: current share count "
-                                      "applied to historic earnings")
+                                      "applied to historic earnings"
+                                      + (f"; {fin} earnings converted to "
+                                         f"{cur} at each year-end rate"
+                                         if fin else ""))
             now = out["pe"]
             if now and med > 0:
                 ratio = now / med
@@ -290,7 +346,10 @@ def valuation_present(tk, info: dict, past: dict, close) -> dict:
                     "in line with own history")
     except Exception:
         pass
+    return _finish_valuation(out, past)
 
+
+def _finish_valuation(out: dict, past: dict) -> dict:
     g = past.get("profit_cagr_pct") or past.get("revenue_cagr_pct")
     if out["pe"] and g and g > 0:
         out["peg"] = round(out["pe"] / g, 2)
@@ -491,8 +550,14 @@ def dossier(ticker: str) -> dict:
         close = None
 
     past_f = fundamentals_past(tk)
+    fin, cur = statement_fx(info)
+    # revenue and profit figures stay in the statement currency: say which
+    past_f["statement_currency"] = (
+        str(info.get("financialCurrency") or info.get("currency") or "")
+        .upper() or None)
     dd = drawdown_profile(close)
-    val = valuation_present(tk, info, past_f, close)
+    val = valuation_present(tk, info, past_f, close,
+                            fx_history(fin, cur) if fin else None)
     bs = balance_sheet_present(tk, info)
     fut = future_inputs(tk, info)
 
@@ -739,6 +804,20 @@ def _load_cache() -> tuple:
     return out, built
 
 
+def _with_official_safe(assets: dict) -> dict:
+    """with_official, or the plain dossiers when official data is absent or
+    broken: a missing exchange file degrades one block, never the build."""
+    try:
+        import official
+        doc = official.load()
+        if not (doc.get("results") or doc.get("shareholding")):
+            return assets
+        return with_official(assets, doc, _cfg_all())
+    except Exception as e:  # noqa: BLE001
+        print(f"[lifecycle] official data not attached: {e}")
+        return assets
+
+
 def build(limit: int = 60) -> dict:
     tickers = select(limit)
     cache, built_at = _load_cache()
@@ -819,7 +898,7 @@ def build(limit: int = 60) -> dict:
         "uncovered_holdings": uncovered,
         "fresh": fresh, "from_cache": cached, "failed": failed,
         "sector_pe_median": sector_pe,
-        "assets": assets,
+        "assets": _with_official_safe(assets),
         "how_to_read": (
             "PAST = what the business and the price actually did. "
             "PRESENT = valuation vs its own history and the sector, plus "
@@ -848,6 +927,56 @@ def build(limit: int = 60) -> dict:
     if failed:
         print(f"[lifecycle] failed: {', '.join(failed[:6])}")
     return doc
+
+
+def yahoo_quarter(ticker: str, tk=None) -> dict | None:
+    """Yahoo's newest quarter, in rupees, for the cross-check against the
+    exchange filing: {period_end, revenue, op_profit, pat}. Called only for
+    a ticker that HAS a filed quarter, so it costs nothing on most days."""
+    try:
+        if tk is None:
+            import yfinance as yf
+            tk = yf.Ticker(ticker)
+        # the filed figures are in rupees; a company whose Yahoo statements
+        # are in dollars (Infosys) is converted at the quarter-end rate, or
+        # not compared at all
+        info = tk.info or {}
+        fin = str(info.get("financialCurrency") or "INR").upper()
+        q = tk.quarterly_income_stmt
+        if q is None or getattr(q, "empty", True):
+            return None
+        col = sorted(q.columns)[-1]
+
+        rate = 1.0
+        if fin != "INR":
+            rate = fx_at(fx_history(fin, "INR"), str(col)[:10])
+            if not rate:
+                return None
+
+        def val(*names):
+            r = _row(q, *names)
+            v = _num(r.get(col)) if r is not None else None
+            return v * rate if v is not None else None
+        return {"period_end": str(col)[:10],
+                "revenue": val("Total Revenue", "Operating Revenue"),
+                "op_profit": val("Operating Income", "EBIT"),
+                "pat": val("Net Income", "Net Income Common Stockholders")}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def with_official(assets: dict, official_doc: dict, cfg: dict,
+                  yahoo_quarter_fn=None) -> dict:
+    """A COPY of the dossiers with filed results, shareholding and their
+    flags attached (official.py). A copy, because the dossiers are also the
+    20-hour cache: attaching in place would add the same flag again every
+    day the cache is reused."""
+    import copy
+    import official
+    out = copy.deepcopy(assets)
+    official.attach_to_dossiers(out, official_doc, cfg,
+                                yahoo_quarter_fn or yahoo_quarter)
+    return out
 
 
 # ------------------------------------------------- whole-universe dossiers

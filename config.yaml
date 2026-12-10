@@ -29,7 +29,10 @@ max_hold_days:
 
 # Ruleset epoch. Bump this whenever rules change materially — the scorecard
 # then reports THIS epoch separately, while all-time history is preserved.
-ruleset_version: "v2.7"   # v2.7: ticket size follows real capital, so the
+ruleset_version: "v2.8"   # v2.8: value screen: statement-currency fix for
+                          #   own-history P/E (INFY) and the own_pe_implausible
+                          #   rule (selection changed).
+                          # v2.7: ticket size follows real capital, so the
                           #   net-profit gate sees realistic costs (selection
                           #   changed). v2.6 calls stay visible in the scorecard.
                           # v2.6: patient-entry gate
@@ -114,6 +117,7 @@ value:
   max_peg: 1.2
   min_below_52w_high_pct: 15    # needs this OR PEG < max_peg
   min_upside_pct: 20            # after-tax upside to the fair-value midpoint
+  max_own_median_pe: 200        # own 5-year median P/E above this is bad data: no fair value
   max_value_ideas: 2            # per run
   tranches: [0.4, 0.3, 0.3]     # staged buying
   tranche_drops_pct: [0, 5, 10] # price level of each tranche below publication
@@ -326,15 +330,178 @@ benchmarks:
   - {symbol: "GC=F",    name: "Gold",     segment: "commodities"}
   - {symbol: "BTC-USD", name: "Bitcoin",  segment: "crypto"}
 
-# RSS news feeds scanned for headlines/rumour context (last 24h)
+# RSS news feeds: Indian market news plus one crypto feed. news.py reads
+# these AND news_feeds_world, then clusters, tags and scores them into
+# out/news.json; the analyst reads the clusters, never the raw feeds. (The
+# Yahoo feed was removed in v3.19: it answers 404. CoinDesk's answers 429 to
+# every request, so Cointelegraph's public feed replaced it.)
 news_feeds:
   - "https://news.google.com/rss/search?q=NSE+OR+Nifty+stocks+when:1d&hl=en-IN&gl=IN&ceid=IN:en"
   - "https://news.google.com/rss/search?q=Indian+stock+market+when:1d&hl=en-IN&gl=IN&ceid=IN:en"
   - "https://www.moneycontrol.com/rss/latestnews.xml"
   - "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"
-  - "https://finance.yahoo.com/news/rssindex"
-  - "https://www.coindesk.com/arc/outboundfeeds/rss/"
+  - "https://cointelegraph.com/rss"   # replaced CoinDesk in v3.19: 429 to every request
   - "https://www.livemint.com/rss/markets"
+
+# World news: the events that reach Indian and US prices through a known
+# channel (rates, oil, tariffs, China, geopolitics, the rupee). Google News
+# search feeds are built as q + when:1d + the edition's parameters. Publisher
+# feeds are public RSS the publisher offers for readers; each was checked to
+# return fresh entries (drop one that stops doing so: news.py logs every feed).
+news_feeds_world:
+  google_news:
+    editions:
+      IN: "hl=en-IN&gl=IN&ceid=IN:en"
+      US: "hl=en-US&gl=US&ceid=US:en"
+    queries:
+      - {q: "Federal Reserve", editions: [US, IN]}
+      - {q: "US tariffs India", editions: [IN, US]}
+      - {q: "China economy", editions: [US]}
+      - {q: "OPEC oil", editions: [US]}
+      - {q: "crude oil prices", editions: [IN]}
+      - {q: "rupee dollar", editions: [IN]}
+      - {q: "foreign investors India", editions: [IN]}
+      - {q: "RBI policy", editions: [IN]}
+      - {q: "ECB", editions: [US]}
+      - {q: "Bank of Japan", editions: [US]}
+      - {q: "Middle East", editions: [US]}
+      - {q: "Russia sanctions oil", editions: [US]}
+      - {q: "US Treasury yields", editions: [US]}
+  publishers:
+    - {url: "https://feeds.bbci.co.uk/news/business/rss.xml", note: "BBC Business, public RSS"}
+    - {url: "https://feeds.bbci.co.uk/news/world/rss.xml", note: "BBC World, public RSS"}
+    - {url: "https://www.cnbc.com/id/100727362/device/rss/rss.html", note: "CNBC World, public RSS"}
+    - {url: "https://www.aljazeera.com/xml/rss/all.xml", note: "Al Jazeera, public RSS"}
+    - {url: "https://feeds.content.dowjones.io/public/rss/mw_topstories", note: "MarketWatch top stories, public RSS"}
+    - {url: "https://rss.nytimes.com/services/xml/rss/nyt/Business.xml", note: "NYT Business, public RSS"}
+    - {url: "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms", note: "ET Economy, public RSS"}
+    - {url: "https://www.livemint.com/rss/economy", note: "Mint Economy, public RSS"}
+    - {url: "https://www.thehindubusinessline.com/economy/feeder/default.rss", note: "BusinessLine Economy, public RSS"}
+    - {url: "https://oilprice.com/rss/main", note: "OilPrice.com, public RSS"}
+
+news:
+  max_age_hours: 36          # entries older than this are dropped
+  per_feed: 20               # entries read per feed
+  workers: 4                 # feeds fetched at once (different publishers)
+  per_host_gap_s: 1.0        # same host: one request at a time, this far apart
+  cluster_similarity: 0.5    # word overlap at which two headlines are one story
+  half_life_hours: 12        # recency weight halves every this many hours
+  channel_weight: 0.5        # score multiplier bonus: touches a mapped channel
+  holding_weight: 1.5        # ... names a holding or an open call
+  candidate_weight: 0.75     # ... names a shortlist or value candidate
+  events_ahead_days: 7       # global events the daily brief shows (weekly: 10)
+news_max_clusters: 25        # clusters written to out/news.json
+
+# Transmission map: keyword groups -> channel -> who feels it. A headline
+# matching any keyword gets the channel and its sectors. Whole words only;
+# a keyword with a capital letter matches that case only ("Fed" is not "fed
+# up", "AI" is not "ai"), an all-lowercase one matches any case. Edit freely;
+# the analyst sees only the tags.
+news_channels:
+  fed_rates:
+    keywords: ["Federal Reserve", "Fed", "FOMC", "Powell", "rate cut", "rate hike", "Treasury yield", "Treasury yields", "bond yields", "US inflation", "CPI", "payrolls", "jobs report"]
+    india_sectors: ["banks", "NBFCs", "real estate", "IT services"]
+    us_sectors: ["financials", "real estate", "technology", "utilities"]
+  dollar:
+    keywords: ["dollar index", "strong dollar", "greenback", "DXY"]
+    india_sectors: ["IT services", "pharma", "metals"]
+    us_sectors: ["multinationals", "materials"]
+  oil:
+    keywords: ["oil", "crude", "Brent", "OPEC", "OPEC+", "petrol", "diesel", "LNG", "refinery", "Strait of Hormuz"]
+    india_sectors: ["oil marketing", "paints", "airlines", "tyres", "chemicals", "upstream oil"]
+    us_sectors: ["energy", "airlines"]
+  tariffs:
+    keywords: ["tariff", "tariffs", "trade deal", "trade war", "trade talks", "export curbs", "H-1B", "duty", "duties"]
+    india_sectors: ["IT services", "pharma", "textiles", "auto parts", "chemicals", "gems and jewellery"]
+    us_sectors: ["industrials", "retail", "autos", "semiconductors"]
+  china:
+    keywords: ["China", "Chinese", "Beijing", "Yuan", "PBOC", "Xi Jinping", "dumping"]
+    india_sectors: ["metals", "chemicals", "solar", "electronics"]
+    us_sectors: ["semiconductors", "materials", "consumer"]
+  geopolitics:
+    keywords: ["war", "missile", "strike", "strikes", "attack", "ceasefire", "sanctions", "Israel", "Iran", "Gaza", "Ukraine", "Russia", "Taiwan", "Pakistan", "Middle East", "Red Sea", "election", "elections"]
+    india_sectors: ["defence", "market-wide", "gold"]
+    us_sectors: ["defense", "energy", "market-wide"]
+  rupee:
+    keywords: ["rupee", "INR", "forex reserves", "foreign investors", "FPI", "FPIs", "FII", "FIIs", "outflows", "inflows"]
+    india_sectors: ["market-wide", "importers", "IT services"]
+    us_sectors: []
+  rbi:
+    keywords: ["RBI", "Reserve Bank of India", "repo rate", "MPC", "Malhotra", "CRR", "liquidity"]
+    india_sectors: ["banks", "NBFCs", "real estate", "autos"]
+    us_sectors: []
+  global_central_banks:
+    keywords: ["ECB", "Lagarde", "Bank of Japan", "BoJ", "Ueda", "yen carry", "Bank of England"]
+    india_sectors: ["market-wide"]
+    us_sectors: ["financials", "market-wide"]
+  ai_tech:
+    keywords: ["AI", "artificial intelligence", "Nvidia", "data centre", "data center", "chips", "semiconductor", "OpenAI", "hyperscaler", "outsourcing"]
+    india_sectors: ["IT services", "electronics"]
+    us_sectors: ["technology", "semiconductors"]
+  india_policy:
+    keywords: ["Budget", "GST", "SEBI", "Modi", "Sitharaman", "PLI scheme", "disinvestment"]
+    india_sectors: ["market-wide"]
+    us_sectors: []
+
+# GDELT document search: news volume and average tone for a few saved
+# geopolitical queries, one request per query per day (mode=tonechart gives
+# both). GDELT asks for at most one request every 5 seconds.
+gdelt:
+  enabled: true
+  url: "https://api.gdeltproject.org/api/v2/doc/doc"
+  queries:
+    - {name: "oil supply risk", query: "(oil OR crude) (attack OR sanctions OR OPEC OR Hormuz)"}
+    - {name: "US trade policy", query: "tariffs (India OR China) sourcelang:english"}
+    - {name: "conflict", query: "(war OR missile OR airstrike) sourcelang:english"}
+    - {name: "India geopolitics", query: "India (Pakistan OR China OR border) sourcelang:english"}
+
+# Market levels that carry world news into prices, read through the price
+# store (data/prices.db). kind: yield also reports the change in basis points.
+world_levels:
+  - {symbol: "^TNX", name: "US 10Y yield", kind: "yield"}
+  - {symbol: "DX-Y.NYB", name: "Dollar index"}
+  - {symbol: "BZ=F", name: "Brent crude"}
+  - {symbol: "GC=F", name: "Gold"}
+  - {symbol: "^INDIAVIX", name: "India VIX"}
+  - {symbol: "^VIX", name: "US VIX"}
+  - {symbol: "INR=X", name: "USD/INR"}
+
+# Official exchange data (scripts/official.py) and the fetch policy that
+# guards it (scripts/fetch.py). A source is fetched ONLY when its domain is
+# on scrape.allowed_domains. robots.txt is checked for every allowed domain
+# and obeyed; one request at a time per domain, min_gap_s apart; everything
+# is cached for the day; a 403 or 429 stops that domain for the day.
+scrape:
+  user_agent: "MarketSentinel/3.19 (personal research; one request at a time)"
+  min_gap_s: 2
+  timeout_s: 30
+  allowed_domains:
+    - {domain: "api.gdeltproject.org", gap_s: 6,
+       why: "public API offered for programmatic queries; asks for one request per 5 s"}
+  # Checked and NOT allowed. Listed so nobody re-adds them without reading why.
+  # Adding one to allowed_domains (here or in config.local.yaml) is the
+  # owner's decision, after reading the site's terms.
+  not_allowed:
+    - {domain: "www.nseindia.com", why: "NSE terms of use (checked Dec 2026) prohibit systematic or automated data collection, including scraping and data extraction"}
+    - {domain: "www.nseindia.in", why: "NSE redirects www.nseindia.com here; same terms"}
+    - {domain: "nsearchives.nseindia.com", why: "NSE archive files are published for download, but NSE's terms prohibit automated collection in relation to its website; owner to decide"}
+    - {domain: "api.bseindia.com", why: "answers scripts with 403 Access Denied (an anti-bot wall)"}
+    - {domain: "www.fpi.nsdl.co.in", why: "daily FPI flows (SEBI-mandated public disclosure), but its terms limit use to the named user and say nothing on automated access, and robots.txt redirects to a contact page (the fetch policy fails closed); owner to decide"}
+
+official:
+  flows_history_days: 20          # FII/DII days kept for the trend
+  results_diff_pct: 2.0           # filed vs Yahoo quarter: flag above this
+  close_diff_pct: 0.5             # exchange close vs Yahoo close: flag above this
+  pledge_rise_pp: 1.0             # promoter pledge up this many points QoQ: flag
+  promoter_fall_pp: 1.0           # promoter holding down this many points QoQ: flag
+  sources:                        # current official URLs (they change: check
+                                  # the exchange's own site when one breaks)
+    fii_dii: "https://www.nseindia.com/api/fiidiiTradeReact"
+    bulk_deals: "https://nsearchives.nseindia.com/content/equities/bulk.csv"
+    block_deals: "https://nsearchives.nseindia.com/content/equities/block.csv"
+    bhavcopy: "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
+    results: "https://www.nseindia.com/api/corporates-financial-results?index=equities&period=Quarterly"
+    shareholding: "https://www.nseindia.com/api/corporate-share-holdings-master?index=equities&symbol={symbol}"
 
 # Universe files (built by fetch_universe.py)
 universe_india: "data/universe_india.csv"
@@ -389,6 +556,8 @@ costs:
     - SILVERIETF.NS
     - GOLDIETF.NS
     - TATAGOLD.NS
+    - TATSILV.NS                  # added v3.19.1: was missing, so it was taxed and
+                                  # counted down as Indian equity (365 days)
   tax:                            # on GAINS, incl 4% cess
     stcg_equity_pct: 20.8         # <12m, Sec 111A
     ltcg_equity_pct: 13.0         # >12m, Sec 112A (₹1.25L/yr exempt — bonus)

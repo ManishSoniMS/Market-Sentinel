@@ -195,7 +195,9 @@ before or after the bell.
 **It screens US only.** The evening run passes `--markets us` to the
 screener, so it downloads only US prices (new days only, from
 `data/prices.db`); India's shortlist and regime are carried over from the
-morning and labelled with their date. It then runs `pregate.py us`, builds
+morning and labelled with their date. After the value screen it collects
+the news (`news.py us`, the same world stories, tagged with US sectors), then
+runs `pregate.py us`, builds
 the brief (`brief.py lite us`) and sizes `--max-turns` from logged runs. A
 quiet US evening can be a *lite run*; the message says so. See
 [Operations](operations.md#resource-use).

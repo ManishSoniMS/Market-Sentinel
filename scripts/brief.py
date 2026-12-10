@@ -7,7 +7,8 @@ candidate, the whole lifecycle.json, all of market_context.json) and spend
 turns and tokens reading them. Python assembles out/analyst_brief.json
 instead: regimes, the trimmed candidate list, holdings with a dossier
 summary and flags, open calls, results and value candidates, IPO facts and
-the active lessons. The prompts say: read the brief first, open a full file
+the active lessons, and the world block (levels, FII/DII flows, news
+clusters from news.py, events ahead). The prompts say: read the brief first, open a full file
 only when a field you need is missing. Every original file is still written;
 they are the debugging record.
 
@@ -79,6 +80,38 @@ def _dossier_summary(d: dict | None) -> dict:
         "grade": dur.get("grade"), "flags": d.get("flags") or [],
         "pe": pres.get("pe"), "vs_sector": pres.get("vs_sector"),
         "market_cap": d.get("market_cap")}.items() if v not in (None, [])}
+
+
+def world_block(ctx: dict, news: dict, market: str,
+                max_clusters: int | None = None) -> dict:
+    """The world inputs for the WORLD step: levels and flows from
+    market_context.json, story clusters, GDELT tone and the events ahead
+    from news.json. Each cluster keeps only this run's market's sectors and
+    one link (news.json has up to three), so the brief stays small."""
+    side = "us_sectors" if market == "us" else "india_sectors"
+    clusters = []
+    for c in (news or {}).get("clusters") or []:
+        row = {k: c[k] for k in ("headline", "sources", "channels",
+                                 "holdings", "candidates", "age_h")
+               if c.get(k) not in (None, [])}
+        if c.get(side):
+            row["sectors"] = c[side]
+        if c.get("links"):
+            row["link"] = c["links"][0].get("url")
+        clusters.append(row)
+    if max_clusters:
+        clusters = clusters[:max_clusters]
+    return {
+        "levels": (ctx or {}).get("world") or [],
+        "flows": {k: v for k, v in ((ctx or {}).get("flows") or {}).items()
+                  if k != "history"},
+        "flows_history": ((ctx or {}).get("flows") or {}).get("history")
+        or [],
+        "news_date": (news or {}).get("date"),
+        "news": clusters,
+        "geopolitics": (news or {}).get("geopolitics") or {},
+        "events_ahead": (news or {}).get("events_ahead") or {},
+    }
 
 
 def active_lessons(root: str | None = None) -> list:
@@ -172,6 +205,8 @@ def build(kind: str, out: str | None = None, root: str | None = None,
                  "open_applications": ipo.get("open_applications") or [],
                  "any_actionable": bool(ipo.get("any_actionable"))}
                 if market == "india" else {}),
+        "world": world_block(ctx, _load("news.json", out, {}) or {},
+                             market),
         "capital": _load("capital.json", out, {}),
         "lessons": active_lessons(root),
         "research_notes": notes,

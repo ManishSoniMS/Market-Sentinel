@@ -94,6 +94,12 @@ stage tracker_export python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "
 # 2) quantitative screen + market context (the slow step, ~5–10 min)
 stage screener python3 scripts/screener.py --markets india >>"$LOG" 2>&1 || fail "screener failed"
 
+# 2.1) official exchange data (filed results, shareholding, deals, the daily
+#      price file) through the fetch policy: a source whose domain is not on
+#      scrape.allowed_domains is reported "not allowed" and never fetched.
+stage official python3 scripts/official.py run >>"$LOG" 2>&1 || \
+  echo "[warn] official data step failed" | tee -a "$LOG"
+
 # 2.2) who reported in the last few sessions and how the price reacted. Runs
 #      BEFORE lifecycle so fresh reporters get a rebuilt dossier. Failure
 #      only warns; the scan marks itself blind and the report says so.
@@ -109,6 +115,14 @@ stage lifecycle_build python3 scripts/lifecycle.py build >>"$LOG" 2>&1 || \
 #      fresher ones -> out/value.json. Never blocks the run.
 stage value python3 scripts/value.py >>"$LOG" 2>&1 || \
   echo "[warn] value screen failed — no value candidates today" | tee -a "$LOG"
+
+# 2.65) world + market news: every feed collected, deduplicated into stories,
+#       tagged with the channel each works through and the holdings it names
+#       -> out/news.json (the analyst reads the clusters, never raw feeds).
+#       Runs after value so candidates are tagged too. Failure only warns:
+#       market_context.json then says news_blind and the report says so.
+stage news python3 scripts/news.py india >>"$LOG" 2>&1 || \
+  echo "[warn] news collection failed — news layer is blind today" | tee -a "$LOG"
 
 # 2.7) pre-gate, analyst brief, research-cache housekeeping, lite decision.
 #      Every step is best-effort and fails toward the FULL run: a failed

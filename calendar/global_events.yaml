@@ -1,0 +1,57 @@
+# Global events calendar: central-bank decisions and the big US data days.
+# news.py reads it into out/news.json `events_ahead`; the analyst brief and
+# the Sunday week-ahead use it. Tracked, edited by hand.
+#
+# UPDATE THIS FILE EVERY JANUARY (and when a schedule changes). When today +
+# the look-ahead window passes `covers_through`, news.py marks the calendar
+# stale and the analyst is told so.
+#
+# Dates are DECISION / RELEASE days (the last day of a meeting), compiled in
+# December 2026. Check each against the issuer before relying on it:
+#   FOMC  https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
+#         (2027 calendar as revised Nov 2026: eight meetings, seven
+#         decisions; the October meeting is a strategy review)
+#   ECB   https://www.ecb.europa.eu/press/calendars/mgcgc/html/index.en.html
+#   BoJ   https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm
+#   RBI   https://www.rbi.org.in (the FY2027-28 MPC schedule is usually
+#         published in March: add it then)
+#   BLS   https://www.bls.gov/schedule/2027/home.htm (CPI and the jobs
+#         report; only the dates confirmed so far are listed)
+# channel: the news_channels name the event works through.
+
+covers_through: 2027-04-30
+
+events:
+  - {date: 2026-12-18, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}
+
+  - {date: 2027-01-13, event: "US CPI (December 2026)", region: US, channel: fed_rates}
+  - {date: 2027-01-22, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}
+  - {date: 2027-01-27, event: "FOMC rate decision", region: US, channel: fed_rates}
+  - {date: 2027-02-04, event: "ECB rate decision", region: EU, channel: global_central_banks}
+  - {date: 2027-02-05, event: "RBI MPC policy decision", region: IN, channel: rbi}
+  - {date: 2027-02-05, event: "US jobs report (January)", region: US, channel: fed_rates}
+  - {date: 2027-02-11, event: "US CPI (January)", region: US, channel: fed_rates}
+  - {date: 2027-03-10, event: "US CPI (February)", region: US, channel: fed_rates}
+  - {date: 2027-03-17, event: "FOMC rate decision", region: US, channel: fed_rates}
+  - {date: 2027-03-18, event: "ECB rate decision", region: EU, channel: global_central_banks}
+  - {date: 2027-03-18, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}
+  - {date: 2027-04-02, event: "US jobs report (March)", region: US, channel: fed_rates}
+  - {date: 2027-04-13, event: "US CPI (March)", region: US, channel: fed_rates}
+  - {date: 2027-04-28, event: "FOMC rate decision", region: US, channel: fed_rates}
+  - {date: 2027-04-28, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}
+  - {date: 2027-04-29, event: "ECB rate decision", region: EU, channel: global_central_banks}
+  - {date: 2027-06-09, event: "FOMC rate decision", region: US, channel: fed_rates}
+  - {date: 2027-06-10, event: "ECB rate decision", region: EU, channel: global_central_banks}
+  - {date: 2027-06-11, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}
+  - {date: 2027-07-22, event: "ECB rate decision", region: EU, channel: global_central_banks}
+  - {date: 2027-07-22, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}
+  - {date: 2027-07-28, event: "FOMC rate decision", region: US, channel: fed_rates}
+  - {date: 2027-09-09, event: "ECB rate decision", region: EU, channel: global_central_banks}
+  - {date: 2027-09-15, event: "FOMC rate decision", region: US, channel: fed_rates}
+  - {date: 2027-09-22, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}
+  - {date: 2027-10-27, event: "FOMC meeting (strategy review, no rate decision scheduled)", region: US, channel: fed_rates}
+  - {date: 2027-10-28, event: "ECB rate decision", region: EU, channel: global_central_banks}
+  - {date: 2027-10-29, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}
+  - {date: 2027-11-17, event: "FOMC rate decision", region: US, channel: fed_rates}
+  - {date: 2027-12-16, event: "ECB rate decision", region: EU, channel: global_central_banks}
+  - {date: 2027-12-17, event: "Bank of Japan policy decision", region: JP, channel: global_central_banks}

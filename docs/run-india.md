@@ -84,17 +84,32 @@ prices, before any new ideas are generated:
 **6. The screen (the slow part)**
 
 ```
-[news] "NSE OR Nifty stocks when:1d" - Google N: http 200, 15 entries -> 15 used
-[context] indices=6 crypto=6 headlines=60
+[context] indices=6 world=7 crypto=6 flows=no (not fetched: www.nseindia.com: NSE terms of use ...)
 [context] regimes: india=BEARISH | us=NEUTRAL | crypto=UNKNOWN
 [screen:IN] scanned=444 shortlisted=30
-[screen:US] scanned=460 shortlisted=20
 ```
 
-Two things to check here. **`headlines=0` means the sentiment layer is
-blind** — the report will say so and drop conviction a notch, but it is worth
-investigating. And the per-market regimes are listed separately on purpose:
-India is judged on NIFTY, the US on the S&P 500.
+The per-market regimes are listed separately on purpose: India is judged on
+NIFTY, the US on the S&P 500. `world=7` is the yields, dollar, oil, gold,
+VIX and USD/INR levels; `flows=no` with a reason is expected while no flows
+source is allowed (see [How it works](how-it-works.md#world-news-flows-and-official-data)).
+
+**6b. Official data** — `official.py run` reports each exchange source as
+`ok`, `not allowed` (with the reason from config), `stopped` (403/429) or
+`failed`. As shipped they are all `not allowed`.
+
+**7b. The news** (after the value screen, so candidates are tagged too):
+
+```
+[news] "Federal Reserve when:1d" - Google News: 100 entries -> 20 used
+[news] 537 entries from 30 feeds (1 failed) -> 443 stories, top 25 written
+[news] gdelt: oil supply risk: 412 articles, tone -3.1; ...
+[news] events in the next 7 days: 1
+```
+
+**`0 entries` means the news layer is blind** — the report will say so and
+drop conviction a notch, but it is worth investigating. A `FAILED` feed is
+logged with its error; one failing is normal, many means the network.
 
 Yahoo will complain about a few delisted tickers (`BAGMANE.NS`,
 `DUMMYHEG.NS`). Harmless noise from a stale universe file; see
@@ -153,10 +168,12 @@ Everything in the pipeline except the US-specific prompt. Specifically:
 | IPO offer documents | `ipo.py docs`                           | `out/ipo_docs/<slug>/` (RHP, pages, sections)   |
 | Route costs         | `intl.py analyse`                       | `out/intl.json`                                 |
 | Call evaluation     | `tracker.py evaluate`                   | grades yesterday's calls                        |
-| Quant screen        | `screener.py --markets india`           | `out/shortlist.json`, `out/market_context.json`; prices from `data/prices.db` (US is screened by the evening run) |
+| Quant screen        | `screener.py --markets india`           | `out/shortlist.json`, `out/market_context.json` with world levels and FII/DII flows; prices from `data/prices.db` (US is screened by the evening run) |
+| Official data       | `official.py run`                       | `out/official.json`; only domains on `scrape.allowed_domains` are fetched |
 | Fresh results       | `earnings.py scan`                      | `out/earnings.json`                             |
 | Fundamentals        | `lifecycle.py build`                    | `out/lifecycle.json`                            |
 | Value screen        | `value.py`                              | `out/value.json`                                |
+| News                | `news.py india`                         | `out/news.json` (stories, channels, holdings, GDELT, events ahead); headlines into `out/market_context.json` |
 | Pre-gate            | `pregate.py india`                      | `out/pre_gate.json`: candidates no setup could pass |
 | Brief + lite check  | `brief.py lite india`                   | `out/analyst_brief.json`; on a quiet day `out/lite_run.json` and a 12-turn holdings-only run |
 | Results block       | `earnings.py enrich`                    | the 📊 block and stances in `out/report.json`   |
@@ -244,7 +261,9 @@ run detects it via `data/.last_weekly` and runs the weekly automatically.
 
 The Sunday job also builds dossiers for the **whole India universe**
 (`lifecycle.py universe`, about 440 names, a 7-day cache, resumable if the
-phone stops partway), runs the value screen and `lessons.py check`. Daily runs
+phone stops partway), runs the value screen, collects the news with the
+global events for the next ten days (`news.py weekly`), and runs
+`lessons.py check`. Daily runs
 reuse those dossiers and refresh only holdings, the shortlist and companies
 that just reported, so the morning run stays light.
 
@@ -260,7 +279,8 @@ attribution analysis, and one rotating **deep dive** on a single holding.
 |----------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
 | Stops at the self-test                 | A critical test failed. Run `python3 tests/run_tests.py` and read it. The arithmetic is wrong; do not trust any report until green. |
 | `claude CLI cannot run at all`         | Not logged in on this machine. Run `claude`, choose "Log in with Claude account".                                                   |
-| `headlines=0`                          | RSS feeds blocked or offline. Report will say `news_blind`. Check connectivity; feeds are listed in `config.yaml`.                  |
+| `[news] 0 entries`                     | Feeds blocked or offline. Report will say `news_blind`. Check connectivity; feeds are listed in `config.yaml` (`news_feeds`, `news_feeds_world`). |
+| `STOPPED for today: HTTP 429`          | A data site (GDELT, say) rate-limited us. The fetch policy leaves it alone until tomorrow by design; nothing to fix unless it repeats daily. |
 | `claude analysis failed on all models` | Usage limit, or the model wrote invalid JSON. Check `out/run_<date>.log` for the raw output.                                        |
 | Run says done, no message              | `python3 scripts/send_telegram.py test`, then `resend`. See [Operations](operations.md#the-run-says-done-but-no-message-arrived).   |
 | Works on Mac, fails on phone           | Almost always raw Termux instead of Ubuntu. `proot-distro login ubuntu` first.                                                      |

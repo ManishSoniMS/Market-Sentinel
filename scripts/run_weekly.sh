@@ -82,6 +82,10 @@ stage lifecycle_universe python3 scripts/lifecycle.py universe >>"$LOG" 2>&1 \
   || echo "[warn] universe dossier build failed" | tee -a "$LOG"
 stage value python3 scripts/value.py            >>"$LOG" 2>&1 \
   || echo "[warn] value screen failed" | tee -a "$LOG"
+# world + market news and the global events for the next 10 days ->
+# out/news.json, which the week-ahead prompt reads
+stage news python3 scripts/news.py weekly >>"$LOG" 2>&1 || \
+  echo "[warn] news collection failed" | tee -a "$LOG"
 stage lessons_check python3 scripts/lessons.py check    >>"$LOG" 2>&1 || true
 stage scorecard python3 scripts/scorecard.py        >>"$LOG" 2>&1 || fail "scorecard failed"
 

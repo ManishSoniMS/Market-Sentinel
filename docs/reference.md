@@ -121,6 +121,11 @@ python3 scripts/value.py                     # value screen -> out/value.json (t
 python3 scripts/value.py show                # print out/value.json
 python3 scripts/lessons.py check             # are lessons dated, scoped to a regime state, and fresh? (never edits the file)
 
+python3 scripts/news.py [india|us|weekly]    # world + market news -> out/news.json (stories, channels, holdings, GDELT, events ahead)
+python3 scripts/official.py run              # official exchange data the fetch policy allows -> out/official.json
+python3 scripts/official.py status           # each official source: allowed or not, and why
+python3 scripts/fetch.py check URL           # would the fetch policy fetch this URL, and why (no request made)
+
 python3 scripts/risk.py analyse              # factor, VaR, stress tests
 python3 scripts/attribution.py report        # follow-through, MAE, P&L split
 python3 scripts/attribution.py diagnose      # why the portfolio is at a loss: market vs picks, per holding
@@ -246,7 +251,8 @@ market-sentinel/
 ├── config.local.example.yaml  which keys belong in config.local.yaml, placeholders only
 ├── requirements.txt
 ├── calendar/
-│   └── nse_holidays.csv       NSE holidays, TRACKED (verify each January, commit)
+│   ├── nse_holidays.csv       NSE holidays, TRACKED (verify each January, commit)
+│   └── global_events.yaml     FOMC, ECB, BoJ, RBI, US CPI and jobs dates, TRACKED (update each January)
 ├── .env                       secrets — gitignored, never synced
 │
 ├── docs/
@@ -292,6 +298,9 @@ market-sentinel/
 │   ├── ab_check.sh            old vs new pipeline on the same day, deterministic parts only
 │   ├── lessons.py             parses data/lessons.md: dates, regime states, staleness
 │   ├── earnings.py            fresh results, measured reaction, stances (out/earnings.json)
+│   ├── news.py                world + market news: collect, deduplicate into stories, tag channels and holdings, score (out/news.json)
+│   ├── fetch.py               the one door for automated collection: domain allowlist, robots.txt, politeness, stop on 403/429
+│   ├── official.py            official exchange data (filed results, shareholding, deals, daily price file, FII/DII) through fetch.py
 │   ├── costs.py               cost models + the safety gates
 │   ├── plan.py                fees, tax, FIFO, FX, cash ledger
 │   ├── portfolio.py           Telegram intake + transaction ledger
@@ -412,6 +421,7 @@ value:
   max_peg: 1.2
   min_below_52w_high_pct: 15    # needs this OR PEG below max_peg
   min_upside_pct: 20            # after-tax, to the fair-value midpoint
+  max_own_median_pe: 200        # own 5-year median P/E above this is bad data (rule own_pe_implausible)
   max_value_ideas: 2            # per run
   tranches: [0.4, 0.3, 0.3]
   tranche_drops_pct: [0, 5, 10]
@@ -489,7 +499,7 @@ in `data/calls.db` is `post_earnings` or `general` (old rows are `general`);
 ### Measurement
 
 ```yaml
-ruleset_version: "v2.7"      # bump ONLY when rules change what gets published
+ruleset_version: "v2.8"      # bump ONLY when rules change what gets published
 ```
 
 ### Sizing
@@ -535,7 +545,8 @@ costs:
     - GOLDBEES.NS
     - SILVERBEES.NS
     - TATAGOLD.NS
-    # ...
+    - TATSILV.NS
+    # ...  a gold/silver ETF missing here is taxed as equity: add every one you hold
   tax:
     stcg_equity_pct: 20.8        # Sec 111A
     ltcg_equity_pct: 13.0        # Sec 112A (₹1.25L/yr exempt)
@@ -658,11 +669,69 @@ shortlist_india: 15
 shortlist_us: 10
 crypto_majors: ["bitcoin", "ethereum", "solana", ...]
 benchmarks: ...                # scorecard comparison indices
-news_feeds: ...                # RSS sources for the sentiment layer
+news_feeds: ...                # Indian market + crypto RSS feeds, read by news.py
 universe_india: "data/universe_india.csv"
 universe_us: "data/universe_us.csv"
 timezone: "Asia/Kolkata"
 ```
+
+### World news and official data
+
+How these fit together is in [how-it-works.md](how-it-works.md#world-news-flows-and-official-data).
+
+```yaml
+news_feeds_world:
+  google_news:
+    editions: {IN: "hl=en-IN&gl=IN&ceid=IN:en", US: "..."}   # edition parameters
+    queries: [{q: "Federal Reserve", editions: [US, IN]}, ...] # built as q + when:1d
+  publishers: [{url: ..., note: ...}]   # public RSS a publisher offers; drop one that stops answering
+news:
+  max_age_hours: 36          # entries older than this are dropped
+  per_feed: 20               # entries read per feed
+  workers: 4                 # feeds fetched at once (different hosts)
+  per_host_gap_s: 1.0        # same host: one request at a time, this far apart
+  cluster_similarity: 0.5    # word overlap at which two headlines are one story
+  half_life_hours: 12        # recency weight halves every this many hours
+  channel_weight: 0.5        # score bonus: the story touches a mapped channel
+  holding_weight: 1.5        # ... names a holding or an open call
+  candidate_weight: 0.75     # ... names a shortlist or value candidate
+  events_ahead_days: 7       # global events in the daily brief (weekly: at least 10)
+news_max_clusters: 25        # stories written to out/news.json
+news_channels:               # transmission map: keywords -> channel -> sectors
+  oil: {keywords: [...], india_sectors: [...], us_sectors: [...]}
+  # channels shipped: fed_rates, dollar, oil, tariffs, china, geopolitics,
+  # rupee, rbi, global_central_banks, ai_tech, india_policy
+gdelt:
+  enabled: true
+  url: "https://api.gdeltproject.org/api/v2/doc/doc"
+  queries: [{name: ..., query: ...}]  # one request per query per day (volume + tone)
+world_levels:                # through the price store: level, 1-day, 5-day change
+  - {symbol: "^TNX", name: "US 10Y yield", kind: "yield"}   # a yield also gets basis points
+scrape:                      # the fetch policy (fetch.py)
+  user_agent: "MarketSentinel/..."
+  min_gap_s: 2               # per host; an entry's own gap_s can raise it
+  timeout_s: 30
+  allowed_domains: [{domain: ..., gap_s: ..., why: ...}]  # ONLY these are fetched
+  not_allowed: [{domain: ..., why: ...}]                  # checked and refused, with the reason
+official:
+  flows_history_days: 20     # FII/DII days kept for the trend
+  results_diff_pct: 2.0      # filed vs Yahoo (or reported) quarter: flag above this
+  close_diff_pct: 0.5        # exchange close vs Yahoo close: flag above this
+  pledge_rise_pp: 1.0        # promoter pledge up this many points QoQ: flag
+  promoter_fall_pp: 1.0      # promoter holding down this many points QoQ: flag
+  sources:                   # official URLs (they change; check the exchange's own site)
+    fii_dii: ...
+    bulk_deals: ...
+    block_deals: ...
+    bhavcopy: ...            # {ddmmyyyy} is filled in
+    results: ...
+    shareholding: ...        # {symbol} is filled in
+```
+
+Adding a domain to `allowed_domains` (here or in `config.local.yaml`) is
+the owner's decision, after reading that site's terms. As shipped, only the
+GDELT API is allowed; every NSE source and NSDL's FPI pages are under
+`not_allowed`, with the reason.
 
 ---
 
@@ -672,7 +741,10 @@ All regenerable; none backed up.
 
 | File                       | Written by      | Contents                                                                        |
 |----------------------------|-----------------|---------------------------------------------------------------------------------|
-| `market_context.json`      | screener        | indices, commodities, crypto, headlines, per-market regimes, data-quality flags |
+| `market_context.json`      | screener, news  | indices, world levels, FII/DII flows, commodities, crypto, per-market regimes; news.py adds headlines and data-quality flags |
+| `news.json`                | news            | top stories (sources, channels, sectors, holdings, links), GDELT tone, global events ahead |
+| `official.json`            | official        | each official source's status, deals in watched names, close mismatches, filed results, shareholding |
+| `fetch_cache/<date>/`      | fetch           | the day's fetched files and robots.txt; a `STOPPED_<host>` marker after a 403/429; two days kept |
 | `shortlist.json`           | screener        | `india` and `us` candidate sections with technical metrics                      |
 | `lifecycle.json`           | lifecycle       | per-asset past/present facts, durability, flags                                 |
 | `portfolio.json`           | portfolio       | your real positions, P&L, wallet snapshot                                       |

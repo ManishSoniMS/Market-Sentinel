@@ -40,8 +40,8 @@ VCFG = CFG.get("value", {})
 
 # Ordered: the first failing rule is the one named. Test 8 pins every one.
 RULES = ["no_dossier", "durability", "roe", "debt_equity", "cash_flow",
-         "loss_making", "profit_jump", "valuation_history", "discount",
-         "no_eps", "upside"]
+         "loss_making", "profit_jump", "own_pe_implausible",
+         "valuation_history", "discount", "no_eps", "upside"]
 
 RULE_LABELS = {
     "no_dossier": "no dossier",
@@ -51,6 +51,7 @@ RULE_LABELS = {
     "cash_flow": "operating cash flow not positive in each of the last 3 years",
     "loss_making": "loss-making",
     "profit_jump": "latest profit jump looks one-off",
+    "own_pe_implausible": "own-history P/E implausible (bad data)",
     "valuation_history": "not cheap or in line with its own history",
     "discount": "neither far below its 52-week high nor a low PEG",
     "no_eps": "no earnings per share to value",
@@ -138,8 +139,16 @@ def screen_one(d: dict | None, sector_pe: float | None = None,
         failed.append("loss_making")
     if past.get("profit_jump_warning"):
         failed.append("profit_jump")
-    if p.get("vs_own_history") not in ("cheap vs own history",
-                                       "in line with own history"):
+    # A corrupt own-history P/E (INFY: dollar earnings against a rupee
+    # price gave 1714.5) both reads as "cheap vs own history" and makes the
+    # fair value absurd. Fail closed on it, whatever the dossier's age.
+    own = p.get("pe_own_median_5y")
+    implausible = own is not None and own > float(
+        v.get("max_own_median_pe", 200))
+    if implausible:
+        failed.append("own_pe_implausible")
+    if implausible or p.get("vs_own_history") not in (
+            "cheap vs own history", "in line with own history"):
         failed.append("valuation_history")
     off = p.get("pct_from_52w_high")
     peg = p.get("peg")
@@ -147,10 +156,11 @@ def screen_one(d: dict | None, sector_pe: float | None = None,
     low_peg = peg is not None and 0 < peg < float(v.get("max_peg", 1.2))
     if not (deep or low_peg):
         failed.append("discount")
-    fv = fair_value(d, sector_pe, price, ltcg_pct)
-    if fv is None:
+    fv = None if implausible else fair_value(d, sector_pe, price, ltcg_pct)
+    if fv is None and not implausible:
         failed.append("no_eps")
-    elif fv["after_tax_upside_pct"] < float(v.get("min_upside_pct", 20)):
+    elif fv is not None and fv["after_tax_upside_pct"] < float(
+            v.get("min_upside_pct", 20)):
         failed.append("upside")
     return {"passed": not failed, "failed": failed, "fair_value": fv,
             "metrics": {"durability": score, "roe_pct": roe,

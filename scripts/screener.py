@@ -7,7 +7,8 @@ indicators, scores each name on a TRADE score (swing setups) and an INVEST
 score (accumulation candidates), and writes:
 
   out/shortlist.json       top candidates + their metrics (Claude's input)
-  out/market_context.json  indices, crypto majors, fresh news headlines
+  out/market_context.json  indices, world levels, FII/DII flows, crypto
+                           (news.py adds the headlines)
 
 Pure math + free data. The judgment layer (Claude) runs afterwards.
 """
@@ -18,7 +19,6 @@ import sys
 import time
 import warnings
 
-import feedparser
 import numpy as np
 import pandas as pd
 import requests
@@ -35,12 +35,6 @@ os.makedirs(OUT, exist_ok=True)
 from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 CFG = load_config()
 
-HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                   "AppleWebKit/537.36 (KHTML, like Gecko) "
-                   "Chrome/124.0 Safari/537.36"),
-    "Accept": "application/rss+xml, application/xml, text/xml, */*",
-}
 
 
 # ---------------------------------------------------------------- indicators
@@ -373,45 +367,54 @@ def crypto_snapshot() -> list[dict]:
         return []
 
 
-def news_headlines(max_age_hours: int = 30, per_feed: int = 15) -> list[dict]:
-    """Fetch RSS headlines.
-
-    Two failure modes killed this before:
-    1. feedparser's default User-Agent is blocked (403) by several Indian
-       finance sites -> zero entries, silently swallowed. We now fetch with
-       requests + a browser UA and log every feed's result.
-    2. The age filter could empty a feed entirely. Now, if filtering leaves
-       a feed with nothing but it did return entries, we keep its newest
-       few rather than dropping the source completely.
-    """
-    cutoff = dt.datetime.utcnow() - dt.timedelta(hours=max_age_hours)
-    items: list[dict] = []
-    for feed in CFG["news_feeds"]:
+def world_levels_from(data: dict, spec: list) -> list:
+    """Level, 1-day and 5-day change for each world market in `spec`
+    (config world_levels). A yield also gets its change in basis points,
+    because +2% on a 4.2% yield means 8 bp, which is how it is quoted."""
+    out = []
+    for item in spec or []:
+        s = item.get("symbol")
         try:
-            r = requests.get(feed, headers=HEADERS, timeout=25)
-            parsed = feedparser.parse(r.content)
-            entries = parsed.entries[:per_feed]
-            src = (parsed.feed.get("title") or feed.split("/")[2])[:40]
-            fresh = []
-            for e in entries:
-                ts = e.get("published_parsed") or e.get("updated_parsed")
-                if ts and dt.datetime(*ts[:6]) < cutoff:
-                    continue
-                fresh.append({"source": src,
-                              "title": (e.get("title") or "")[:200]})
-            if not fresh and entries:      # keep the source alive
-                fresh = [{"source": src,
-                          "title": (e.get("title") or "")[:200]}
-                         for e in entries[:3]]
-            items += fresh
-            print(f"[news] {src}: http {r.status_code}, "
-                  f"{len(entries)} entries -> {len(fresh)} used")
-        except Exception as e:  # noqa: BLE001
-            print(f"[news] FAILED {feed}: {e}")
-    if not items:
-        print("[news] ⚠️  WARNING: zero headlines fetched — the news/"
-              "sentiment layer is BLIND today. Check network/feeds.")
-    return items[:60]
+            c = data[s]["Close"].dropna()
+            if len(c) < 6:
+                continue
+            last, d1, d5 = float(c.iloc[-1]), float(c.iloc[-2]), float(c.iloc[-6])
+            row = {"name": item.get("name") or s, "symbol": s,
+                   "level": round(last, 3 if item.get("kind") == "yield" else 2),
+                   "as_of": str(c.index[-1])[:10],
+                   "chg_1d_pct": round((last / d1 - 1) * 100, 2),
+                   "chg_5d_pct": round((last / d5 - 1) * 100, 2)}
+            if item.get("kind") == "yield":
+                row["chg_1d_bp"] = round((last - d1) * 100, 1)
+                row["chg_5d_bp"] = round((last - d5) * 100, 1)
+            out.append(row)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def world_levels() -> list:
+    """The world levels through the shared price store (task 12)."""
+    spec = CFG.get("world_levels") or []
+    if not spec:
+        return []
+    try:
+        data = prices.frames([x["symbol"] for x in spec], start=(
+            dt.date.today() - dt.timedelta(days=40)).isoformat())
+    except Exception as e:  # noqa: BLE001
+        print(f"[context] world levels failed: {e}")
+        return []
+    return world_levels_from(data, spec)
+
+
+def flows() -> dict:
+    """FII/DII cash-market flows with a 20-day history (official.py). Says
+    why when there are none, e.g. the source is not on the allowlist."""
+    try:
+        import official
+        return official.flows_block(CFG)
+    except Exception as e:  # noqa: BLE001
+        return {"available": False, "note": f"flows failed: {e}"}
 
 
 def selected_markets(argv: list, cfg: dict) -> list:
@@ -536,24 +539,32 @@ if __name__ == "__main__":
                "us": breadth_series(flags["us"])}
     indices, regime, regimes = indices_snapshot(breadth)
     regime = carry_regimes(regimes, regime, markets, today)
-    heads = news_headlines()
+    # News is collected by news.py, which runs after this and fills
+    # `headlines` and data_quality. Until it does, the context says blind,
+    # so a failed news stage is reported, never silently "no news".
     context = {
         "date": today,
         "data_quality": {
-            "headline_count": len(heads),
-            "news_blind": len(heads) == 0,
+            "headline_count": 0,
+            "news_blind": True,
+            "news_note": "filled by scripts/news.py",
         },
         "regime_mechanical": regime,        # India — kept for back-compat
         "regimes": regimes,                 # per market: india / us / crypto
         "indices": indices,
+        "world": world_levels(),            # yields, dollar, oil, gold, VIX, INR
+        "flows": flows(),                   # FII/DII net, 20-day history
         "commodities": commodities_snapshot(),
         "crypto": crypto_snapshot(),
-        "headlines": heads,
+        "headlines": [],
     }
     with open(os.path.join(OUT, "market_context.json"), "w") as f:
         json.dump(context, f, indent=1)
     print(f"[context] indices={len(context['indices'])} "
-          f"crypto={len(context['crypto'])} headlines={len(context['headlines'])}")
+          f"world={len(context['world'])} crypto={len(context['crypto'])} "
+          f"flows={'yes' if context['flows'].get('available') else 'no'}"
+          + (f" ({context['flows'].get('note')})"
+             if context['flows'].get('note') else ""))
     print(f"[context] regimes: " + " | ".join(
         f"{m}={r.get('state')}" for m, r in regimes.items()))
 

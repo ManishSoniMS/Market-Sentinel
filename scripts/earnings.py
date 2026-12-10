@@ -670,10 +670,30 @@ def report_path() -> str:
     return os.path.join(OUT, "report.json")
 
 
-def build_results_block(rep: dict, earn: dict, held: set, c: dict) -> dict:
+def filed_flags(entry: dict, filed: dict | None, tol_pct: float = 2.0) -> list:
+    """Where the analyst's reported quarter differs from the figures the
+    company filed with the exchange (official.py, XBRL) by more than tol_pct.
+    The filed numbers are the company's own; a web figure that disagrees is
+    the one to distrust. No filed quarter: nothing to check."""
+    if not filed:
+        return []
+    import official
+    cur = entry.get("current") or {}
+    unit = cur.get("unit") or entry.get("unit")
+    other = {k: to_abs(cur.get(k), unit) for k in ("revenue", "op_profit",
+                                                   "pat")}
+    return official.compare_results(filed, other, tol_pct,
+                                    other_label="Reported")
+
+
+def build_results_block(rep: dict, earn: dict, held: set, c: dict,
+                        filed: dict | None = None,
+                        filed_tol_pct: float = 2.0) -> dict:
     """The RESULTS JUST OUT lines, computed. Adds growth %, stance, the
     reaction numbers, and a line for every held reporter the analyst
-    skipped."""
+    skipped. `filed` is {ticker: quarter as filed} from out/official.json;
+    a reported figure that differs from it gets a flag."""
+    filed = filed or {}
     by_tk = {r["ticker"]: r for r in earn.get("reporters") or []}
     setups = {i.get("ticker") for i in rep.get("ideas") or []
               if i.get("setup") == "post_earnings"}
@@ -697,6 +717,7 @@ def build_results_block(rep: dict, earn: dict, held: set, c: dict) -> dict:
             "sessions_since": r.get("sessions_since"),
             "held": tk in held, "stance": st,
             "quality_reason": result_quality(e)[1],
+            "filed_flags": filed_flags(e, filed.get(tk), filed_tol_pct),
         })
     unaddressed = []
     reviewed = {h.get("ticker") for h in rep.get("holdings_review") or []}
@@ -734,7 +755,16 @@ def enrich() -> None:
             held = {p["ticker"] for p in json.load(f).get("positions", [])}
     except Exception:  # noqa: BLE001
         pass
-    block = build_results_block(rep, earn, held, cfg())
+    filed, tol = {}, 2.0
+    try:
+        import official
+        from config_loader import load as _load_cfg
+        filed = official.load().get("results") or {}
+        tol = float((_load_cfg().get("official") or {}).get(
+            "results_diff_pct", 2.0))
+    except Exception:  # noqa: BLE001
+        pass
+    block = build_results_block(rep, earn, held, cfg(), filed, tol)
     rows = block.pop("_review_rows")
     rep.update(block)
     if rows:

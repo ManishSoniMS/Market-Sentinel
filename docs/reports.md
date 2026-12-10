@@ -105,6 +105,34 @@ most when a book is concentrated.
 
 ---
 
+### The world block
+
+Directly under the regime line (and under "US tape" in the US report):
+
+```
+🌍 WORLD
+ • Fed signals a January hike → Fed / US rates → foreign selling pressure on banks; your HDFCBANK.NS
+ • Brent jumps on Gulf strikes → oil → input costs up for paints; hurts ASIANPAINT.NS
+ • India-EU trade deal set for Dec 16 → tariffs → helps textile and chemical exporters
+```
+
+At most three lines, each *event → channel → effect on your book*. The
+analyst picks them from `out/news.json`, the day's news already grouped into
+stories by Python and tagged with the channel each works through (rates,
+dollar, oil, tariffs, China, geopolitics, rupee and foreign flows, RBI, other
+central banks, the tech cycle, Indian policy) and the holdings it names. Any
+level, change or flow quoted comes from `market_context.json` or
+`news.json`, never from the analyst. A quiet day shows fewer lines, or no
+block at all. Each idea and holding verdict also carries a `world_factor`
+(helps, hurts or none) in the report file. See
+[How it works](how-it-works.md#world-news-flows-and-official-data).
+
+When a result in **Results just out** differs from the figure the company
+filed with the exchange by more than 2%, the line gets a `⚠️ Reported
+revenue … differs from the filed figure` note, and the filed number is the
+one to trust. Exchange filings are fetched only from domains the owner has
+allowed (none, as shipped).
+
 ## YOUR CALL: ideas the system would not take
 
 ```
@@ -553,8 +581,13 @@ Future: … order book, capex, dated guidance, competitive threats
 
 A deep dive that always ends in HOLD is one that is not being done.
 
-**5. The week ahead** — a calendar by segment, with events that hit *your*
-holdings marked 💼, plus key technical levels.
+**5. The week ahead** — first the 🌍 WORLD block (the week's 1-3 world
+developments, same shape as the daily one), then **🗓 Central banks and
+data**: FOMC, ECB, BoJ, RBI, US CPI and jobs dates for the next ten days,
+shown by Python straight from `calendar/global_events.yaml`, with a warning
+when that file needs its yearly update. Then the analyst's calendar by
+segment, with events that hit *your* holdings marked 💼, plus key technical
+levels.
 
 **6. Lessons** — `data/lessons.md` is rewritten each Sunday: at most 10
 active lessons, each with an evidence count and date, merged when reinforced

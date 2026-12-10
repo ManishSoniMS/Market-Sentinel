@@ -590,10 +590,58 @@ def fmt_results_block(rep: dict, market: str) -> list:
         if x.get("held"):
             head += " 💼 <i>you hold this</i>"
         out.append(head)
+        for fl in x.get("filed_flags") or []:
+            out.append(f"│ ⚠️ <i>{esc(fl)}</i>")
     for m in miss:
         out.append(f"⚠️ <b>{esc(m['ticker'])}</b> — you hold this and it just "
                    f"reported; this report has no review of the result. "
                    f"Check it before the open.")
+    return out
+
+
+WORLD_CHANNEL = {"fed_rates": "Fed / US rates", "dollar": "dollar",
+                 "oil": "oil", "tariffs": "tariffs", "china": "China",
+                 "geopolitics": "geopolitics", "rupee": "rupee / foreign flows",
+                 "rbi": "RBI", "global_central_banks": "central banks",
+                 "ai_tech": "tech / AI cycle", "india_policy": "India policy"}
+
+
+def fmt_world_block(rep: dict) -> list:
+    """The 🌍 WORLD block under the regime line: at most 3 lines, each
+    event -> channel -> effect on the owner's book. The analyst writes them
+    from news.json; nothing here is computed. Absent or empty: no block."""
+    rows = [w for w in (rep.get("world") or []) if isinstance(w, dict)
+            and (w.get("event") or w.get("effect"))][:3]
+    if not rows:
+        return []
+    out = ["\U0001F30D <b>WORLD</b>"]
+    for w in rows:
+        ch = WORLD_CHANNEL.get(w.get("channel"), w.get("channel") or "?")
+        out.append(f" • {esc(w.get('event', ''))} → {esc(ch)} → "
+                   f"{esc(w.get('effect', ''))}")
+    return out
+
+
+def fmt_events_ahead(news: dict, limit: int = 8) -> list:
+    """Weekly: the central-bank and US data dates from
+    calendar/global_events.yaml (via news.json), shown by Python so a date
+    never depends on the analyst copying it. Says so when the file needs its
+    yearly update."""
+    ea = (news or {}).get("events_ahead") or {}
+    ev = ea.get("events") or []
+    out = []
+    if ev:
+        out.append("\n\U0001F5D3 <b>Central banks and data</b>")
+        for e in ev[:limit]:
+            try:
+                day = dt.date.fromisoformat(e["date"]).strftime("%a %b %d")
+            except (KeyError, ValueError):
+                day = str(e.get("date", "?"))
+            out.append(f" • {esc(day)}: {esc(e.get('event', ''))} "
+                       f"[{esc(e.get('region', ''))}]")
+    if ea.get("stale"):
+        out.append("⚠️ <i>calendar/global_events.yaml does not cover the "
+                   "coming days: it needs its yearly update.</i>")
     return out
 
 
@@ -1030,6 +1078,7 @@ def daily() -> None:
         f"📡 <b>MARKET SENTINEL — {esc(rep['date'])}</b>",
         f"\n🌐 <b>Regime:</b> {esc(rep.get('regime',''))}",
     ]
+    head += fmt_world_block(rep)
     head[1:1] = fmt_capital_line(rep)
     for a in rep.get("exit_alerts", []):
         head.append(
@@ -1200,6 +1249,7 @@ def us_daily() -> None:
     head += lite_lines("us")
     head[1:1] = fmt_capital_line(rep)
     head.append(f"\n🌐 <b>US tape:</b> {esc(rep.get('us_regime', ''))}")
+    head += fmt_world_block(rep)
     if rep.get("macro_today"):
         head.append(f"📅 <b>Today:</b> {esc(rep['macro_today'])}")
     if rep.get("india_regime_note"):
@@ -1874,6 +1924,15 @@ def weekly() -> None:
         if wa.get("opportunity_theme"):
             msg.append(f"🔍 <b>For new opportunities:</b> "
                        f"{esc(wa['opportunity_theme'])}")
+        world = fmt_world_block(wa)
+        if world:
+            msg.append("")
+            msg += world
+        try:
+            with open(os.path.join(OUT, "news.json")) as f:
+                msg += fmt_events_ahead(json.load(f))
+        except Exception:  # noqa: BLE001
+            pass
         msg.append("\n🔭 <b>Week ahead</b>")
         for e in wa.get("calendar", [])[:8]:
             flag = "💼 " if e.get("holding") else ""

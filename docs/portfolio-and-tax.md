@@ -41,7 +41,10 @@ like a fresh one and the system will not tell you it is already long-term.
 
 - A 💼 **YOUR HOLDINGS** block each morning: HOLD / TRIM / EXIT per position,
   with reasons from fresh news, technicals and the fundamentals dossier
-- **Tax timing**: "302 days to long-term" — waiting can cut 20.8% to 13%
+- **Tax timing**: "302 days to long-term" — waiting can cut 20.8% to 13%.
+  The countdown uses each asset's own holding period: 365 days for Indian
+  listed equity, 730 for foreign shares and the gold/silver ETFs listed in
+  `costs.non_equity_etfs`, none for crypto
 - **Concentration warnings** when one position or sector dominates
 - **Risk-share analysis**: the position that is 19% of capital but 33% of
   volatility

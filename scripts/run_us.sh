@@ -94,6 +94,9 @@ stage earnings_scan python3 scripts/earnings.py scan   >>"$LOG" 2>&1 \
 stage lifecycle_build python3 scripts/lifecycle.py build  >>"$LOG" 2>&1 \
   || echo "[warn] lifecycle build failed" | tee -a "$LOG"
 stage value python3 scripts/value.py            >>"$LOG" 2>&1 || true
+# world + market news -> out/news.json (see run_daily.sh 2.65)
+stage news python3 scripts/news.py us >>"$LOG" 2>&1 || \
+  echo "[warn] news collection failed — news layer is blind today" | tee -a "$LOG"
 
 # 3.5) pre-gate, analyst brief, research-cache housekeeping, lite decision.
 #      Best-effort and failing toward the FULL run (see run_daily.sh).

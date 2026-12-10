@@ -3389,7 +3389,9 @@ def config_capital_keys_are_sane():
          and 0 <= cfg["max_near_misses"] <= 10)
     true(0 < cfg["costs"]["liquid_fund_rate_pct"] < 15,
          "liquid_fund_rate_pct outside (0, 15)")
-    eq(cfg["ruleset_version"], "v2.7", "ticket sizing changed selection")
+    # at least v2.7 (ticket sizing changed selection); later bumps are fine
+    true(tuple(int(x) for x in cfg["ruleset_version"].lstrip("v").split("."))
+         >= (2, 7), "ticket sizing changed selection: ruleset must be >= v2.7")
     eq(cap["investable_inr"], 0,
        "the owner sets investable_inr; the repo ships it unset")
 
@@ -3672,6 +3674,7 @@ def value_screen_applies_every_threshold():
                            present__peg=1.5),
         "no_eps": _vdoss(present__eps_ttm=None),
         "upside": _vdoss(present__pe_own_median_5y=10.0),
+        "own_pe_implausible": _vdoss(present__pe_own_median_5y=250.0),
     }
     for rule, d in cases.items():
         r = V.screen_one(d, 25.0 if rule != "upside" else 10.0)
@@ -5666,6 +5669,616 @@ def poll_does_not_long_poll_telegram():
 
 
 # ---------------------------------------------------------------- runner
+# =====================================================================
+#  Task 13 — world news (news.py), the fetch policy (fetch.py), official
+#  exchange data (official.py) and the WORLD step. Fixtures only.
+# =====================================================================
+def _news_cfg():
+    return {
+        "news": {"cluster_similarity": 0.5, "half_life_hours": 12,
+                 "channel_weight": 0.5, "holding_weight": 1.5,
+                 "candidate_weight": 0.75},
+        "news_max_clusters": 25,
+        "news_channels": {
+            "oil": {"keywords": ["oil", "crude", "Brent", "OPEC"],
+                    "india_sectors": ["oil marketing", "paints"],
+                    "us_sectors": ["energy"]},
+            "fed_rates": {"keywords": ["Fed", "Federal Reserve", "rate cut"],
+                          "india_sectors": ["banks"],
+                          "us_sectors": ["financials"]},
+            "ai_tech": {"keywords": ["AI"], "india_sectors": ["IT services"],
+                        "us_sectors": ["technology"]},
+        },
+    }
+
+
+def _entry(title, source, ts, link="https://x/1"):
+    return {"title": title, "source": source, "ts": ts, "link": link,
+            "feed": "world"}
+
+
+@test
+def news_dedup_clusters_same_story_across_feeds():
+    n = load("news")
+    now = 1_800_000_000
+    entries = [
+        _entry("Fed holds rates steady, signals two cuts in 2027", "Reuters", now - 3600),
+        _entry("Federal Reserve holds rates steady and signals two cuts in 2027", "CNBC", now - 7200),
+        _entry("Fed holds rates steady, signals two cuts in 2027", "Mint", now - 5000),
+        _entry("Fed holds rates steady, signals two cuts in 2027", "Reuters", now - 4000),
+        _entry("Asian Paints shares slide after weak quarter", "ET", now - 3600),
+    ]
+    cl = n.cluster(entries, 0.5)
+    eq(len(cl), 2, "the three Fed headlines are one story")
+    fed = [c for c in cl if "Fed" in c["headline"]][0]
+    eq(sorted(fed["sources"]), ["CNBC", "Mint", "Reuters"],
+       "distinct outlets, a repeat from the same outlet counts once")
+    true(len(fed["links"]) <= 3, "at most 3 links per story")
+    eq(fed["newest_ts"], now - 3600, "the newest time is kept")
+    # a Google News title carries its publisher after ' - '
+    eq(n.split_publisher("Oil jumps 3% on Hormuz threat - Reuters"),
+       ("Oil jumps 3% on Hormuz threat", "Reuters"))
+
+
+@test
+def news_channel_tagging_maps_keywords_to_sectors():
+    n = load("news")
+    comp = n.compile_channels(_news_cfg()["news_channels"])
+    ch, ind, us = n.tag_channels("Brent crude jumps as OPEC cuts output",
+                                 comp)
+    eq(ch, ["oil"])
+    eq(ind, ["oil marketing", "paints"])
+    eq(us, ["energy"])
+    # capitalised keywords match that case only, whole words only
+    eq(n.tag_channels("Fans are fed up with the boil-in-bag trend", comp)[0],
+       [], "'fed up' is not the Fed; 'boil' is not oil")
+    eq(n.tag_channels("Said the chairman, without naming AI", comp)[0],
+       ["ai_tech"])
+    eq(n.tag_channels("The rain fell", comp)[0], [], "'ai' inside a word")
+    ch, ind, _ = n.tag_channels("Fed rate cut lifts oil", comp)
+    eq(sorted(ch), ["fed_rates", "oil"], "a story can touch two channels")
+    eq(len(ind), len(set(ind)), "sectors are not repeated")
+
+
+@test
+def news_tags_holdings_and_candidates():
+    n = load("news")
+    now = 1_800_000_000
+    watch = {"ASIANPAINT.NS": {"name": "Asian Paints Ltd",
+                               "roles": ["holding"]},
+             "INFY.NS": {"name": "Infosys Limited", "roles": ["shortlist"]},
+             "ON": {"name": "ON Semiconductor", "roles": ["value"]},
+             "IOC.NS": {"name": "Indian Oil Corporation",
+                        "roles": ["open_call"]}}
+    entries = [
+        _entry("Asian Paints cuts prices as crude falls", "ET", now - 600),
+        _entry("Infosys wins $1bn AI deal", "Mint", now - 600),
+        _entry("Markets turn ON the charm in a rally", "CNBC", now - 600),
+        _entry("Indian Oil raises refining margin guidance", "BS", now - 600),
+    ]
+    top, _ = n.build_clusters(entries, _news_cfg(), watch, now)
+    by = {c["headline"][:6]: c for c in top}
+    eq(by["Asian "]["holdings"], ["ASIANPAINT.NS"], "name match, holding")
+    eq(by["Infosy"]["candidates"], ["INFY.NS"], "shortlist is a candidate")
+    eq(by["Indian"]["holdings"], ["IOC.NS"],
+       "generic first word: 'Indian Oil' is the key, an open call counts "
+       "as held")
+    eq(by["Market"]["holdings"] + by["Market"]["candidates"], [],
+       "a 2-letter ticker never matches an English word")
+    eq(n.name_key("Indian Oil Corporation Ltd"), "Indian Oil")
+    eq(n.name_key("Infosys Limited"), "Infosys")
+    # live-run false positives: "Bank of" matched every Bank of Japan story,
+    # "Shipping" in any case matched a Greek shipping firm
+    eq(n.name_key("Bank of Maharashtra"), "Bank of Maharashtra")
+    eq(n.name_key("Shipping Corporation of India Ltd"), None,
+       "generic first word and nothing usable after it: ticker only")
+    eq(n.name_key("The Ramco Cements Limited"), "Ramco")
+    eq(n.name_key("Tata Gold Exchange Traded Fund"), "Tata Gold",
+       "'Tata Sons' news is not about the Tata Gold ETF")
+    w2 = {"MAHABANK.NS": {"name": "Bank of Maharashtra", "roles": ["value"]},
+          "SCI.NS": {"name": "Shipping Corporation of India Ltd",
+                     "roles": ["shortlist"]}}
+    top, _ = n.build_clusters(
+        [_entry("Bank of Japan rate rise could lift the yen", "R", now),
+         _entry("US sanctions Greek shipping firm over Iran oil", "B", now)],
+        _news_cfg(), w2, now)
+    eq([c["candidates"] for c in top], [[], []],
+       "no company tagged on a common word")
+
+
+@test
+def news_top_clusters_are_capped_and_scored():
+    n = load("news")
+    now = 1_800_000_000
+    cfg = _news_cfg()
+    cfg["news_max_clusters"] = 5
+    entries = []
+    for i in range(12):
+        entries.append(_entry(f"Story number {i} about widgets zebra{i} "
+                              f"quantum{i} falcon{i}", "S", now - 3600))
+    for src in ("A", "B", "C", "D"):
+        entries.append(_entry("OPEC agrees deep crude output cut for 2027",
+                              src, now - 3600))
+    top, heads = n.build_clusters(entries, cfg, {}, now)
+    eq(len(top), 5, "capped at news_max_clusters")
+    eq(len(heads), 13, "every story still goes to the headline list")
+    eq(top[0]["headline"], "OPEC agrees deep crude output cut for 2027",
+       "four outlets on a mapped channel outranks one-outlet stories")
+    true(all(top[i]["score"] >= top[i + 1]["score"]
+             for i in range(len(top) - 1)), "sorted by score")
+    s = cfg["news"]
+    fresh = n.score_cluster(1, 0, False, False, False, s)
+    old = n.score_cluster(1, 12, False, False, False, s)
+    close(old, fresh / 2, 0.001, "half-life: 12 hours halves the score")
+    true(n.score_cluster(1, 0, False, True, False, s)
+         > n.score_cluster(1, 0, True, False, False, s),
+         "a story about a holding outranks a mere channel story")
+    true(n.score_cluster(3, 0, False, False, False, s) > fresh,
+         "more sources, bigger story")
+
+
+@test
+def market_context_has_world_levels_and_20d_flows():
+    import json as _j
+    import tempfile
+    import pandas as pd
+    sc = load("screener")
+    idx = pd.date_range("2026-11-02", periods=8, freq="B")
+    data = {"^TNX": pd.DataFrame({"Close": [4.0, 4.0, 4.0, 4.1, 4.1, 4.2,
+                                            4.2, 4.3]}, index=idx),
+            "BZ=F": pd.DataFrame({"Close": [70, 70, 71, 72, 70, 70, 70, 77]},
+                                 index=idx)}
+    spec = [{"symbol": "^TNX", "name": "US 10Y yield", "kind": "yield"},
+            {"symbol": "BZ=F", "name": "Brent crude"},
+            {"symbol": "DX-Y.NYB", "name": "Dollar index"}]
+    rows = {r["name"]: r for r in sc.world_levels_from(data, spec)}
+    eq(sorted(rows), ["Brent crude", "US 10Y yield"],
+       "a symbol with no data is left out, not invented")
+    b = rows["Brent crude"]
+    eq((b["level"], b["chg_1d_pct"], b["chg_5d_pct"]), (77.0, 10.0, 8.45))
+    y = rows["US 10Y yield"]
+    eq((y["chg_1d_bp"], y["chg_5d_bp"]), (10.0, 30.0),
+       "a yield also moves in basis points")
+
+    o = load("official")
+
+    class FakeFetch:
+        def __init__(self, day):
+            self.day = day
+
+        def get(self, url):
+            return _j.dumps([
+                {"category": "FII/FPI", "date": self.day,
+                 "buyValue": "12,000.5", "sellValue": "10,000.5",
+                 "netValue": "2,000.00"},
+                {"category": "DII", "date": self.day, "buyValue": "9000",
+                 "sellValue": "9500", "netValue": "(500.00)"}]).encode()
+    d = tempfile.mkdtemp(prefix="flows_")
+    hist = os.path.join(d, "flows.json")
+    cfg = {"official": {"flows_history_days": 20,
+                        "sources": {"fii_dii": "https://x/fiidii"}}}
+    import datetime as _dt
+    start = _dt.date(2026, 10, 1)
+    for i in range(25):
+        day = (start + _dt.timedelta(days=i)).strftime("%d-%b-%Y")
+        fl = o.flows_block(cfg, FakeFetch(day), hist)
+    eq(fl["days"], 20, "a rolling 20-day history")
+    eq(len(fl["history"]), 20)
+    eq(fl["history"][-1]["date"], "2026-10-25")
+    eq((fl["fii_net_latest"], fl["dii_net_latest"]), (2000.0, -500.0),
+       "'(500.00)' is a net SALE")
+    eq((fl["fii_net_5d"], fl["fii_net_total"]), (10000.0, 40000.0))
+    eq((fl["fii_streak_days"], fl["dii_streak_days"]), (20, -20))
+    fl2 = o.flows_block(cfg, FakeFetch("25-Oct-2026"), hist)
+    eq(fl2["days"], 20, "the same day again replaces, never duplicates")
+
+    class Refuse:
+        def get(self, url):
+            import fetch
+            raise fetch.Refused("www.nseindia.com: not allowed")
+    load("fetch")
+    empty = o.flows_block(cfg, Refuse(), os.path.join(d, "none.json"))
+    eq(empty["available"], False)
+    true("not allowed" in empty.get("note", ""),
+         "no flows says WHY, never a silent blank")
+
+
+class _FakeSession:
+    """Answers by URL: {url: (status, body, headers)}; records calls."""
+
+    def __init__(self, routes):
+        self.routes, self.calls = routes, []
+
+    def get(self, url, headers=None, timeout=None, allow_redirects=True):
+        self.calls.append(url)
+        fetch = sys.modules["fetch"]
+        st, body, hd = self.routes.get(url, (404, b"", {}))
+        return fetch._Resp(st, body, hd)
+
+
+def _fetcher(routes, allowed=("data.example.org",), gap=0):
+    import tempfile
+    f = load("fetch")
+    cfg = {"scrape": {"user_agent": "MarketSentinel-test", "min_gap_s": gap,
+                      "allowed_domains": [{"domain": d, "why": "fixture"}
+                                          for d in allowed],
+                      "not_allowed": [{"domain": "www.nseindia.com",
+                                       "why": "terms forbid scraping"}]}}
+    sess = _FakeSession(routes)
+    t = [1000.0]
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        t[0] += s
+    fx = f.Fetcher(cfg, cache_root=tempfile.mkdtemp(prefix="fc_"),
+                   session=sess, clock=lambda: t[0], sleep=sleep,
+                   today="2026-12-10", log=lambda *a: None)
+    return f, fx, sess, slept
+
+
+@test
+def fetch_wrapper_refuses_domains_not_on_allowlist():
+    f, fx, sess, _ = _fetcher({})
+    for url in ("https://www.nseindia.com/api/fiidiiTradeReact",
+                "https://evil.example.com/x", "ftp://data.example.org/x",
+                "https://data.example.org.evil.com/x"):
+        try:
+            fx.get(url)
+            raise AssertionError(f"fetched {url}")
+        except f.Refused as e:
+            if "nseindia" in url:
+                true("terms forbid" in str(e), "the configured reason")
+    eq(sess.calls, [], "a refused URL makes no request at all, robots "
+       "included")
+    # an allowed URL that redirects off the allowlist is refused there
+    f, fx, sess, _ = _fetcher({
+        "https://data.example.org/robots.txt": (404, b"", {}),
+        "https://data.example.org/a": (302, b"",
+                                       {"Location": "https://other.com/b"})})
+    raises(lambda: fx.get("https://data.example.org/a"),
+           "redirect onto a domain that is not allowed")
+    true("https://other.com/b" not in sess.calls)
+    ok, _ = f.policy("https://data.example.org/x", fx.cfg)
+    true(ok)
+
+
+@test
+def fetch_wrapper_obeys_robots_and_stops_on_403_429():
+    robots = b"User-agent: *\nDisallow: /private/\n"
+    f, fx, sess, slept = _fetcher({
+        "https://data.example.org/robots.txt": (200, robots, {}),
+        "https://data.example.org/ok.csv": (200, b"a,b\n1,2\n", {}),
+        "https://data.example.org/ok2.csv": (200, b"x", {}),
+        "https://data.example.org/limit": (429, b"", {}),
+        "https://data.example.org/after": (200, b"x", {}),
+    }, gap=2)
+    raises(lambda: fx.get("https://data.example.org/private/x"),
+           "robots.txt disallows /private/")
+    true("https://data.example.org/private/x" not in sess.calls)
+    eq(fx.get("https://data.example.org/ok.csv"), b"a,b\n1,2\n")
+    n = len(sess.calls)
+    eq(fx.get("https://data.example.org/ok.csv"), b"a,b\n1,2\n")
+    eq(len(sess.calls), n, "cached for the day: no second request")
+    fx.get("https://data.example.org/ok2.csv")
+    true(slept and all(s <= 2.0 for s in slept) and sum(slept) > 0,
+         "polite: waits out the gap between requests to one host")
+    try:
+        fx.get("https://data.example.org/limit")
+        raise AssertionError("429 not raised")
+    except f.Stopped:
+        pass
+    n = len(sess.calls)
+    raises(lambda: fx.get("https://data.example.org/after"),
+           "after a 429 the host is left alone for the day")
+    eq(len(sess.calls), n, "no retry, no further request to that host")
+    # 403 on robots.txt itself stops the host too
+    f, fx, sess, _ = _fetcher({
+        "https://data.example.org/robots.txt": (403, b"", {})})
+    raises(lambda: fx.get("https://data.example.org/x"))
+    true(fx.is_stopped("data.example.org"))
+    # unreadable robots (5xx) fails closed
+    f, fx, sess, _ = _fetcher({
+        "https://data.example.org/robots.txt": (503, b"", {}),
+        "https://data.example.org/x": (200, b"x", {})})
+    raises(lambda: fx.get("https://data.example.org/x"),
+           "robots.txt that cannot be read means refuse")
+
+
+@test
+def fetch_wrapper_never_uses_browser_or_stealth_modes():
+    """Source check. The project uses a plain HTTP client only: no headless
+    browser, no stealth/anti-bot bypass, no challenge solving, no proxies.
+    A site that walls off scripts has said no (docs/how-it-works.md)."""
+    import glob
+    import re
+    banned = re.compile(
+        r"playwright|patchright|selenium|camoufox|undetected|StealthyFetcher"
+        r"|DynamicFetcher|PlayWrightFetcher|StealthySession|solve_cloudflare"
+        r"|cloudscraper|curl_cffi|impersonate=|2captcha|anticaptcha"
+        r"|capsolver|proxies\s*=", re.I)
+    bad = []
+    for p in glob.glob(os.path.join(SCRIPTS, "*.py")):
+        for no, ln in enumerate(open(p, encoding="utf-8"), 1):
+            code = ln.split("#", 1)[0]
+            if banned.search(code):
+                bad.append(f"{os.path.basename(p)}:{no}: {ln.strip()[:60]}")
+    eq(bad, [], "browser, stealth or block-dodging code in scripts/")
+    req = open(os.path.join(ROOT, "requirements.txt")).read().lower()
+    for pkg in ("playwright", "patchright", "selenium", "scrapling[",
+                "cloudscraper", "curl_cffi"):
+        true(pkg not in req, f"requirements.txt pulls in {pkg}")
+    src = open(os.path.join(SCRIPTS, "fetch.py"), encoding="utf-8").read()
+    true("allow_redirects=False" in src,
+         "redirects are followed by hand so each hop is policy-checked")
+
+
+@test
+def exchange_results_vs_yahoo_difference_is_flagged():
+    o = load("official")
+    xbrl = b"""<?xml version="1.0"?>
+<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+            xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin">
+ <xbrli:context id="OneD"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier></xbrli:entity>
+  <xbrli:period><xbrli:startDate>2026-07-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate></xbrli:period></xbrli:context>
+ <xbrli:context id="SixD"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier></xbrli:entity>
+  <xbrli:period><xbrli:startDate>2026-04-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate></xbrli:period></xbrli:context>
+ <xbrli:context id="Seg"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier><xbrli:segment>s</xbrli:segment></xbrli:entity>
+  <xbrli:period><xbrli:startDate>2026-07-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate></xbrli:period></xbrli:context>
+ <in-bse-fin:RevenueFromOperations contextRef="OneD">10000000000</in-bse-fin:RevenueFromOperations>
+ <in-bse-fin:RevenueFromOperations contextRef="SixD">19000000000</in-bse-fin:RevenueFromOperations>
+ <in-bse-fin:RevenueFromOperations contextRef="Seg">1</in-bse-fin:RevenueFromOperations>
+ <in-bse-fin:ProfitBeforeTax contextRef="OneD">2000000000</in-bse-fin:ProfitBeforeTax>
+ <in-bse-fin:FinanceCosts contextRef="OneD">100000000</in-bse-fin:FinanceCosts>
+ <in-bse-fin:OtherIncome contextRef="OneD">300000000</in-bse-fin:OtherIncome>
+ <in-bse-fin:ProfitLossForPeriod contextRef="OneD">1500000000</in-bse-fin:ProfitLossForPeriod>
+</xbrli:xbrl>"""
+    q = o.parse_results_xbrl(xbrl)
+    eq((q["period_end"], q["revenue"], q["pat"]),
+       ("2026-09-30", 1e10, 1.5e9), "the 3-month, unsegmented context")
+    eq(q["op_profit"], 1.8e9, "PBT + finance costs - other income")
+    same = {"revenue": 1.01e10, "op_profit": 1.8e9, "pat": 1.5e9}
+    eq(o.compare_results(q, same, 2.0), [], "1% apart is within tolerance")
+    off = {"revenue": 1.05e10, "op_profit": 1.8e9, "pat": 1.2e9}
+    fl = o.compare_results(q, off, 2.0)
+    eq(len(fl), 2, "revenue +5% and PAT -20% are both flagged")
+    true("+5.0%" in fl[0] and "filed" in fl[0], fl[0])
+    # attached to a COPY of the dossier, only when the quarters match
+    lc = load("lifecycle")
+    assets = {"ABC.NS": {"name": "ABC", "flags": ["existing"]}}
+    doc = {"results": {"ABC.NS": q}}
+    out = lc.with_official(assets, doc, {"official": {"results_diff_pct": 2}},
+                           lambda tk: {**off, "period_end": "2026-09-30"})
+    eq(len(out["ABC.NS"]["flags"]), 3)
+    eq(assets["ABC.NS"]["flags"], ["existing"],
+       "the cached dossier is not mutated (no flag pile-up)")
+    out = lc.with_official(assets, doc, {},
+                           lambda tk: {**off, "period_end": "2026-06-30"})
+    eq(out["ABC.NS"]["flags"], ["existing"], "different quarters: no flag")
+    # earnings: the analyst's reported figures vs the filing
+    e = load("earnings")
+    entry = {"unit": "INR crore", "current": {"revenue": 1100, "pat": 150}}
+    fl = e.filed_flags(entry, q, 2.0)
+    eq(len(fl), 1, "reported revenue 1,100 Cr vs filed 1,000 Cr")
+    true(fl[0].startswith("Reported revenue"), fl[0])
+    eq(e.filed_flags(entry, None), [])
+    # the exchange's close vs Yahoo's
+    mm = o.close_mismatches({"ABC": 100.0, "XYZ": 50.0},
+                            {"ABC.NS": 100.4, "XYZ.NS": 50.5, "Q.NS": 9.0})
+    eq([m["ticker"] for m in mm], ["XYZ.NS"], "0.4% passes, 1% is flagged")
+
+
+@test
+def shareholding_pledge_rise_becomes_a_flag():
+    o = load("official")
+    cfg = {"official": {"pledge_rise_pp": 1.0, "promoter_fall_pp": 1.0}}
+    qs = [{"quarter": "2026-09-30", "promoter_pct": 52.0,
+           "pledged_pct": 8.5, "fii_pct": 20.0, "mf_pct": 9.0},
+          {"quarter": "2026-06-30", "promoter_pct": 54.5,
+           "pledged_pct": 6.0, "fii_pct": 19.0, "mf_pct": 9.5}]
+    r = o.shareholding_flags(qs, cfg)
+    eq((r["pledged_qoq_pp"], r["promoter_qoq_pp"],
+        r["fii_qoq_pp"], r["mf_qoq_pp"]), (2.5, -2.5, 1.0, -0.5),
+       "bug: flags read pledged_pct_qoq_pp, a key never written (KeyError)")
+    eq(len(r["flags"]), 2, "rising pledge AND falling promoter holding")
+    true("pledge rose 2.50" in r["flags"][0], r["flags"][0])
+    calm = [{"quarter": "b", "promoter_pct": 54.0, "pledged_pct": 6.5},
+            {"quarter": "a", "promoter_pct": 54.5, "pledged_pct": 6.0}]
+    eq(o.shareholding_flags(calm, cfg)["flags"], [], "0.5 points is noise")
+    eq(o.shareholding_flags([qs[0]], cfg)["flags"], [],
+       "one quarter alone: no change, no flag")
+    lc = load("lifecycle")
+    out = lc.with_official({"ABC.NS": {}},
+                           {"shareholding": {"ABC.NS": r}}, cfg)
+    eq(len(out["ABC.NS"]["flags"]), 2, "the flags reach the dossier")
+    eq(out["ABC.NS"]["shareholding"]["promoter_pct"], 52.0)
+    # bulk/block deals in a watched name are tagged
+    csv_txt = ("Date,Symbol,Security Name,Client Name,Buy/Sell,"
+               "Quantity Traded,Trade Price / Wght. Avg. Price,Remarks\n"
+               "09-Dec-2026,ABC,ABC Ltd,BIG FUND,BUY,1000000,250.00,-\n"
+               "09-Dec-2026,ZZZ,ZZZ Ltd,X,SELL,10,1.00,-\n")
+    rows = o.parse_deals_csv(csv_txt, "bulk")
+    tagged = o.tag_deals(rows, {"ABC.NS": {"roles": ["holding"]}})
+    eq([(t["ticker"], t["value_cr"], t["roles"]) for t in tagged],
+       [("ABC.NS", 25.0, ["holding"])])
+
+
+@test
+def global_events_calendar_parses_and_feeds_week_ahead():
+    import datetime as _dt
+    import json as _j
+    import tempfile
+    n = load("news")
+    d = tempfile.mkdtemp(prefix="ev_")
+    p = os.path.join(d, "ev.yaml")
+    with open(p, "w") as f:
+        f.write("covers_through: 2026-12-31\nevents:\n"
+                "  - {date: 2026-12-16, event: FOMC rate decision, "
+                "region: US, channel: fed_rates}\n"
+                "  - {date: 2026-12-11, event: ECB rate decision, "
+                "region: EU, channel: global_central_banks}\n"
+                "  - {date: 2027-02-05, event: RBI MPC, region: IN}\n"
+                "  - {date: not-a-date, event: broken}\n")
+    cal = n.load_events(p)
+    eq([e["date"] for e in cal["events"]],
+       ["2026-12-11", "2026-12-16", "2027-02-05"],
+       "sorted, a bad date is skipped not fatal")
+    ea = n.events_ahead(cal, _dt.date(2026, 12, 10), 10)
+    eq([e["event"] for e in ea["events"]],
+       ["ECB rate decision", "FOMC rate decision"])
+    eq(ea["stale"], False)
+    true(n.events_ahead(cal, _dt.date(2026, 12, 28), 10)["stale"],
+         "past covers_through: the file needs its yearly update")
+    eq(n.load_events(os.path.join(d, "missing.yaml"))["events"], [])
+    # the weekly message shows those dates itself
+    t = load("send_telegram")
+    lines = t.fmt_events_ahead({"events_ahead": ea})
+    true(any("FOMC rate decision" in ln and "Wed Dec 16" in ln
+             for ln in lines), lines)
+    stale = t.fmt_events_ahead({"events_ahead": {"events": [],
+                                                 "stale": True}})
+    true(any("yearly update" in ln for ln in stale), stale)
+    # and the brief carries them to the analyst
+    b = load("brief")
+    w = b.world_block({"world": [{"name": "Brent crude"}],
+                       "flows": {"available": True, "history": [1, 2]}},
+                      {"date": "2026-12-10", "events_ahead": ea,
+                       "clusters": [{"headline": "h", "sources": 3,
+                                     "india_sectors": ["banks"],
+                                     "us_sectors": ["financials"],
+                                     "links": [{"url": "u1"}, {"url": "u2"}]}]},
+                      "us")
+    eq(w["events_ahead"], ea)
+    eq(w["news"], [{"headline": "h", "sources": 3,
+                    "sectors": ["financials"], "link": "u1"}],
+       "the US run sees US sectors and one link")
+    eq(w["flows_history"], [1, 2])
+    true("history" not in w["flows"])
+    _j.dumps(w)
+
+
+@test
+def prompts_require_world_step_and_no_unsourced_numbers():
+    import json as _j
+    for name in ("analyst_prompt_daily.md", "analyst_prompt_us.md",
+                 "analyst_prompt_weekly.md"):
+        src = open(os.path.join(SCRIPTS, name), encoding="utf-8").read()
+        true("WORLD" in src, f"{name}: no WORLD step")
+        true("out/news.json" in src, f"{name}: does not read news.json")
+        true('"world": [' in src, f"{name}: no world block in the output")
+        true('"world_factor"' in src, f"{name}: no world_factor")
+        true("never state a level, change" in src and
+             "market_context.json" in src,
+             f"{name}: missing the no-unsourced-numbers rule")
+        true("1-3 world developments" in src, name)
+    for name in ("analyst_prompt_daily.md", "analyst_prompt_us.md"):
+        src = open(os.path.join(SCRIPTS, name), encoding="utf-8").read()
+        i, j = src.index("# WORLD STEP"), src.index("# YOUR PROCESS")
+        true(i < j, f"{name}: the WORLD step must come before ideas")
+        true("brief.world" in src, name)
+    # the 🌍 WORLD block renders at most 3 lines, under the regime line
+    t = load("send_telegram")
+    rep = {"world": [{"event": f"e{i}", "channel": "oil",
+                      "effect": "hurts paints"} for i in range(5)]}
+    lines = t.fmt_world_block(rep)
+    eq(len(lines), 4, "a header and at most 3 lines")
+    true("\U0001F30D" in lines[0] and "WORLD" in lines[0])
+    eq(lines[1], " • e0 → oil → hurts paints")
+    eq(t.fmt_world_block({}), [], "no world key: no block, no crash")
+    eq(t.fmt_world_block({"world": "garbage"}), [])
+    _j.dumps(lines)
+
+
+@advisory
+def global_events_calendar_covers_the_next_month():
+    """The tracked calendar needs updating every January; say so before
+    the analyst is left without central-bank dates."""
+    import datetime as _dt
+    n = load("news")
+    cal = n.load_events()
+    true(cal["events"], "calendar/global_events.yaml has no events")
+    ea = n.events_ahead(cal, _dt.date.today(), 30)
+    true(not ea["stale"], "calendar/global_events.yaml covers only through "
+         f"{cal['covers_through']}: add the next months' FOMC, ECB, BoJ, RBI "
+         "and US data dates")
+
+
+
+@test
+def tatsilv_ltcg_countdown_uses_730_days_for_non_equity_etfs():
+    """Bug: portfolio.positions hard-coded 365 days for every lot, and
+    TATSILV.NS was missing from non_equity_etfs, so a silver ETF bought 332
+    days ago showed '33d to long-term' (and was taxed as equity)."""
+    import datetime as _dt
+    pf = load("portfolio")
+    pl = pf._plan()
+    today = _dt.date(2026, 12, 10)
+    lots = [{"date": (today - _dt.timedelta(days=332)).isoformat()}]
+    eq(pl.asset_class("TATSILV.NS", "INR"), "nonequity_etf",
+       "TATSILV.NS must be in costs.non_equity_etfs")
+    eq(pf.days_to_long_term(lots, "TATSILV.NS", "INR", today), 730 - 332)
+    eq(pf.days_to_long_term(lots, "TATAGOLD.NS", "INR", today), 730 - 332)
+    eq(pf.days_to_long_term(lots, "HDFCBANK.NS", "INR", today), 365 - 332,
+       "Indian listed equity stays 365")
+    eq(pf.days_to_long_term(lots, "AAPL", "USD", today), 730 - 332,
+       "foreign shares: 730")
+    eq(pf.days_to_long_term(lots, "BTC-USD", "USD", today), None,
+       "crypto has no long-term rate (Sec 115BBH): no countdown")
+    old = [{"date": (today - _dt.timedelta(days=800)).isoformat()}]
+    eq(pf.days_to_long_term(old + lots, "TATSILV.NS", "INR", today), 730 - 332,
+       "a lot already long-term is skipped; the nearest short-term one counts")
+    eq(pf.days_to_long_term(old, "TATSILV.NS", "INR", today), None)
+    # the tax side agrees: costs.py classifies it the same way
+    c = load("costs")
+    true("TATSILV.NS" in c.NON_EQUITY_ETFS)
+
+
+@test
+def infy_own_pe_converts_usd_statements_to_inr_price():
+    """Bug: Yahoo files INFY.NS statements in USD while the price is INR.
+    Historic EPS = USD net income / shares, divided into an INR price, gave
+    an own 5-year median P/E of 1714.5 (real: ~20), so INFY read as 'cheap
+    vs own history' and the value screen published a 5,292% upside."""
+    import pandas as pd
+    lc = load("lifecycle")
+    years = ["2022-03-31", "2023-03-31", "2024-03-31", "2025-03-31"]
+    idx = pd.to_datetime(years)
+    close = pd.Series([1800.0, 1400.0, 1500.0, 1600.0], index=idx)
+    fx = pd.Series([75.0, 82.0, 83.0, 85.0], index=idx)
+    shares = 4e9
+    # USD net income such that the true INR EPS is 60 every year
+    ni = [60 * shares / r for r in fx]
+    past = {"years": years, "net_income": ni}
+    info = {"currency": "INR", "financialCurrency": "USD",
+            "sharesOutstanding": shares, "trailingPE": 25.0,
+            "trailingEps": 64.0}
+    v = lc.valuation_present(None, info, past, close, fx)
+    eq(v["pe_own_median_5y"], 25.8, "INR price / (USD EPS x year-end rate)")
+    eq(v["vs_own_history"], "in line with own history")
+    true("converted" in v["pe_history_note"], v["pe_history_note"])
+    # mismatch and no exchange-rate history: unknown, never guessed
+    v = lc.valuation_present(None, info, past, close, None)
+    eq((v["pe_own_median_5y"], v["vs_own_history"]), (None, "unknown"))
+    true("USD" in v["pe_history_note"], v["pe_history_note"])
+    eq(v["pe"], 25.0, "the trailing P/E (same currency) is still reported")
+    # the same currency on both sides is untouched
+    same = dict(info, financialCurrency="INR")
+    v = lc.valuation_present(None, same, {"years": years,
+                                          "net_income": [60 * shares] * 4},
+                             close, None)
+    eq(v["pe_own_median_5y"], 25.8)
+    eq(lc.statement_fx(same), (None, None))
+    eq(lc.statement_fx(info), ("USD", "INR"))
+    # a stale dossier that still carries the bad figure is refused
+    V = load("value")
+    r = V.screen_one(_vdoss(present__pe_own_median_5y=1714.5), 25.0)
+    true("own_pe_implausible" in r["failed"], r["failed"])
+    true("valuation_history" in r["failed"],
+         "a corrupt median cannot make a stock 'cheap vs own history'")
+    eq(r["fair_value"], None, "no 5,292% upside from bad data")
+    true("no_eps" not in r["failed"], "named for what it is")
+
+
 def main() -> int:
     global _TMP, _TMP2
     import tempfile

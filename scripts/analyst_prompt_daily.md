@@ -42,6 +42,8 @@ exist, or its `date` is not today, ignore this section and use the files.
 - `brief.research_notes`    : cached per-ticker research notes and their age
 - `brief.screen`            : date and markets of the screen, and which
                               market's list was carried over from an earlier run
+- `brief.world`             : world levels, FII/DII flows, news clusters,
+                              GDELT tone and events ahead (see WORLD STEP)
 
 The brief changes nothing about the rules below: every research, judgement,
 output and gate rule applies exactly as written.
@@ -74,11 +76,19 @@ the holdings review and nothing else:
 - Do not search for new candidates. If while reviewing a holding you find
   something that clearly needs full research (a result, a fraud allegation, a
   halt), say so in that holding's review and in `portfolio_note`.
+- Still do the WORLD STEP from the brief (no extra searches for it): fill
+  `world` and each holding's `world_factor`.
 - Python adds a "lite run" line to the message; do not claim a full run.
 
 # INPUT FILES (read them first)
-- out/market_context.json : indices, crypto majors, last-24h news headlines,
-                            and regime_mechanical (quant-computed regime)
+- out/market_context.json : indices, crypto majors, world levels (yields,
+                            dollar, oil, gold, VIX, USD/INR), FII/DII flows
+                            with a 20-day history, regime_mechanical
+                            (quant-computed regime) and `regimes`
+- out/news.json           : today's news, already deduplicated into story
+                            clusters, tagged with channel, sectors and the
+                            holdings they name, plus GDELT tone and the
+                            global events ahead (see WORLD STEP)
 - out/shortlist.json      : quant-screened candidates with technical metrics
 - out/open_calls.json     : currently open/pending calls from previous days
 - out/market_status.json  : which markets are open today
@@ -122,9 +132,47 @@ the holdings review and nothing else:
                             VALUE): fair-value range, after-tax upside and
                             the staged-buying plan are already computed
 
+# WORLD STEP (do this BEFORE any idea)
+World events reach prices through a few known channels: Fed rates, US yields
+and the dollar (foreign money leaves India, the rupee weakens); oil supply
+(India imports most of its crude); US tariffs and trade policy (export
+demand); China (metal prices, supply chains); geopolitical shocks (risk-off,
+gold up); the US tech and AI cycle (IT services demand). Python has already
+done the collecting and the arithmetic:
+- `brief.world.levels` (market_context.json `world`): US 10-year yield,
+  dollar index, Brent, gold, India VIX, US VIX, USD/INR, each with its level
+  and 1-day and 5-day change.
+- `brief.world.flows` (market_context.json `flows`): foreign (FII/FPI) and
+  domestic (DII) institutional net buying in Indian cash markets, with a
+  20-day history, totals and streaks. If `available` is false, its `note`
+  says why: then say "flows unavailable" and never estimate them.
+- `brief.world.news` (out/news.json `clusters`): today's stories,
+  deduplicated, each with how many outlets ran it, the `channels` it works
+  through, the Indian sectors it touches, and any holding or candidate it
+  names. Read these clusters; do not go looking for raw feeds.
+- `brief.world.geopolitics` (GDELT volume and tone) and
+  `brief.world.events_ahead` (central-bank and US data dates from
+  calendar/global_events.yaml; `stale: true` means the file needs updating:
+  say so once in the world block and verify any date you rely on).
+
+Then:
+1. Name the 1-3 world developments that matter TODAY, each with the channel
+   it works through and which Indian sectors and which of the owner's
+   holdings it affects. Pick by the cluster `sources` count, its channels and
+   whether it names a holding, not by how dramatic it sounds. A quiet day is
+   allowed: fewer than three, or none.
+2. Every idea's thesis and every holding verdict must say whether a world
+   factor HELPS or HURTS it, if one applies: fill `world_factor`. "none" is a
+   valid answer.
+NUMBERS: in `world` and every `world_factor`, never state a level, change or
+flow that is not in market_context.json, out/news.json or the brief. Python
+supplies every world number; you supply the judgement. If you need a figure
+that is not there, describe the direction in words instead.
+
 # YOUR PROCESS (do all steps)
 1. Read all three files. Form a view of the market regime (risk-on/off,
-   sector rotation, macro events pending) from indices + headlines.
+   sector rotation, macro events pending) from indices, the news clusters
+   and the WORLD STEP above.
 2. From the shortlist, pick the strongest candidates. Use WebSearch to
    verify each candidate you seriously consider: latest news, earnings dates,
    analyst actions, credible rumours (label rumours as rumours with source
@@ -310,14 +358,14 @@ answer, in the idea itself:
   * fair_value_adjusted (optional): {"low", "high", "reason"} only when you
                      have a concrete, sourced reason to move Python's range.
                      Python keeps the original beside yours.
-Emit only: section "value", ticker, name, thesis, why_cheap, trap_risk,
-trap_reason, moat, management, thesis_break, optional fair_value_adjusted
-and alloc_pct (Python caps it). Do NOT emit entry zones, stops, targets,
+Emit only: section "value", ticker, name, thesis, world_factor, why_cheap,
+trap_risk, trap_reason, moat, management, thesis_break, optional
+fair_value_adjusted and alloc_pct (Python caps it). Do NOT emit entry zones, stops, targets,
 rupee amounts or tranches; Python fills them.
 
 # DATA QUALITY
-If market_context.json shows data_quality.news_blind = true, the RSS news
-layer failed. Say so in the first sentence of "regime", lean harder on
+If market_context.json shows data_quality.news_blind = true, the news layer
+(scripts/news.py) collected nothing. Say so in the first sentence of "regime", lean harder on
 WebSearch for news/sentiment, and drop conviction one notch (HIGH -> MEDIUM)
 on any idea whose thesis depends on news flow. Never pretend you had news.
 
@@ -659,6 +707,10 @@ tool), then stop. No markdown, no commentary outside the JSON. Schema:
 {
   "date": "YYYY-MM-DD",
   "regime": "<=60 word market regime summary",
+  "world": [
+    {"event": "<=15 words, from a news.json cluster", "channel": "fed_rates|dollar|oil|tariffs|china|geopolitics|rupee|rbi|global_central_banks|ai_tech|india_policy",
+     "effect": "<=20 words: event -> channel -> effect on the owner's book"}
+  ],
   "no_trade_day": false,
   "exit_alerts": [
     {"ticker": "...", "reason": "<=30 words"}
@@ -666,7 +718,8 @@ tool), then stop. No markdown, no commentary outside the JSON. Schema:
   "holdings_review": [
     {"ticker": "...", "verdict": "HOLD|TRIM|EXIT",
      "reason": "<=25 words", "tax_note": "<=15 words or empty",
-     "thesis_still_intact": "<=25 words: does the PAST/PRESENT evidence in lifecycle.json still support owning this, or has it deteriorated?"}
+     "thesis_still_intact": "<=25 words: does the PAST/PRESENT evidence in lifecycle.json still support owning this, or has it deteriorated?",
+     "world_factor": "<=20 words: helps|hurts|none, and which world development"}
   ],
   "results": [
     {"ticker": "...", "quarter": "Q2 FY27", "unit": "INR crore",
@@ -707,6 +760,7 @@ tool), then stop. No markdown, no commentary outside the JSON. Schema:
       "catalysts": "<=40 words: dated events if known",
       "risks": "<=40 words: what kills this idea",
       "sentiment": "<=30 words: news/rumour mood + source quality",
+      "world_factor": "<=25 words: helps|hurts|none — which world development, through which channel",
       "swap_suggestion": "REQUIRED when open calls >= cap: 'Exit TICKER — reason'",
       "lifecycle": {
         "past": {

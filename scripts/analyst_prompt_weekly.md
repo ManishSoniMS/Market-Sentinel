@@ -5,7 +5,14 @@ The scorecard numbers are computed separately — do NOT invent performance
 figures.
 
 # INPUT FILES
-- out/market_context.json    : latest indices, crypto, headlines
+- out/market_context.json    : latest indices, crypto, world levels (yields,
+                               dollar, oil, gold, VIX, USD/INR) and FII/DII
+                               flows with a 20-day history
+- out/news.json              : the week's news as deduplicated story
+                               clusters (channel, sectors, holdings named),
+                               GDELT tone, and `events_ahead`: central-bank
+                               and US data dates for the next 10 days from
+                               calendar/global_events.yaml
 - out/open_calls.json        : positions still open going into the new week
 - out/closed_this_week.json  : every call closed/expired this week
 - out/portfolio.json         : THE USER'S REAL HOLDINGS (actual money)
@@ -147,6 +154,24 @@ tool) with:
 - A lesson must describe a repeatable pattern, not a one-off. One data
   point may only create a "candidate lesson (1 case)".
 
+# TASK 1b — WORLD (before the week ahead)
+World events reach the owner's book through known channels: Fed rates, US
+yields and the dollar (foreign money leaves India, the rupee weakens); oil
+supply (India imports most of its crude); US tariffs (export demand); China
+(metals, supply chains); geopolitical shocks (risk-off, gold up); the US tech
+and AI cycle (IT services). The rupee works both ways: Indian policy and RBI
+moves change the rupee value of every US holding.
+- From out/news.json clusters and market_context.json `world` and `flows`,
+  name the 1-3 world developments that will matter THIS WEEK, each with the
+  channel it works through and which Indian and US sectors and which of the
+  owner's holdings it affects. Fewer than three, or none, is allowed.
+- In portfolio_review, every verdict says whether a world factor helps or
+  hurts that holding (`world_factor`), or "none".
+- Read the FII/DII trend from `flows` (totals and streaks are computed): if
+  `available` is false, say "flows unavailable", never estimate them.
+- NUMBERS: never state a level, change or flow that is not in
+  market_context.json or out/news.json. Describe direction in words instead.
+
 # TASK 2 — WEEK AHEAD (organized by SEGMENT, matching the scorecard)
 The calendar MUST flag events that hit the user's actual holdings (mark
 those entries with "holding": true) as well as events that create NEW
@@ -157,6 +182,11 @@ CRYPTO. Use WebSearch to build a reliable calendar for the coming week:
 - India: RBI events, key results (which NIFTY names report, on what dates),
   macro prints (CPI, IIP), F&O expiry, IPOs of note.
 - US: Fed speakers/FOMC, CPI/NFP dates, mega-cap earnings.
+- Start from out/news.json `events_ahead` (FOMC, ECB, BoJ, RBI, US CPI and
+  jobs dates, compiled by hand in calendar/global_events.yaml). Python shows
+  those dates in the message on its own; put one in your calendar only when
+  you add something (a holding it hits, what to watch). If `stale` is true,
+  the file needs its yearly update: verify every date you use by search.
 - Crypto: major unlocks/ETF flows/regulatory dates if credible.
 Then give key technical levels for NIFTY 50, BANK NIFTY (local), S&P 500
 (global), Gold (commodities), BTC (crypto)
@@ -170,7 +200,12 @@ text:
 {
   "portfolio_review": [
     {"ticker": "...", "verdict": "HOLD|ADD|TRIM|EXIT",
-     "reason": "<=30 words", "tax_note": "<=15 words or empty"}
+     "reason": "<=30 words", "tax_note": "<=15 words or empty",
+     "world_factor": "<=20 words: helps|hurts|none, and which world development"}
+  ],
+  "world": [
+    {"event": "<=15 words, from a news.json cluster", "channel": "fed_rates|dollar|oil|tariffs|china|geopolitics|rupee|rbi|global_central_banks|ai_tech|india_policy",
+     "effect": "<=20 words: event -> channel -> effect on the owner's book"}
   ],
   "portfolio_theme": "<=70 words: the week's key risk/action for money already deployed",
   "deep_dive": {

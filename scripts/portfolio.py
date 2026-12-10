@@ -1404,6 +1404,29 @@ def realized_summary() -> dict:
 
 
 # ------------------------------------------------------------- positions
+def days_to_long_term(lots: list, ticker: str, currency: str,
+                      today: dt.date) -> int | None:
+    """Days until the nearest still-short-term lot turns long-term, or None.
+
+    The holding period comes from plan.py (asset_class / long_term_days), the
+    same source the tax maths uses: 365 days for Indian listed equity, 730
+    for foreign shares and non-equity (gold/silver) ETFs. This used to be a
+    hard-coded 365 for everything, so TATSILV showed "33d to long-term" with
+    almost 400 days actually left, and the analyst was told waiting would cut
+    the tax. Crypto has no long-term rate (Sec 115BBH): no countdown."""
+    plan = _plan()
+    klass = plan.asset_class(ticker, currency)
+    if klass == "crypto":
+        return None
+    lt = plan.long_term_days(klass)
+    to_ltcg = None
+    for l in lots:
+        d = lt - (today - dt.date.fromisoformat(l["date"])).days
+        if d > 0:
+            to_ltcg = d if to_ltcg is None else min(to_ltcg, d)
+    return to_ltcg
+
+
 def positions(with_prices: bool = True) -> list[dict]:
     conn = db()
     tickers = [r["ticker"] for r in
@@ -1420,12 +1443,7 @@ def positions(with_prices: bool = True) -> list[dict]:
         oldest = min(l["date"] for l in lots)
         today = dt.date.today()
         held = (today - dt.date.fromisoformat(oldest)).days
-        # nearest lot that will turn long-term
-        to_ltcg = None
-        for l in sorted(lots, key=lambda x: x["date"]):
-            d = 365 - (today - dt.date.fromisoformat(l["date"])).days
-            if d > 0:
-                to_ltcg = d if to_ltcg is None else min(to_ltcg, d)
+        to_ltcg = days_to_long_term(lots, t, lots[0]["currency"], today)
         out.append({
             "ticker": t, "qty": round(qty, 6), "avg_cost": round(avg, 4),
             "invested": round(cost, 2), "purpose": lots[-1]["purpose"],

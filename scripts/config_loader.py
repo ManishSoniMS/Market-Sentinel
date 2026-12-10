@@ -57,6 +57,13 @@ def _read(path: str) -> dict:
     return d
 
 
+def read_yaml(path: str) -> dict:
+    """Any other tracked YAML mapping (calendar/global_events.yaml). Kept
+    here so the project has one YAML reader; config itself goes through
+    load(), which also applies config.local.yaml."""
+    return _read(path)
+
+
 def _use_local(local: bool | None) -> bool:
     if local is not None:
         return local
