@@ -315,6 +315,11 @@ def fmt_value_card(i: dict) -> str:
             f"\u251c Price {inr(v['price'])} \u00b7 fair value "
             f"{inr(v['fair_low'])}\u2013{inr(v['fair_high'])} "
             f"(own median P/E {v.get('own_median_pe')}{sec})")
+        if v.get("cyclical"):
+            lines.append(
+                f"├ <i>cyclical — normalised EPS</i>"
+                + (f" ({v['eps_used']:g}, the average of the years on file)"
+                   if isinstance(v.get("eps_used"), (int, float)) else ""))
         if v.get("adjusted"):
             o = v.get("original_fair") or {}
             lines.append(
@@ -1153,6 +1158,7 @@ def daily() -> None:
             "classification": "label vs horizon", "geometry": "unreachable levels",
             "post_earnings": "post-earnings rules not met",
             "stop_cap": "stop too wide", "value": "value rules not met",
+            "us_section": "US section switched off",
             "net_rr": "weak reward after costs",
             "net_edge": "profit too small after tax", "portfolio_full": "book full",
             "other": "other"}
@@ -1471,6 +1477,25 @@ def fmt_diagnose_block() -> list:
     return lines
 
 
+def fmt_us_sections(sc: dict) -> list:
+    """Weekly: closed US calls by section, and the recommendation once 20+
+    US trade calls have closed with a negative average (shadow, task 14)."""
+    u = sc.get("us_by_section") or {}
+    secs = u.get("sections") or {}
+    if not secs:
+        return []
+    lines = ["\n\U0001F30E <b>US closed calls by section</b>"]
+    for k, (name, st) in enumerate(secs.items()):
+        mark = "\u2514" if k == len(secs) - 1 and not u.get(
+            "recommendation") else "\u251c"
+        lines.append(f"{mark} {esc(name)}: {st['closed']} closed, "
+                     f"{st['hit_rate_pct']:g}% won, average "
+                     f"{st['avg_return_pct']:+.2f}%")
+    if u.get("recommendation"):
+        lines.append(f"\u2514 \u26a0\ufe0f {esc(u['recommendation'])}")
+    return lines
+
+
 def fmt_value_book_block() -> list:
     """Weekly: each filled value tranche against NIFTY 50 since its fill.
     Judged on return vs the index, never on a hit rate."""
@@ -1483,6 +1508,13 @@ def fmt_value_book_block() -> list:
         return []
     lines = ["\n\U0001F48E <b>VALUE BOOK</b> <i>(return since each tranche "
              "filled, vs NIFTY 50)</i>"]
+    try:
+        with open(os.path.join(OUT, "scorecard.json")) as f:
+            sc = json.load(f)
+    except Exception:  # noqa: BLE001
+        sc = {}
+    for a in sc.get("value_alerts") or []:
+        lines.append(f"\u26a0\ufe0f {esc(a.get('line', ''))}")
     for k, r in enumerate(rows):
         mark = "\u2514" if k == len(rows) - 1 else "\u251c"
         ret = (f"{r['return_pct']:+.1f}%" if r.get("return_pct") is not None
@@ -1711,12 +1743,23 @@ def weekly() -> None:
                 "geometry": "unreachable levels", "stop_cap": "stop too wide",
                 "net_rr": "weak reward after costs",
                 "net_edge": "profit too small after tax",
+                "value": "value rules not met",
+                "us_section": "US section switched off",
                 "portfolio_full": "book full", "other": "other"}
         msg.append(f"\n🔍 <b>IDEA FUNNEL</b> — {fw['days']} trading days "
                    f"<i>(regime: {esc(', '.join(fw['regimes']))})</i>")
+        pv = fw.get("published_value") or 0
         msg.append(f"├ {fw['screened']} screened → {fw['considered']} "
                    f"considered → {fw['proposed']} proposed → "
-                   f"<b>{fw['published']} published</b>")
+                   f"<b>{fw['published']} published</b>"
+                   + (f" ({pv} of them value ideas)" if pv else ""))
+        sh = fw.get("shadow_trade_long")
+        if sh and sh.get("checked"):
+            msg.append(
+                f"├ Shadow, not switched on: a trade could work for "
+                f"{sh['feasible_live']} of {sh['checked']} candidate-days at "
+                f"{sh['window_live']} days, {sh['feasible_long']} at "
+                f"{sh['window_long']} days")
         if fw["rejected_by_stage"]:
             msg.append("├ Claude said no because: " + ", ".join(
                 f"{STAGE.get(k, k)} {v}"
@@ -1835,6 +1878,7 @@ def weekly() -> None:
                     + (f", exp {ss['expectancy_r']}R"
                        if ss['expectancy_r'] is not None else ""))
         msg.append(f"└ Open positions: {s['open']}")
+    msg += fmt_us_sections(sc)
     msg.append(
         f"\n<b>Σ Combined model:</b> {sc['model_week_pct']:+.2f}% wk | "
         f"{sc['model_inception_pct']:+.2f}% since {esc(sc['inception'])}"
@@ -1859,6 +1903,18 @@ def weekly() -> None:
             verdict = ("negative — the system is currently destroying value; "
                        "review lessons.md and cut position count")
         msg.append(f"\n🩺 <b>Health:</b> {verdict}")
+    vs = sc.get("value_summary") or {}
+    if vs.get("names"):
+        line = (f"💎 Value book: {vs['names']} name(s), "
+                f"{vs['tranches_filled']} tranche(s) filled"
+                + (f", {vs['tranches_pending']} pending"
+                   if vs.get("tranches_pending") else ""))
+        if vs.get("avg_return_pct") is not None:
+            line += f", average {vs['avg_return_pct']:+.1f}% since fill"
+            if vs.get("avg_nifty_pct") is not None:
+                line += f" vs NIFTY {vs['avg_nifty_pct']:+.1f}%"
+        msg.append(line + " <i>(judged against the index, not a hit "
+                   "rate)</i>")
     if sc.get("worst_call"):
         w = sc["worst_call"]
         msg.append(

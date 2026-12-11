@@ -368,6 +368,8 @@ governor_mode: "advise"      # advise = full cards + swap suggestion
                              # enforce = silently truncate (not recommended)
 max_hold_days:
   trade: 21                  # mechanical time exit
+  trade_long: 40             # SHADOW only: pre_gate reports what a 40-day trade window
+                             #   would open; not a section, never used for selection
   invest: 365
   short: 1
   crypto: 30
@@ -422,6 +424,11 @@ value:
   min_below_52w_high_pct: 15    # needs this OR PEG below max_peg
   min_upside_pct: 20            # after-tax, to the fair-value midpoint
   max_own_median_pe: 200        # own 5-year median P/E above this is bad data (rule own_pe_implausible)
+  min_eps_ratio_for_pe: 0.6     # own median leaves out years with EPS below this x the latest year
+  min_pe_years: 3               # years left after that, or no own median and no fair value
+  cyclical_sectors: ["Basic Materials", "Energy"]   # valued on average EPS of the years on file
+  cyclical_industry_words: [metal, mining, aluminum, steel, copper, coal]   # industry matches, any sector
+  max_plausible_upside_pct: 60  # after-tax upside above this goes to YOUR CALL, not the value book
   max_value_ideas: 2            # per run
   tranches: [0.4, 0.3, 0.3]
   tranche_drops_pct: [0, 5, 10]
@@ -650,6 +657,19 @@ lite_max_turns: 12
 lite_alert_proximity_pct: 3    # an open call this close to stop/target forces the full run
 ```
 
+### US sections
+
+```yaml
+us:
+  sections_allowed: [trade, invest, value, short]   # a US idea in any other section is dropped (gate us_section)
+  min_closed_trade_calls_to_judge: 20   # the weekly recommends [invest, value] after this many
+                                        #   closed US trade calls with a negative average
+```
+
+The default lists every section, so nothing is dropped. Narrowing it changes
+which ideas get published: it is the owner's decision and a `ruleset_version`
+bump. The weekly's "US closed calls by section" block gives the numbers.
+
 ### Self-update
 
 ```yaml
@@ -754,7 +774,7 @@ All regenerable; none backed up.
 | `closed_this_week.json`    | tracker         | post-mortem input                                                               |
 | `market_status.json`       | market_calendar | open/closed flags, US session in IST                                            |
 | `usage.jsonl`              | usage           | one line per run: stages, Claude turns/tokens/cost, output measures; last ~400 kept |
-| `pre_gate.json`            | pregate         | per market: candidates removed before the analyst, with the reason              |
+| `pre_gate.json`            | pregate         | per market: candidates removed before the analyst, with the reason; `shadow_trade_long` counts (21 vs 40 days, never used) |
 | `analyst_brief.json`       | brief           | the compact input the analyst reads first                                       |
 | `lite_run.json`            | brief           | written only on a quiet day; makes the message say "lite run"                   |
 | `research_cache/<T>.json`  | Claude, research | per-ticker research note; deleted after 3 days                                 |

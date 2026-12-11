@@ -23,6 +23,9 @@ max_open_positions: 10  # portfolio governor threshold
 # at market price. Prevents swing trades drifting into dead money.
 max_hold_days:
   trade: 21
+  trade_long: 40   # SHADOW only (task 14): pre_gate reports how many names a
+                   #   40-day trade could work for. Not a section; switching
+                   #   it on is the owner's decision and an epoch bump.
   invest: 365
   short: 1
   crypto: 30
@@ -118,6 +121,11 @@ value:
   min_below_52w_high_pct: 15    # needs this OR PEG < max_peg
   min_upside_pct: 20            # after-tax upside to the fair-value midpoint
   max_own_median_pe: 200        # own 5-year median P/E above this is bad data: no fair value
+  min_eps_ratio_for_pe: 0.6     # own median leaves out years with EPS below this x the latest year
+  min_pe_years: 3               # years left after that, or no own median (no fair value)
+  cyclical_sectors: ["Basic Materials", "Energy"]   # valued on average EPS, not the latest
+  cyclical_industry_words: [metal, mining, aluminum, steel, copper, coal]
+  max_plausible_upside_pct: 60  # after-tax upside above this goes to YOUR CALL, not the value book
   max_value_ideas: 2            # per run
   tranches: [0.4, 0.3, 0.3]     # staged buying
   tranche_drops_pct: [0, 5, 10] # price level of each tranche below publication
@@ -129,6 +137,16 @@ value:
   # Metals have no earnings, so no fair value: hold them to a target instead.
   target_alloc: {gold: 10, silver: 0}   # % of planning capital
   rebalance_band_pct: 5         # show a rebalance line past this many points
+
+# ------------------------------------------------------------------
+# US sections (task 14). The weekly reports US closed calls by section; after
+# min_closed_trade_calls_to_judge closed US trade calls with a negative
+# average it recommends [invest, value]. Changing this list is the owner's
+# call (and an epoch bump): the code never narrows it.
+# ------------------------------------------------------------------
+us:
+  sections_allowed: [trade, invest, value, short]
+  min_closed_trade_calls_to_judge: 20
 
 # ------------------------------------------------------------------
 # Sentinel Terminal (task 10): /des /fa /rv /gp /hp /eqs /wei /most /eco

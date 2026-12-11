@@ -269,6 +269,58 @@ def fx_at(fx, date: str) -> float | None:
         return None
 
 
+# Version of the own-history P/E method. Dossiers cached before it carry no
+# marker, and value.fair_value() refuses them rather than trust a median
+# that still contains depressed years.
+PE_METHOD = "clean-v1"
+
+
+def current_method(d: dict) -> bool:
+    """False for a cached dossier whose own-history P/E predates
+    PE_METHOD: it is rebuilt, never reused (a cached median could still
+    contain depressed years). A dossier with no earnings history at all has
+    nothing to rebuild."""
+    p = (d or {}).get("present") or {}
+    return p.get("pe_method") == PE_METHOD or not (d or {}).get(
+        "past", {}).get("net_income")
+
+
+def clean_pe_history(rows: list, min_ratio: float = 0.6,
+                     min_years: int = 3) -> tuple:
+    """(median P/E or None, annotated rows) from [{year, eps, price}],
+    oldest first.
+
+    A year whose EPS collapsed has a huge P/E, and the median of those years
+    times today's recovered EPS overstates value. LUPIN.NS: FY23 EPS 9.4
+    (P/E 67) and FY24 41.9 (P/E 38) against FY26 116.6 pulled the median to
+    32.9, and the value screen published +125% upside. Years with EPS below
+    `min_ratio` of the latest full-year EPS are left out, and fewer than
+    `min_years` remaining means no median at all, never a guess."""
+    hist = []
+    latest = next((r["eps"] for r in reversed(rows)
+                   if r.get("eps") is not None), None)
+    for r in rows:
+        eps, px = r.get("eps"), r.get("price")
+        row = {"year": r.get("year"), "eps": _r(eps), "price": _r(px),
+               "pe": _r(px / eps) if eps and eps > 0 and px else None,
+               "used": False, "why": ""}
+        if eps is None or px is None:
+            row["why"] = "no data"
+        elif eps <= 0:
+            row["why"] = "loss year"
+        elif not latest or latest <= 0:
+            row["why"] = "latest year not profitable"
+        elif eps < min_ratio * latest:
+            row["why"] = (f"depressed: EPS below {min_ratio:g}x the latest "
+                          f"full year")
+        else:
+            row["used"] = True
+        hist.append(row)
+    pes = [h["pe"] for h in hist if h["used"] and h["pe"]]
+    med = statistics.median(pes) if len(pes) >= min_years else None
+    return med, hist
+
+
 def valuation_present(tk, info: dict, past: dict, close, fx=None) -> dict:
     """Where valuation sits versus the asset's OWN history, not just the sector.
 
@@ -291,6 +343,7 @@ def valuation_present(tk, info: dict, past: dict, close, fx=None) -> dict:
            if info.get("returnOnEquity") is not None else None,
            "dividend_yield_pct": None,
            "pe_own_median_5y": None,
+           "pe_method": PE_METHOD,
            "vs_own_history": "unknown",
            "pe_percentile_own": None,
            "peg": None,
@@ -311,28 +364,32 @@ def valuation_present(tk, info: dict, past: dict, close, fx=None) -> dict:
         return _finish_valuation(out, past)
     try:
         shares = _num(info.get("sharesOutstanding"))
-        pes = []
+        rows = []
         if shares and close is not None:
             for y, ni in zip(past["years"], past["net_income"]):
-                if not ni or ni <= 0:
-                    continue
                 rate = 1.0
                 if fin:
                     rate = fx_at(fx, y)
                     if not rate:
                         continue          # no rate that year: skip, not guess
-                eps = ni * rate / shares
+                eps = ni * rate / shares if ni is not None else None
                 stamp = close[:y]
-                if len(stamp) == 0:
-                    continue
-                px = float(stamp.iloc[-1])
-                if eps > 0:
-                    pes.append(px / eps)
-        if len(pes) >= 3:
-            med = statistics.median(pes)
+                px = float(stamp.iloc[-1]) if len(stamp) else None
+                rows.append({"year": y, "eps": eps, "price": px})
+        vcfg = _cfg_all().get("value") or {}
+        med, hist = clean_pe_history(
+            rows, float(vcfg.get("min_eps_ratio_for_pe", 0.6)),
+            int(vcfg.get("min_pe_years", 3)))
+        out["pe_history"] = hist
+        eps_all = [r["eps"] for r in rows if r["eps"] is not None]
+        # Cyclicals are valued on average earnings, not the latest (task 14)
+        out["eps_normalised"] = (round(sum(eps_all) / len(eps_all), 2)
+                                 if eps_all else None)
+        if med is not None:
             out["pe_own_median_5y"] = round(med, 1)
             out["pe_history_note"] = ("approximate: current share count "
-                                      "applied to historic earnings"
+                                      "applied to historic earnings; years "
+                                      "with depressed EPS left out"
                                       + (f"; {fin} earnings converted to "
                                          f"{cur} at each year-end rate"
                                          if fin else ""))
@@ -344,6 +401,9 @@ def valuation_present(tk, info: dict, past: dict, close, fx=None) -> dict:
                     "expensive vs own history" if ratio > 1.2 else
                     "cheap vs own history" if ratio < 0.8 else
                     "in line with own history")
+        elif rows:
+            out["pe_history_note"] = (
+                "too few years with normal earnings for an own-history P/E")
     except Exception:
         pass
     return _finish_valuation(out, past)
@@ -833,7 +893,7 @@ def build(limit: int = 60) -> dict:
     for tk in tickers:
         age_h = ((now - built_at[tk]).total_seconds() / 3600
                  if tk in built_at else 1e9)
-        if (tk in cache and tk not in stale
+        if (tk in cache and tk not in stale and current_method(cache[tk])
                 and age_h < cache_ttl_hours(tk, musts, cand_days)):
             use_cache.add(tk)
     # the names that need a fetch go through the pool; assets are then laid
@@ -1009,7 +1069,7 @@ def universe(limit: int | None = None) -> dict:
     todo = []
     for tk in tickers:
         old = store.get(tk)
-        if old and old.get("_built"):
+        if old and old.get("_built") and current_method(old):
             try:
                 age = (now - dt.datetime.fromisoformat(old["_built"])
                        ).total_seconds() / 3600

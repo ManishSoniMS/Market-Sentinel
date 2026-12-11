@@ -187,7 +187,11 @@ def log_report() -> None:
     ideas = sorted(rep.get("ideas", []),
                    key=lambda x: (x.get("net_risk_reward") or 0), reverse=True)
     n = 0
-    n_value = log_value(conn, rep)
+    has_value = any(i.get("section") == "value" for i in
+                    (rep.get("ideas") or []) + [nm.get("idea") or nm for nm in
+                                                rep.get("near_misses") or []])
+    nifty = nifty_now() if has_value else None
+    n_value = log_value(conn, rep, nifty)
     ideas = [i for i in ideas if i.get("section") != "value"]
     for rank, i in enumerate(ideas):
         dup = conn.execute(
@@ -218,21 +222,68 @@ def log_report() -> None:
             ),
         )
         n += 1
-    n_nm = log_near_misses(conn, rep)
+    n_nm = log_near_misses(conn, rep, nifty)
     conn.commit()
     print(f"[tracker] logged {n} new calls"
           + (f" + {n_nm} near-miss paper call(s)" if n_nm else "")
           + (f" + {n_value} value tranche(s)" if n_value else ""))
 
 
-def log_near_misses(conn, rep: dict) -> int:
+def nifty_now() -> float | None:
+    """NIFTY 50's latest close, stored on a value tranche the moment it
+    fills. It used to be left empty and looked up later, so a missing price
+    day changed the benchmark a tranche was judged against."""
+    try:
+        import prices
+        v = prices.last_close(["^NSEI"]).get("^NSEI")
+        return round(float(v), 2) if v else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def log_value_near_miss(conn, rep: dict, nm: dict,
+                        nifty: float | None) -> int:
+    """A value idea sent to YOUR CALL has no stop, so it cannot be a row in
+    `calls` (evaluate() needs one). It becomes one paper row in
+    value_tranches with setup 'near_miss': priced from publication, never in
+    the value book or the committed-rupees total."""
+    i = nm.get("idea") or nm
+    v = i.get("value") or {}
+    price = v.get("price") or i.get("current_price")
+    if not price:
+        return 0
+    if conn.execute(
+            "SELECT 1 FROM value_tranches WHERE ticker=? AND status IN "
+            "('PENDING','FILLED')", (nm["ticker"],)).fetchone():
+        return 0                        # already a live value or paper row
+    conn.execute(
+        """INSERT INTO value_tranches (pub_date, ticker, name, setup,
+           tranche_no, planned_inr, level_price, drop_pct, deadline,
+           ref_price, fair_mid, status, fill_date, fill_price, fill_reason,
+           nifty_at_fill, updated)
+           VALUES (?,?,?, 'near_miss', 1, 0, ?, 0, ?, ?, ?, 'FILLED', ?, ?,
+                   ?, ?, ?)""",
+        (rep["date"], nm["ticker"], i.get("name", ""), price, rep["date"],
+         price, v.get("fair_mid"), rep["date"], price,
+         ("paper: YOUR CALL (" + str(nm.get("failed_rule") or "")[:80]
+          + ")"), nifty, rep["date"]))
+    return 1
+
+
+def log_near_misses(conn, rep: dict, nifty: float | None = None) -> int:
     """Track YOUR CALL ideas as paper calls (tier near_miss, tracked=0 so
     they never touch the model book). This is how the system learns whether a
     quality gate is too strict: near-misses that beat published ideas over 20+
-    closed calls mean a gate is wrong."""
+    closed calls mean a gate is wrong.
+
+    A value near-miss has no stop and used to be skipped here without a
+    word; it is now a paper row in value_tranches (log_value_near_miss)."""
     n = 0
     for nm in rep.get("near_misses") or []:
         i = nm.get("idea") or nm
+        if (i.get("section") or nm.get("section")) == "value":
+            n += log_value_near_miss(conn, rep, nm, nifty)
+            continue
         z = i.get("entry_zone") or nm.get("entry_zone")
         if not z or i.get("stop_loss") is None or i.get("target_1") is None:
             continue
@@ -263,7 +314,7 @@ def log_near_misses(conn, rep: dict) -> int:
 
 
 # ----------------------------------------------------------- value tranches
-def log_value(conn, rep: dict) -> int:
+def log_value(conn, rep: dict, nifty: float | None = None) -> int:
     """A value idea has no swing stop and no hit-rate target, so it is NOT a
     row in `calls` (evaluate() would crash on a missing stop). Each staged
     buy is its own row here, tracked separately, because the question is how
@@ -275,7 +326,8 @@ def log_value(conn, rep: dict) -> int:
             continue
         if conn.execute(
                 "SELECT 1 FROM value_tranches WHERE ticker=? AND status IN "
-                "('PENDING','FILLED')", (i["ticker"],)).fetchone():
+                "('PENDING','FILLED') AND COALESCE(setup,'value')='value'",
+                (i["ticker"],)).fetchone():
             continue                    # one live staged buy per name
         deadline = (dt.date.fromisoformat(rep["date"])
                     + dt.timedelta(days=int(v.get("tranche_days", 30)))
@@ -286,15 +338,16 @@ def log_value(conn, rep: dict) -> int:
                 """INSERT INTO value_tranches (pub_date, ticker, name, setup,
                    tranche_no, planned_inr, level_price, drop_pct, deadline,
                    ref_price, fair_mid, status, fill_date, fill_price,
-                   fill_reason, updated)
-                   VALUES (?,?,?, 'value', ?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   fill_reason, nifty_at_fill, updated)
+                   VALUES (?,?,?, 'value', ?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (rep["date"], i["ticker"], i.get("name", ""), t["n"],
                  t["amount_inr"], t["level"], t.get("drop_pct", 0), deadline,
                  v.get("price"), v.get("fair_mid"),
                  "FILLED" if now else "PENDING",
                  rep["date"] if now else None,
                  t["level"] if now else None,
-                 "at publication" if now else None, rep["date"]))
+                 "at publication" if now else None,
+                 nifty if now else None, rep["date"]))
             n += 1
     return n
 
@@ -333,7 +386,7 @@ def evaluate_value() -> None:
     conn.row_factory = sqlite3.Row
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM value_tranches WHERE status IN ('PENDING','FILLED') "
-        "AND COALESCE(setup,'value')='value'")]
+        "AND COALESCE(setup,'value') IN ('value','near_miss')")]
     if not rows:
         return
     today = dt.date.today().isoformat()
@@ -385,7 +438,8 @@ def value_book() -> list:
     conn.row_factory = sqlite3.Row
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM value_tranches WHERE status='FILLED' "
-        "AND fill_price IS NOT NULL ORDER BY fill_date")]
+        "AND fill_price IS NOT NULL AND COALESCE(setup,'value')='value' "
+        "ORDER BY fill_date")]
     if not rows:
         return []
     try:

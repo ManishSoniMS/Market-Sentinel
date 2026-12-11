@@ -427,9 +427,50 @@ def cost_pct(section: str, ticket_inr: float) -> float:
     return india_delivery_cost_pct(ticket_inr)
 
 
+def loss_tax_credit_pct(section: str, ticker: str, currency: str,
+                        hold_days: int | None, loss_pct: float,
+                        ticket_inr: float, realised: dict | None) -> float:
+    """Tax a loss at the stop would ACTUALLY save, as % of the ticket.
+
+    The net reward-to-risk used to tax a win and give a loss no credit.
+    That is right when nothing this year can absorb the loss, and too
+    pessimistic when realised gains can. The saving is the year's tax with
+    and without the loss, through plan.tax_on(), so the set-off order
+    (short-term loss against short-term gains, then long-term) and the
+    Sec 112A allowance are the Act's, not an approximation. `realised` is
+    plan.realised_this_fy()["buckets"]; None or no gains means no credit.
+    Crypto losses save nothing (Sec 115BBH), nor do intraday shorts
+    (speculative losses offset only speculative income)."""
+    if not realised or loss_pct <= 0 or ticket_inr <= 0:
+        return 0.0
+    if section in ("crypto", "short"):
+        return 0.0
+    P = _plan_mod()
+    klass = P.asset_class(ticker, currency)
+    if klass == "crypto":
+        return 0.0
+    lt = hold_days is not None and hold_days >= P.long_term_days(klass)
+    key = f"{klass}_{'lt' if lt else 'st'}"
+    after = dict(realised)
+    after[key] = after.get(key, 0.0) - ticket_inr * loss_pct / 100
+    saved = (P.tax_on(realised)["total_tax"]
+             - P.tax_on(after)["total_tax"])
+    return round(max(0.0, saved) / ticket_inr * 100, 4)
+
+
+def realised_buckets() -> dict | None:
+    """This financial year's realised gains by tax bucket, or None when the
+    book cannot be read (then no loss gets a tax credit: fail closed)."""
+    try:
+        return _plan_mod().realised_this_fy()["buckets"]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def net_numbers(section: str, currency: str, entry: float, target: float,
                 stop: float, ticket_inr: float, is_short: bool,
-                ticker: str = "", hold_days: int | None = None) -> dict:
+                ticker: str = "", hold_days: int | None = None,
+                realised: dict | None = None) -> dict:
     sec = "us" if currency == "USD" and section != "crypto" else section
     costs = cost_pct(sec, ticket_inr)
     if ticker.upper() in NON_EQUITY_ETFS:
@@ -445,6 +486,9 @@ def net_numbers(section: str, currency: str, entry: float, target: float,
            if pre_tax > 0 else 0.0)
     net = pre_tax * (1 - tax / 100) if pre_tax > 0 else pre_tax
     net_loss = gross_loss + costs                # charges hurt both ways
+    credit = loss_tax_credit_pct(section, ticker, currency, hold_days,
+                                 net_loss, ticket_inr, realised)
+    net_loss -= credit
 
     # -------- rupee illustration at the suggested ticket ------------
     charges_inr = ticket_inr * costs / 100
@@ -456,6 +500,7 @@ def net_numbers(section: str, currency: str, entry: float, target: float,
         "gross_target_pct": round(gross, 2),
         "net_target_pct": round(net, 2),
         "net_loss_at_stop_pct": round(-net_loss, 2),
+        "loss_tax_credit_pct": round(credit, 2),
         "tax_rate_applied_pct": tax,
         "long_term_threshold_days": long_term_threshold(ticker, currency),
         "money": {
@@ -561,7 +606,8 @@ def hard_invariant_break(idea: dict, entry: float | None = None,
     return ""
 
 
-def price_idea(i: dict, cap: dict, entry: float, is_short: bool) -> dict:
+def price_idea(i: dict, cap: dict, entry: float, is_short: bool,
+               realised: dict | None = None) -> dict:
     """Ticket from real capital x this idea's alloc_pct, then net maths at
     that ticket. Called again after alloc_pct is final, so the net figures
     always describe the money actually used."""
@@ -572,7 +618,8 @@ def price_idea(i: dict, cap: dict, entry: float, is_short: bool) -> dict:
     nn = net_numbers(i["section"], i.get("currency", "INR"), entry,
                      i["target_1"], i["stop_loss"], ticket, is_short,
                      i.get("ticker", ""),
-                     hold_days=horizon_days(i.get("horizon", "")))
+                     hold_days=horizon_days(i.get("horizon", "")),
+                     realised=realised)
     i.update(nn)
     i["ticket_inr"] = ticket
     if t["capped"]:
@@ -635,7 +682,8 @@ def _open_value_inr() -> float:
         conn = sqlite3.connect(os.path.join(ROOT, "data", "calls.db"))
         r = conn.execute("SELECT COALESCE(SUM(planned_inr),0) FROM "
                          "value_tranches WHERE status IN "
-                         "('PENDING','FILLED')").fetchone()
+                         "('PENDING','FILLED') AND "
+                         "COALESCE(setup,'value')='value'").fetchone()
         conn.close()
         return float(r[0] or 0)
     except Exception:  # noqa: BLE001
@@ -667,6 +715,13 @@ def value_verdict(idea: dict, dossier: dict | None, fv: dict | None,
     if fv["after_tax_upside_pct"] < up_min:
         return (f"after-tax upside {fv['after_tax_upside_pct']:g}% < "
                 f"{up_min:g}% minimum")
+    # LUPIN +125% and NALCO +144% were published as value ideas. Upside that
+    # large is far more often a distorted fair value than a gift: it goes to
+    # YOUR CALL with the reason, never to the value book.
+    up_max = float(v.get("max_plausible_upside_pct", 60))
+    if fv["after_tax_upside_pct"] > up_max:
+        return (f"fair value likely distorted "
+                f"(+{fv['after_tax_upside_pct']:g}%)")
     tb = str(idea.get("thesis_break") or "").strip()
     if len(tb) < 15:
         return "no checkable thesis-break condition from the analyst"
@@ -736,6 +791,9 @@ def price_value_idea(i: dict, d: dict, cap: dict) -> dict | None:
         "adjusted": bool(fv.get("adjusted_by_analyst")),
         "adjust_reason": fv.get("adjust_reason"),
         "own_median_pe": fv["own_median_pe"], "sector_pe": fv["sector_pe"],
+        "cyclical": bool(fv.get("cyclical")),
+        "eps_basis": fv.get("eps_basis", "trailing"),
+        "eps_used": fv.get("eps_used"),
         "sector_missing": fv["sector_missing"],
         "upside_pct": fv["upside_pct"],
         "after_tax_upside_pct": fv["after_tax_upside_pct"],
@@ -752,6 +810,15 @@ def price_value_idea(i: dict, d: dict, cap: dict) -> dict | None:
 
 # ----------------------------------------------------------------- enrich
 STOP_CAPS = {"trade": 8.0, "invest": 12.0, "short": 3.0, "crypto": 10.0}
+US_SECTIONS = set((_CFG.get("us") or {}).get(
+    "sections_allowed", ["trade", "invest", "value", "short"]))
+
+
+def net_rr(nn: dict, risk: float) -> float | None:
+    """Net reward over the risk at the stop, less any tax that loss would
+    really save (zero unless this year's realised gains can absorb it)."""
+    eff = risk - float(nn.get("loss_tax_credit_pct") or 0.0)
+    return round(nn["net_target_pct"] / eff, 2) if eff > 0 else None
 MAX_RISK_BUDGET = 120.0        # alloc_pct x stop_dist_pct ceiling (~1.2%)
 
 
@@ -769,6 +836,7 @@ def enrich() -> None:
     slots = max(0, MAX_OPEN - open_count)
 
     ATR_MAP = _atr_lookup()
+    realised = realised_buckets()
     cap = _plan_mod().effective_capital()
     rep["capital"] = cap
     all_ideas = rep.get("ideas", [])
@@ -799,7 +867,7 @@ def enrich() -> None:
             i["alloc_pct"] = round(i.get("alloc_pct", 5) * rm, 1)
             i["alloc_note"] = (f"RECOVERY market: swing long at x{rm:g} "
                                f"size")
-        nn = price_idea(i, cap, entry, is_short)
+        nn = price_idea(i, cap, entry, is_short, realised)
 
         def miss(gate: str, rule: str) -> None:
             """Record a QUALITY-gate failure. The owner's-choice limits
@@ -813,8 +881,15 @@ def enrich() -> None:
             i["validity_days"] = 0               # intraday only, always
         # Kill-switch: an idea whose net edge is dust is not an idea.
         risk = abs(entry - i["stop_loss"]) / entry * 100
-        i["net_risk_reward"] = round(nn["net_target_pct"] / risk, 2) \
-            if risk > 0 else None
+        i["net_risk_reward"] = net_rr(nn, risk)
+
+        # US sections the owner allows (shadow-reported weekly, task 14).
+        # The default lists every section, so nothing is dropped today.
+        if (market_of(i) == "us" and i["section"] != "crypto"
+                and i["section"] not in US_SECTIONS):
+            dropped.append(f"{i['ticker']} (us section: {i['section']} is "
+                           f"not in us.sections_allowed)")
+            continue
 
         # classification gate: does the label match the actual horizon?
         cv = classification_verdict(i)
@@ -883,9 +958,8 @@ def enrich() -> None:
 
         # alloc_pct is final now: re-price at the ticket it implies, so the
         # net edge below describes the money that will actually be used.
-        nn = price_idea(i, cap, entry, is_short)
-        i["net_risk_reward"] = round(nn["net_target_pct"] / risk, 2) \
-            if risk > 0 else None
+        nn = price_idea(i, cap, entry, is_short, realised)
+        i["net_risk_reward"] = net_rr(nn, risk)
         i["keep_it"] = _plan_mod().keep_it_baseline(
             i["ticket_inr"], i["hold_days"])
 
@@ -970,7 +1044,8 @@ def enrich() -> None:
         rep["no_trade_day"] = True
 
     rep["funnel"] = build_funnel(rep, proposed_count, dropped,
-                                 len(kept) + len(value_kept))
+                                 len(kept) + len(value_kept),
+                                 published_value=len(value_kept))
     rep["funnel"]["near_misses"] = len(rep["near_misses"])
     save_funnel(rep["funnel"])
 
@@ -993,6 +1068,7 @@ GATE_LABELS = {
     "portfolio_full": "book already full",
     "value": "value rules not met (durable, cheap vs own history, upside, "
              "thesis-break)",
+    "us_section": "US section not in us.sections_allowed",
     "other": "other",
 }
 
@@ -1011,6 +1087,8 @@ def gate_of(reason: str) -> str:
         return "post_earnings"
     if "(value:" in r:
         return "value"
+    if "us section:" in r:
+        return "us_section"
     if "intl premium:" in r:
         return "intl_premium"
     if "> cap" in r:
@@ -1024,7 +1102,8 @@ def gate_of(reason: str) -> str:
     return "other"
 
 
-def build_funnel(rep: dict, proposed: int, dropped: list, published: int) -> dict:
+def build_funnel(rep: dict, proposed: int, dropped: list, published: int,
+                 published_value: int = 0) -> dict:
     """Where did today's ideas die? Separates 'the market offered nothing'
     from 'my own filters removed everything' — which look identical in a
     plain 'no setups today' message."""
@@ -1045,6 +1124,7 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int) -> dic
     except Exception:  # noqa: BLE001
         pass
     by_gate: dict = {}
+    shadow = None
     # candidates the pre-gate removed BEFORE the analyst saw them: they are
     # part of the funnel (screened -> pre_gate -> considered), not invisible
     mkt = "us" if "us_regime" in rep else "india"
@@ -1055,6 +1135,8 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int) -> dic
         if sec.get("date") == dt.date.today().isoformat() and sec.get(
                 "dropped"):
             by_gate["pre_gate"] = len(sec["dropped"])
+        if sec.get("date") == dt.date.today().isoformat():
+            shadow = sec.get("shadow_trade_long")
     except Exception:  # noqa: BLE001
         pass
     for d in dropped:
@@ -1084,7 +1166,16 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int) -> dic
         "proposed": proposed,
         "dropped_by_gate": by_gate,
         "published": published,
+        # value ideas are a separate book: counted, and labelled as such,
+        # so "1 published" is never read as a swing call (task 14)
+        "published_value": published_value,
+        "published_calls": published - published_value,
         "cause": cause,
+        # SHADOW (task 14): trade feasibility at 21 vs 40 days; never used
+        # for selection, summed in the weekly for the owner's decision
+        "shadow_trade_long": ({k: shadow.get(k) for k in (
+            "window_live", "window_long", "checked", "feasible_live",
+            "feasible_long")} if isinstance(shadow, dict) else None),
     }
 
 

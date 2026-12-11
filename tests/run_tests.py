@@ -3643,6 +3643,7 @@ def _vdoss(**kw):
                   "profit_jump_warning": False},
          "present": {"roe_pct": 18.0, "debt_to_equity": 0.3, "pe": 15.0,
                      "eps_ttm": 10.0, "pe_own_median_5y": 20.0,
+                     "pe_method": "clean-v1", "eps_normalised": 8.0,
                      "vs_own_history": "cheap vs own history",
                      "pct_from_52w_high": -20.0, "peg": 1.0,
                      "sector_pe_median": 25.0}}
@@ -3675,6 +3676,7 @@ def value_screen_applies_every_threshold():
         "no_eps": _vdoss(present__eps_ttm=None),
         "upside": _vdoss(present__pe_own_median_5y=10.0),
         "own_pe_implausible": _vdoss(present__pe_own_median_5y=250.0),
+        "pe_history_stale": _vdoss(present__pe_method=None),
     }
     for rule, d in cases.items():
         r = V.screen_one(d, 25.0 if rule != "upside" else 10.0)
@@ -6277,6 +6279,387 @@ def infy_own_pe_converts_usd_statements_to_inr_price():
          "a corrupt median cannot make a stock 'cheap vs own history'")
     eq(r["fair_value"], None, "no 5,292% upside from bad data")
     true("no_eps" not in r["failed"], "named for what it is")
+
+
+# ------------------------------------------------- task 14: prediction quality
+@test
+def pe_history_excludes_depressed_eps_years():
+    """Bug: LUPIN.NS FY23 EPS 9.4 (P/E 67) and FY24 41.9 (P/E 38) against
+    FY26 116.6 pulled the own 5-year median P/E to 32.9, and the value
+    screen published +125% upside. Years below 0.6x the latest full-year
+    EPS are left out; fewer than 3 left means no median, no fair value."""
+    lc = load("lifecycle")
+    lupin = [{"year": "2023-03-31", "eps": 9.40, "price": 634.2},
+             {"year": "2024-03-31", "eps": 41.86, "price": 1588.3},
+             {"year": "2025-03-31", "eps": 71.75, "price": 2000.9},
+             {"year": "2026-03-31", "eps": 116.60, "price": 2297.2}]
+    med, hist = lc.clean_pe_history(lupin, 0.6, 3)
+    eq(med, None, "only FY25 and FY26 are normal years: too few")
+    eq([h["used"] for h in hist], [False, False, True, True])
+    true("depressed" in hist[0]["why"], hist[0]["why"])
+    close(hist[0]["pe"], 67.47, 0.05, "the excluded year is still shown")
+    # the old method's answer, for the record
+    import statistics
+    close(statistics.median([h["pe"] for h in hist]), 32.9, 0.05)
+    # five years, three normal: the median is theirs alone
+    rows = [{"year": "y1", "eps": 2.0, "price": 200.0},    # P/E 100, dropped
+            {"year": "y2", "eps": 8.0, "price": 160.0},    # 20
+            {"year": "y3", "eps": -1.0, "price": 150.0},   # loss year
+            {"year": "y4", "eps": 9.0, "price": 162.0},    # 18
+            {"year": "y5", "eps": 10.0, "price": 220.0}]   # 22
+    med, hist = lc.clean_pe_history(rows, 0.6, 3)
+    close(med, 20.0, 0.01)
+    eq(hist[2]["why"], "loss year")
+    # a loss in the latest year: no own-history P/E at all
+    med, _ = lc.clean_pe_history(rows[:4], 0.6, 3)
+    eq(med, None)
+    # through valuation_present: the dossier carries the method marker and
+    # the history, and a ratio from config
+    import pandas as pd
+    years = [r["year"] for r in lupin]
+    px = pd.Series([r["price"] for r in lupin], index=pd.to_datetime(years))
+    shares = 1e8
+    v = lc.valuation_present(None, {"sharesOutstanding": shares,
+                                    "trailingPE": 18.4, "trailingEps": 113.5},
+                             {"years": years,
+                              "net_income": [r["eps"] * shares
+                                             for r in lupin]}, px)
+    eq(v["pe_own_median_5y"], None)
+    eq(v["vs_own_history"], "unknown", "never 'cheap' on a broken median")
+    eq(v["pe_method"], lc.PE_METHOD)
+    eq(len(v["pe_history"]), 4)
+    # a dossier cached under the old method gets no fair value and a named
+    # rule, and the cache treats it as expired
+    V = load("value")
+    eq(V.PE_METHOD, lc.PE_METHOD, "value.py and lifecycle.py must agree")
+    old = _vdoss(present__pe_method=None)
+    eq(V.fair_value(old, 25.0, 150.0, 13.0), None)
+    true("pe_history_stale" in V.screen_one(old, 25.0)["failed"])
+    eq(lc.current_method(old), False)
+    eq(lc.current_method(_vdoss()), True)
+
+
+@test
+def cyclical_sectors_use_normalised_eps():
+    """NALCO's earnings follow aluminium: trailing EPS near a peak times a
+    multiple overstates value. Cyclicals use the average EPS on file."""
+    V = load("value")
+    vc = {"cyclical_sectors": ["Basic Materials", "Energy"],
+          "cyclical_industry_words": ["metal", "mining", "aluminum"]}
+    steel = _vdoss(sector="Basic Materials", industry="Steel")
+    fv = V.fair_value(steel, 25.0, 150.0, 13.0, vc)
+    eq((fv["cyclical"], fv["eps_basis"], fv["eps_used"]),
+       (True, "normalised", 8.0))
+    eq((fv["low"], fv["high"]), (160.0, 200.0), "8 x 20 and 8 x 25")
+    eq(fv["eps_ttm"], 10.0, "the trailing figure is kept for the record")
+    alu = _vdoss(sector="Industrials", industry="Aluminum")
+    eq(V.is_cyclical(alu, vc), True, "matched on the industry too")
+    plain = V.fair_value(_vdoss(), 25.0, 150.0, 13.0, vc)
+    eq((plain["cyclical"], plain["eps_used"]), (False, 10.0))
+    eq(V.fair_value(_vdoss(sector="Energy", present__eps_normalised=None),
+                    25.0, 150.0, 13.0, vc), None,
+       "a cyclical with no average EPS gets no fair value")
+    # the default config marks Basic Materials cyclical
+    eq(V.is_cyclical(_vdoss(sector="Basic Materials")), True)
+    # the card says so
+    tg = load("send_telegram")
+    card = tg.fmt_value_card({"ticker": "NATIONALUM.NS", "value": {
+        "price": 300.0, "fair_low": 280.0, "fair_high": 320.0,
+        "own_median_pe": 10.3, "sector_pe": 12.0, "cyclical": True,
+        "eps_used": 19.7, "upside_pct": 0.0, "after_tax_upside_pct": 0.0}})
+    true("cyclical — normalised EPS" in card, card)
+
+
+@test
+def implausible_value_upside_goes_to_your_call():
+    """LUPIN +125% and NALCO +144% were published as value ideas. Above
+    value.max_plausible_upside_pct the idea goes to YOUR CALL with the
+    reason, not into the value book."""
+    cs = load("costs")
+    vc = {"min_durability": 65, "min_upside_pct": 20,
+          "max_plausible_upside_pct": 60}
+    d = _vdoss()
+    idea = {"ticker": "LUPIN.NS", "section": "value", "current_price": 2016.0,
+            "thesis_break": "two quarters of falling US generics revenue"}
+    why = cs.value_verdict(idea, d, {"after_tax_upside_pct": 125.4}, vc)
+    eq(why, "fair value likely distorted (+125.4%)")
+    eq(cs.gate_of(f"LUPIN.NS (value: {why})"), "value", "a named gate")
+    eq(cs.value_verdict(idea, d, {"after_tax_upside_pct": 59.0}, vc), "")
+    eq(cs.value_verdict(idea, d, {"after_tax_upside_pct": 60.0}, vc), "",
+       "the cap itself is allowed")
+    true(cs.value_verdict(idea, d, {"after_tax_upside_pct": 19.0}, vc)
+         .startswith("after-tax upside"), "the minimum still applies first")
+    old = cs._lifecycle_flag_text
+    cs._lifecycle_flag_text = lambda t: ""
+    try:
+        nm = cs._near_miss(idea, "value", why, 2016.0)
+    finally:
+        cs._lifecycle_flag_text = old
+    true(nm is not None, "a distorted fair value is the owner's call")
+    eq((nm["failed_gate"], nm["failed_rule"]), ("value", why))
+    import yaml
+    with open(os.path.join(ROOT, "config.yaml")) as f:
+        raw = f.read()
+    true("max_plausible_upside_pct: 60" in raw, "default 60 in config")
+
+
+@test
+def value_book_counts_in_scorecard_and_funnel():
+    """The weekly health line said "0 calls, too early to judge" while five
+    value names were bought. The value book is its own scorecard line and
+    is counted, labelled, in the funnel."""
+    import tempfile
+    import datetime as _d
+    sc = load("scorecard")
+    book = [{"ticker": "A.NS", "tranche": 1, "return_pct": 10.0,
+             "nifty_pct": 2.0, "vs_nifty_pts": 8.0},
+            {"ticker": "A.NS", "tranche": 2, "return_pct": 4.0,
+             "nifty_pct": 1.0, "vs_nifty_pts": 3.0},
+            {"ticker": "B.NS", "tranche": 1, "return_pct": None,
+             "nifty_pct": None, "vs_nifty_pts": None}]
+    s = sc.value_summary(book, pending=2)
+    eq((s["names"], s["tranches_filled"], s["tranches_pending"]), (2, 3, 2))
+    eq((s["avg_return_pct"], s["avg_nifty_pct"], s["avg_vs_nifty_pts"]),
+       (7.0, 1.5, 5.5), "unknown returns are left out, not zeroed")
+    eq(sc.value_summary([])["names"], 0)
+    cs = load("costs")
+    d = tempfile.mkdtemp(prefix="fn14_")
+    old = cs.OUT
+    cs.OUT = d
+    try:
+        fn = cs.build_funnel({"date": _d.date.today().isoformat()}, 2, [], 2,
+                             published_value=1)
+    finally:
+        cs.OUT = old
+    eq((fn["published"], fn["published_value"], fn["published_calls"]),
+       (2, 1, 1))
+    src = open(os.path.join(SCRIPTS, "send_telegram.py"),
+               encoding="utf-8").read()
+    true("of them value ideas" in src and "Value book:" in src,
+         "the weekly shows both")
+
+
+@test
+def nifty_at_fill_is_recorded_at_fill_time():
+    """nifty_at_fill was left empty at publication and looked up later, so
+    the benchmark a tranche is judged against could drift."""
+    import json as _j
+    import tempfile
+    t = load("tracker")
+    with tempfile.TemporaryDirectory() as tmp:
+        t.DB = os.path.join(tmp, "calls.db")
+        t.OUT = tmp
+        plan = [{"n": 1, "amount_inr": 6000, "level": 100.0, "drop_pct": 0},
+                {"n": 2, "amount_inr": 4500, "level": 95.0, "drop_pct": 5}]
+        rep = {"date": "2026-12-11", "ideas": [{
+            "section": "value", "ticker": "VAL.NS", "name": "Val",
+            "value": {"tranches": plan, "price": 100.0, "fair_mid": 130.0,
+                      "tranche_days": 30}}]}
+        with open(os.path.join(tmp, "report.json"), "w") as f:
+            _j.dump(rep, f)
+        t.nifty_now = lambda: 25772.4
+        old_argv = sys.argv
+        sys.argv = ["tracker.py", "log"]
+        try:
+            t.log_report()
+        finally:
+            sys.argv = old_argv
+        conn = t.db()
+        rows = conn.execute("SELECT tranche_no, status, nifty_at_fill FROM "
+                            "value_tranches ORDER BY tranche_no").fetchall()
+        eq([tuple(r) for r in rows],
+           [(1, "FILLED", 25772.4), (2, "PENDING", None)],
+           "filled now: NIFTY now; pending: set when it fills")
+    src = open(os.path.join(SCRIPTS, "tracker.py"), encoding="utf-8").read()
+    true("nifty_at_fill=? WHERE id=?" in src,
+         "a later fill still stores NIFTY on its fill day")
+
+
+def _realised(**kw):
+    b = {"indian_equity_st": 0.0, "indian_equity_lt": 0.0,
+         "foreign_equity_st": 0.0, "foreign_equity_lt": 0.0,
+         "nonequity_etf_st": 0.0, "nonequity_etf_lt": 0.0, "crypto": 0.0}
+    b.update(kw)
+    return b
+
+
+@test
+def loss_tax_credit_only_up_to_absorbable_gains():
+    """A loss at the stop is reduced by the tax it would actually save:
+    short-term loss against short-term gains first, then long-term, and the
+    Sec 112A allowance already applied. Never more than the gains absorb."""
+    cs = load("costs")
+    st = cs.C["tax"]["stcg_equity_pct"]
+    lt = cs.C["tax"]["ltcg_equity_pct"]
+    f = cs.loss_tax_credit_pct
+    # Rs 5,000 loss on a Rs 1 lakh ticket, Rs 10,000 short-term gains
+    close(f("trade", "X.NS", "INR", 21, 5.0, 100000,
+            _realised(indian_equity_st=10000)), 5.0 * st / 100, 0.001)
+    # only Rs 2,000 of gains: credit for Rs 2,000, not Rs 5,000
+    close(f("trade", "X.NS", "INR", 21, 5.0, 100000,
+            _realised(indian_equity_st=2000)), 2000 * st / 100 / 1000, 0.001)
+    # long-term gains above the allowance absorb it at the LT rate
+    close(f("trade", "X.NS", "INR", 21, 5.0, 100000,
+            _realised(indian_equity_lt=200000)), 5.0 * lt / 100, 0.001)
+    # long-term gains inside the Rs 1.25 lakh allowance: no tax to save
+    eq(f("trade", "X.NS", "INR", 21, 5.0, 100000,
+         _realised(indian_equity_lt=100000)), 0.0)
+    # through net_numbers: the loss shrinks and so does the risk in R:R
+    base = cs.net_numbers("trade", "INR", 100.0, 110.0, 95.0, 100000, False,
+                          "X.NS", hold_days=21)
+    cr = cs.net_numbers("trade", "INR", 100.0, 110.0, 95.0, 100000, False,
+                        "X.NS", hold_days=21,
+                        realised=_realised(indian_equity_st=50000))
+    true(cr["loss_tax_credit_pct"] > 0)
+    close(cr["net_loss_at_stop_pct"],
+          base["net_loss_at_stop_pct"] + cr["loss_tax_credit_pct"], 0.02)
+    eq(cr["net_target_pct"], base["net_target_pct"], "wins are unchanged")
+    true(cs.net_rr(cr, 5.0) > cs.net_rr(base, 5.0))
+
+
+@test
+def loss_tax_credit_zero_when_no_gains_and_for_crypto():
+    cs = load("costs")
+    f = cs.loss_tax_credit_pct
+    eq(f("trade", "X.NS", "INR", 21, 5.0, 100000, None), 0.0,
+       "book unreadable: no credit (fail closed)")
+    eq(f("trade", "X.NS", "INR", 21, 5.0, 100000, _realised()), 0.0,
+       "no gains this year: nothing to save (the owner's case today)")
+    eq(f("crypto", "BTC", "INR", 30, 5.0, 100000,
+         _realised(crypto=50000, indian_equity_st=50000)), 0.0,
+       "Sec 115BBH: a crypto loss saves nothing")
+    eq(f("trade", "X.NS", "INR", 21, 5.0, 100000, _realised(crypto=50000)),
+       0.0, "crypto gains absorb no other loss")
+    eq(f("short", "X.NS", "INR", 1, 2.0, 100000,
+         _realised(indian_equity_st=50000)), 0.0,
+       "an intraday loss is speculative: it offsets no capital gain")
+    base = cs.net_numbers("trade", "INR", 100.0, 110.0, 95.0, 50000, False,
+                          "X.NS", hold_days=21)
+    eq(base["loss_tax_credit_pct"], 0.0)
+    eq(cs.net_rr(base, 5.0), round(base["net_target_pct"] / 5.0, 2),
+       "with no credit, R:R is exactly what it was")
+
+
+@test
+def shadow_trade_long_window_never_changes_live_selection():
+    """SHADOW: max_hold_days.trade_long is reported, never applied."""
+    import json as _j
+    import tempfile
+    import datetime as _d
+    pg, cs = load("pregate"), _gate_costs()
+    cfg = {"min_ticket_inr": 3000, "max_alloc_pct_per_trade": 10,
+           "max_alloc_pct_per_invest": 15, "pre_gate": {"enabled": True},
+           "max_hold_days": {"trade": 21, "trade_long": 40}}
+    grid = [{"ticker": f"T{k}.NS", "atr_pct": round(0.2 + k * 0.1, 2)}
+            for k in range(40)]
+    live = [pg.trade_feasible(c, "INR", cs, 35000, cfg, 21) for c in grid]
+    long_ = [pg.trade_feasible(c, "INR", cs, 35000, cfg, 40) for c in grid]
+    true(all(b or not a for a, b in zip(live, long_)),
+         "anything feasible at 21 days is feasible at 40")
+    true(any(b and not a for a, b in zip(live, long_)),
+         "some calm names only work over the longer window")
+    eq(pg.trade_feasible({"ticker": "X"}, "INR", cs, 35000, cfg, 21), None)
+    d = tempfile.mkdtemp(prefix="sh_")
+    with open(os.path.join(d, "shortlist.json"), "w") as f:
+        _j.dump({"date": _d.date.today().isoformat(), "india": grid}, f)
+    a = pg.run(["india"], out=d, costs=cs, capital_inr=35000, cfg=cfg,
+               write=False)
+    cfg2 = dict(cfg, max_hold_days={"trade": 21, "trade_long": 400})
+    b = pg.run(["india"], out=d, costs=cs, capital_inr=35000, cfg=cfg2,
+               write=False)
+    for k in ("kept", "dropped", "checked"):
+        eq(a["markets"]["india"][k], b["markets"]["india"][k],
+           f"trade_long changed the live {k}")
+    sh = a["markets"]["india"]["shadow_trade_long"]
+    eq((sh["window_live"], sh["window_long"], sh["checked"]), (21, 40, 40))
+    true(sh["feasible_long"] > sh["feasible_live"])
+    # the live trade window is still 21 days everywhere costs.py looks
+    eq(cs.effective_hold_days({"section": "trade", "horizon": ""}),
+       cs.HOLD.get("trade", 21))
+    eq(cs.HOLD.get("trade"), 21)
+    true("trade_long" not in cs.STOP_CAPS, "not a section")
+
+
+@test
+def us_section_breakdown_in_weekly():
+    """US calls: 12 closed, 33% won, -4.5% per call against ~2% FX. The
+    weekly shows US closed calls by section, and after 20 closed US trade
+    calls with a negative average it recommends invest and value only."""
+    sc = load("scorecard")
+
+    def call(sec, ret, cur="USD", tier="published"):
+        return {"section": sec, "currency": cur, "tier": tier,
+                "close_date": "2026-12-01", "pct_return": ret,
+                "status": "WON" if ret > 0 else "LOST"}
+    calls = ([call("trade", 3.0)] * 6 + [call("trade", -4.0)] * 13
+             + [call("invest", 5.0)] * 2 + [call("trade", 9.0, "INR")] * 30
+             + [call("trade", 50.0, tier="near_miss")] * 5
+             + [call("crypto", -9.0)] * 3)
+    u = sc.us_by_section(calls, 20)
+    eq(u["sections"]["trade"]["closed"], 19, "India and paper calls left out")
+    true("crypto" not in u["sections"], "BTC is priced in USD, not a US call")
+    close(u["sections"]["trade"]["avg_return_pct"], -1.79, 0.01)
+    eq(u["sections"]["invest"]["hit_rate_pct"], 100.0)
+    eq(u["recommendation"], None, "19 closed: too early to recommend")
+    u = sc.us_by_section(calls + [call("trade", -4.0)], 20)
+    true("invest and value" in u["recommendation"]
+         and "20 closed US trade" in u["recommendation"]
+         and "-1.90%" in u["recommendation"], u["recommendation"])
+    pos = [call("trade", 2.0)] * 25
+    eq(sc.us_by_section(pos, 20)["recommendation"], None)
+    tg = load("send_telegram")
+    lines = tg.fmt_us_sections({"us_by_section": u})
+    true(any("trade: 20 closed" in x for x in lines), lines)
+    true(any("invest and value" in x for x in lines))
+    cs = _gate_costs()
+    eq(cs.US_SECTIONS, {"trade", "invest", "value", "short"},
+       "the default leaves every US section on")
+    eq(cs.gate_of("MU (us section: trade is not in us.sections_allowed)"),
+       "us_section")
+    true("us_section" in cs.GATE_LABELS)
+
+
+@test
+def near_misses_are_logged_with_tier():
+    """Finding (task 14): the ledger had zero near_miss rows because no run
+    since the field was added produced one (code gates dropped nothing;
+    the analyst's own rejections are not near-misses). Logging works for
+    swing near-misses; value near-misses (no stop) were silently skipped
+    and are now paper rows in value_tranches."""
+    import tempfile
+    t = load("tracker")
+    with tempfile.TemporaryDirectory() as tmp:
+        t.DB = os.path.join(tmp, "calls.db")
+        conn = t.db()
+        swing = {"ticker": "SW.NS", "failed_gate": "net_rr",
+                 "failed_rule": "net R:R 1.1 < 1.2",
+                 "idea": {"section": "trade", "ticker": "SW.NS",
+                          "entry_zone": [100.0, 101.0], "stop_loss": 95.0,
+                          "target_1": 110.0, "validity_days": 5}}
+        val = {"ticker": "LUPIN.NS", "section": "value",
+               "failed_gate": "value",
+               "failed_rule": "fair value likely distorted (+125%)",
+               "idea": {"section": "value", "ticker": "LUPIN.NS",
+                        "stop_loss": None,
+                        "value": {"price": 2016.0, "fair_mid": 4535.0}}}
+        rep = {"date": "2026-12-11", "near_misses": [swing, val]}
+        eq(t.log_near_misses(conn, rep, 25772.4), 2)
+        r = conn.execute("SELECT tier, tracked FROM calls WHERE ticker="
+                         "'SW.NS'").fetchone()
+        eq(tuple(r), ("near_miss", 0), "a paper call, never in the book")
+        v = conn.execute("SELECT setup, status, fill_price, planned_inr, "
+                         "nifty_at_fill FROM value_tranches").fetchone()
+        eq(tuple(v), ("near_miss", "FILLED", 2016.0, 0, 25772.4))
+        eq(t.log_near_misses(conn, rep, None), 0, "never stacked")
+        # a real value idea for the same name is still logged
+        plan = [{"n": 1, "amount_inr": 5000, "level": 2016.0, "drop_pct": 0}]
+        eq(t.log_value(conn, {"date": "2026-12-12", "ideas": [{
+            "section": "value", "ticker": "LUPIN.NS",
+            "value": {"tranches": plan, "price": 2016.0}}]}), 1)
+    src = open(os.path.join(SCRIPTS, "tracker.py"), encoding="utf-8").read()
+    true(src.count("COALESCE(setup,'value')='value'") >= 2,
+         "paper rows stay out of the value book and the dedupe")
+
 
 
 def main() -> int:

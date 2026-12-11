@@ -86,6 +86,13 @@ and checks whether even that passes. A name that cannot is not researched,
 and the funnel shows the count as `pre_gate`. Holdings, open calls, value
 candidates and fresh reporters are never pre-gated.
 
+The pre-gate also runs a **shadow** check that changes nothing: for each
+candidate, could a trade work over the live 21-day window, and over
+`max_hold_days.trade_long` (40 days)? The counts go into `out/pre_gate.json`
+and each day's funnel line, and the weekly sums them. Switching a longer
+trade window on would change which ideas get published, so it is the
+owner's decision and a ruleset bump, never the code's.
+
 **Station 3 — The background check.** For each survivor, it pulls several
 years of financial statements and computes what the business has actually
 done: were revenues and profits growing, are margins improving or shrinking,
@@ -468,7 +475,31 @@ and upside above their minimums, cheap against its own history, and a
 thesis-break sentence. The market regime does not block it. Buying is staged
 (40/30/30 at 0, 5 and 10% below the publication price, or after 30 days),
 sized from planning capital with a per-name cap; the total-book cap only flags.
-Each tranche is tracked on its own against NIFTY 50.
+Each tranche is tracked on its own against NIFTY 50, with the NIFTY close
+stored the moment the tranche fills.
+
+**How the fair value is built.** The own-history median P/E leaves out
+any year whose EPS was below `value.min_eps_ratio_for_pe` (0.6) of the
+latest full year, and needs `value.min_pe_years` (3) years left, or there is
+no median and no fair value. A collapsed-profit year has a huge P/E, and its
+median times today's recovered EPS overstates value: Lupin's 5-year median
+came out at 32.9 because of FY23 (P/E 67) and FY24 (P/E 38), and the screen
+showed +125%. Each dossier keeps the yearly EPS, price and P/E with the reason
+a year was left out (`present.pe_history`). Cyclicals (sectors in
+`value.cyclical_sectors`, or an industry matching
+`value.cyclical_industry_words`: metals, mining, aluminium, steel, copper,
+coal) are valued on the **average EPS of the years on file**, not the
+latest, and the card says `cyclical — normalised EPS`. Finally, an after-tax
+upside above `value.max_plausible_upside_pct` (60%) is more often a
+distorted fair value than a bargain: the idea goes to YOUR CALL with the
+reason `fair value likely distorted (+X%)` instead of the value book. A
+dossier cached before this method carries no `pe_method` marker; it gets no
+fair value (rule `pe_history_stale`) and the next build refetches it.
+
+The rule is strict on fast growers. Earlier years below 0.6x of today's
+EPS are left out, so a business that grew quickly (Kalpataru: EPS 25.8 to
+60.9 in four years) has too few years left and gets no fair value. That is
+the price of never paying for a median inflated by small early earnings.
 
 ### Two kinds of gates
 
@@ -533,6 +564,16 @@ rather than the idea being dropped.
 **Net-edge gate** — costs and tax are subtracted first; what remains must
 clear `min_net_target_pct` (3% India, effectively 5% for US where FX adds ~2%
 round-trip) and a minimum net reward-to-risk of 1.2.
+
+**The loss side gets its real tax credit.** A win is taxed, so a loss should
+be credited with the tax it would actually save, and only that. The credit is
+the year's tax with and without the loss at the stop (`plan.tax_on()` over
+`plan.realised_this_fy()`), so a short-term loss offsets short-term gains
+first and then long-term, after the Sec 112A allowance. With no realised gains
+this year the credit is zero, and the reward-to-risk is exactly what it was.
+Crypto losses and intraday short losses get no credit (Sec 115BBH; speculative
+losses offset only speculative income). If the portfolio book cannot be read,
+there is no credit.
 
 **Regime gate, per market** — if a market's own index is below a falling
 50DMA, no new swing longs *in that market*. India is judged on NIFTY, the US

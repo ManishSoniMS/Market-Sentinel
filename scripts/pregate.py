@@ -75,7 +75,7 @@ def exempt_tickers(out: str | None = None) -> set:
 
 
 def could_pass(cand: dict, currency: str, costs, capital_inr: float,
-               cfg: dict) -> tuple:
+               cfg: dict, realised: dict | None = None) -> tuple:
     """(True, "") when some setup might pass, else (False, reason)."""
     atr = cand.get("atr_pct")
     if not isinstance(atr, (int, float)) or atr <= 0:
@@ -99,9 +99,10 @@ def could_pass(cand: dict, currency: str, costs, capital_inr: float,
     ticket = max(ticket, float(cand.get("min_amount_inr") or 0))
     nn = costs.net_numbers("invest", currency, 100.0, 100.0 * (1 + max_tgt / 100),
                            100.0 * (1 - min_stop / 100), ticket, False,
-                           cand.get("ticker", ""), hold_days=LONG_HOLD_DAYS)
+                           cand.get("ticker", ""), hold_days=LONG_HOLD_DAYS,
+                           realised=realised)
     net = nn["net_target_pct"]
-    rr = net / min_stop if min_stop > 0 else None
+    rr = costs.net_rr(nn, min_stop) if min_stop > 0 else None
     min_net = costs.C["min_net_target_pct"]
     min_rr = geo.get("min_net_rr", 1.2)
     if net < min_net:
@@ -113,8 +114,72 @@ def could_pass(cand: dict, currency: str, costs, capital_inr: float,
     return True, ""
 
 
+def trade_feasible(cand: dict, currency: str, costs, capital_inr: float,
+                   cfg: dict, window: int,
+                   realised: dict | None = None) -> bool | None:
+    """Could ANY trade-section setup pass over a `window`-day hold? None
+    when volatility is unknown. Same best case as could_pass(), but with the
+    trade stop cap, trade ticket cap and short-term tax: the 21-day trade
+    window caps the target at ~3.9x the daily range, so a calm stock cannot
+    reach 1.2 net R:R however good the idea."""
+    atr = cand.get("atr_pct")
+    if not isinstance(atr, (int, float)) or atr <= 0:
+        return None
+    geo = costs.GEO
+    days = min(window, geo.get("expected_move_window_cap", 90))
+    max_tgt = atr * (days ** 0.5) * geo.get("target_max_x_expected", 0.85)
+    min_stop = atr * geo.get("stop_min_x_atr", 1.8)
+    if min_stop > costs.STOP_CAPS.get("trade", 8.0):
+        return False
+    ticket = max(float(cfg.get("min_ticket_inr", 3000)),
+                 float(capital_inr or 0)
+                 * float(cfg.get("max_alloc_pct_per_trade", 10)) / 100,
+                 float(cand.get("min_amount_inr") or 0))
+    nn = costs.net_numbers("trade", currency, 100.0,
+                           100.0 * (1 + max_tgt / 100),
+                           100.0 * (1 - min_stop / 100), ticket, False,
+                           cand.get("ticker", ""), hold_days=days,
+                           realised=realised)
+    rr = costs.net_rr(nn, min_stop)
+    return (nn["net_target_pct"] >= costs.C["min_net_target_pct"]
+            and rr is not None and rr >= geo.get("min_net_rr", 1.2))
+
+
+def shadow_trade_long(shortlist: dict, markets: list, costs,
+                      capital_inr: float, cfg: dict,
+                      realised: dict | None = None) -> dict:
+    """SHADOW ONLY (task 14): how many shortlist names a trade could work
+    for at the live window versus max_hold_days.trade_long. Recorded for the
+    owner's decision; nothing here keeps, drops or sizes an idea."""
+    hold = cfg.get("max_hold_days") or {}
+    live = int(hold.get("trade", 21))
+    long_ = int(hold.get("trade_long", 40))
+    out = {}
+    for m in markets:
+        cur = "USD" if m == "us" else "INR"
+        n = a = b = 0
+        gained = []
+        for c in shortlist.get(m) or []:
+            f_live = trade_feasible(c, cur, costs, capital_inr, cfg, live,
+                                    realised)
+            if f_live is None:
+                continue
+            f_long = trade_feasible(c, cur, costs, capital_inr, cfg, long_,
+                                    realised)
+            n += 1
+            a += bool(f_live)
+            b += bool(f_long)
+            if f_long and not f_live:
+                gained.append(c.get("ticker"))
+        out[m] = {"window_live": live, "window_long": long_, "checked": n,
+                  "feasible_live": a, "feasible_long": b,
+                  "only_at_long": gained}
+    return out
+
+
 def evaluate(shortlist: dict, markets: list, exempt: set, costs,
-             capital_inr: float, cfg: dict) -> dict:
+             capital_inr: float, cfg: dict,
+             realised: dict | None = None) -> dict:
     """{market: {"checked": n, "kept": [...], "dropped": [{ticker, why}]}}"""
     out = {}
     for m in markets:
@@ -125,7 +190,7 @@ def evaluate(shortlist: dict, markets: list, exempt: set, costs,
             if tk in exempt:
                 kept.append(tk)
                 continue
-            ok, why = could_pass(c, cur, costs, capital_inr, cfg)
+            ok, why = could_pass(c, cur, costs, capital_inr, cfg, realised)
             if ok:
                 kept.append(tk)
             else:
@@ -151,12 +216,18 @@ def run(markets: list | None = None, out: str | None = None,
             capital_inr = 0
     sl = _load("shortlist.json", out) or {}
     today = dt.date.today().isoformat()
-    res = evaluate(sl, markets, exempt_tickers(out), costs, capital_inr, cfg)
+    realised = costs.realised_buckets()
+    res = evaluate(sl, markets, exempt_tickers(out), costs, capital_inr, cfg,
+                   realised)
+    shadow = shadow_trade_long(sl, markets, costs, capital_inr, cfg,
+                               realised)
     prev = _load("pre_gate.json", out) or {}
     doc = {"date": today, "enabled": True,
            "markets": {**{k: v for k, v in (prev.get("markets") or {}).items()
                           if k not in res}, **{
-               k: {**v, "date": today} for k, v in res.items()}}}
+               k: {**v, "date": today,
+                   "shadow_trade_long": shadow.get(k)}
+               for k, v in res.items()}}}
     if write:
         tmp = os.path.join(out, "pre_gate.json.tmp")
         with open(tmp, "w") as f:
@@ -167,6 +238,11 @@ def run(markets: list | None = None, out: str | None = None,
               f"candidates cannot pass any gate"
               + (": " + ", ".join(d["ticker"] for d in r["dropped"][:8])
                  if r["dropped"] else ""))
+        sh = shadow.get(m) or {}
+        print(f"[pre_gate] {m} shadow: a trade could work for "
+              f"{sh.get('feasible_live')} of {sh.get('checked')} names at "
+              f"{sh.get('window_live')}d, {sh.get('feasible_long')} at "
+              f"{sh.get('window_long')}d (not used for selection)")
     return doc
 
 

@@ -175,6 +175,14 @@ beside it with the reason. A flag appears when the value book would pass the
 total cap (your choice, shown anyway). The index alternative is on every
 value card.
 
+A cyclical company (metals, mining, energy and the other
+`value.cyclical_sectors`) carries one more line, `cyclical — normalised EPS
+(19.7, the average of the years on file)`: its fair value uses average
+earnings, not a peak year. A value idea whose after-tax upside is above
+`value.max_plausible_upside_pct` (60%) is not shown as a value card at all;
+it appears in YOUR CALL as `fair value likely distorted (+X%)`, and is
+followed as a paper row, never added to the value book.
+
 ```
 ⚖️ REBALANCE
 └ Silver is 8.5% of your capital vs a 0% target: reduce about ₹2,986.
@@ -341,7 +349,13 @@ so screened → pre-gate → considered adds up), `post-earnings setup rules not
 `label didn't match holding period`, `target
 unreachable / stop inside noise`, `entry not patient enough (chasing
 strength)` (v3.8), `ETF premium unverified or above cap` (v3.9), `stop too far away`, `reward too small vs risk after costs`,
-`profit too small after costs & tax`, `book already full`.
+`profit too small after costs & tax`, `book already full`,
+`US section switched off` (`us_section`, only when the owner narrows
+`us.sections_allowed`).
+
+The published count names value ideas separately: `2 published (1 of them
+value ideas)`. Value ideas are a separate book, so a published count is
+never read as a swing call.
 
 The weekly 🔬 block also shows day-one redness per ruleset epoch, e.g.
 `v2.5: 69.3% red day one (88 calls)` against `v2.6: ... — sample still
@@ -550,7 +564,27 @@ how the 0.25 ATR patient-entry gap used in rising markets is judged.
 
 **Value book** — each filled value tranche against NIFTY 50 since its fill
 (3, 6 and 12-month figures are kept once those dates have passed). Judged on
-return versus the index, never on a hit rate.
+return versus the index, never on a hit rate. The NIFTY level is stored at
+the moment each tranche fills. In the two weeks after the fair-value method
+was corrected (2026-12-11), a name already in the book that no longer passes
+gets a line here: `Fair-value method corrected on 2026-12-11: LUPIN.NS no
+longer meets the value test (was +109%, now no fair value). Review before
+adding tranches.` Its tranches stay tracked; nothing is deleted.
+
+**Health and the value book** — under the health verdict:
+`💎 Value book: 5 name(s), 5 tranche(s) filled, average +2.1% since fill vs
+NIFTY +0.8%`. The swing verdict ("too early to judge") no longer reads as if
+nothing was bought.
+
+**US closed calls by section** — after the per-market block: each section's
+closed US calls, share won and average return. Once 20 US trade calls have
+closed with a negative average, a line recommends restricting the US to
+invest and value (`us.sections_allowed: [invest, value]`), with the numbers.
+The code never changes that list itself.
+
+**Idea funnel, shadow line** — `Shadow, not switched on: a trade could work
+for 27 of 29 candidate-days at 21 days, 27 at 40 days`. It measures whether
+a longer trade window would open ideas; switching it on is your decision.
 
 **Why the portfolio is where it is** — from `attribution.py diagnose`: how
 much of your P&L came from the market and how much from the picks, the biggest

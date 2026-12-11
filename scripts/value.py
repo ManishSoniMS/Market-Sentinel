@@ -41,7 +41,7 @@ VCFG = CFG.get("value", {})
 # Ordered: the first failing rule is the one named. Test 8 pins every one.
 RULES = ["no_dossier", "durability", "roe", "debt_equity", "cash_flow",
          "loss_making", "profit_jump", "own_pe_implausible",
-         "valuation_history", "discount", "no_eps", "upside"]
+         "pe_history_stale", "valuation_history", "discount", "no_eps", "upside"]
 
 RULE_LABELS = {
     "no_dossier": "no dossier",
@@ -52,9 +52,12 @@ RULE_LABELS = {
     "loss_making": "loss-making",
     "profit_jump": "latest profit jump looks one-off",
     "own_pe_implausible": "own-history P/E implausible (bad data)",
+    "pe_history_stale": "own-history P/E not yet rebuilt without depressed "
+                        "years (next Sunday universe build)",
     "valuation_history": "not cheap or in line with its own history",
     "discount": "neither far below its 52-week high nor a low PEG",
-    "no_eps": "no earnings per share to value",
+    "no_eps": "no earnings per share, or too few normal years for an "
+              "own-history P/E",
     "upside": "after-tax upside below the minimum",
 }
 
@@ -83,14 +86,43 @@ def sector_pe_medians(dossiers: dict, min_names: int = 3) -> dict:
             if len(v) >= min_names}
 
 
+# Must match lifecycle.PE_METHOD. A dossier without it was cached before
+# depressed years were cleaned out of the own-history P/E (task 14).
+PE_METHOD = "clean-v1"
+PE_METHOD_SINCE = "2026-12-11"      # the date the corrected method shipped
+
+
+def is_cyclical(d: dict, vcfg: dict | None = None) -> bool:
+    """Earnings that follow a commodity price: trailing EPS near a cycle
+    peak times a multiple says nothing about what the business normally
+    earns (NATIONALUM.NS follows aluminium)."""
+    v = VCFG if vcfg is None else vcfg
+    sec = str(d.get("sector") or "").lower()
+    ind = str(d.get("industry") or "").lower()
+    if sec in {str(x).lower() for x in v.get(
+            "cyclical_sectors", ["Basic Materials", "Energy"])}:
+        return True
+    return any(str(w).lower() in ind for w in v.get(
+        "cyclical_industry_words",
+        ["metal", "mining", "aluminum", "steel", "copper", "coal"]))
+
+
 def fair_value(d: dict, sector_pe: float | None, price: float | None,
-               ltcg_pct: float) -> dict | None:
-    """Fair-value range: latest EPS x own 5-year median P/E (low) and x the
-    sector median P/E (high). When the sector median is missing the range
+               ltcg_pct: float, vcfg: dict | None = None) -> dict | None:
+    """Fair-value range: EPS x own 5-year median P/E (low) and x the sector
+    median P/E (high). When the sector median is missing the range
     collapses to the own-history figure and says so. Upside is measured from
-    the current price to the midpoint, then taxed at the long-term rate."""
+    the current price to the midpoint, then taxed at the long-term rate.
+
+    EPS is the trailing figure, except for cyclicals, which use the average
+    EPS of the years on file. None when the own-history P/E was built
+    before depressed years were excluded: an old median is not trusted."""
     p = d.get("present") or {}
-    eps, own = p.get("eps_ttm"), p.get("pe_own_median_5y")
+    own = p.get("pe_own_median_5y")
+    if p.get("pe_method") != PE_METHOD:
+        return None
+    cyc = is_cyclical(d, vcfg)
+    eps = p.get("eps_normalised") if cyc else p.get("eps_ttm")
     if not eps or eps <= 0 or not own or own <= 0 or not price:
         return None
     a = eps * own
@@ -99,7 +131,10 @@ def fair_value(d: dict, sector_pe: float | None, price: float | None,
     mid = (low + high) / 2
     up = (mid / price - 1) * 100
     return {"low": round(low, 2), "high": round(high, 2),
-            "mid": round(mid, 2), "eps_ttm": eps,
+            "mid": round(mid, 2), "eps_ttm": p.get("eps_ttm"),
+            "eps_used": eps,
+            "eps_basis": "normalised" if cyc else "trailing",
+            "cyclical": cyc,
             "own_median_pe": own, "sector_pe": sector_pe,
             "sector_missing": not (sector_pe and sector_pe > 0),
             "upside_pct": round(up, 1),
@@ -147,7 +182,12 @@ def screen_one(d: dict | None, sector_pe: float | None = None,
         v.get("max_own_median_pe", 200))
     if implausible:
         failed.append("own_pe_implausible")
-    if implausible or p.get("vs_own_history") not in (
+    # A dossier cached before task 14 still has depressed years in its
+    # median (LUPIN +125%): no fair value from it until it is rebuilt.
+    stale = not implausible and p.get("pe_method") != PE_METHOD
+    if stale:
+        failed.append("pe_history_stale")
+    if implausible or stale or p.get("vs_own_history") not in (
             "cheap vs own history", "in line with own history"):
         failed.append("valuation_history")
     off = p.get("pct_from_52w_high")
@@ -156,8 +196,9 @@ def screen_one(d: dict | None, sector_pe: float | None = None,
     low_peg = peg is not None and 0 < peg < float(v.get("max_peg", 1.2))
     if not (deep or low_peg):
         failed.append("discount")
-    fv = None if implausible else fair_value(d, sector_pe, price, ltcg_pct)
-    if fv is None and not implausible:
+    fv = None if implausible else fair_value(d, sector_pe, price,
+                                             ltcg_pct, v)
+    if fv is None and not (implausible or stale):
         failed.append("no_eps")
     elif fv is not None and fv["after_tax_upside_pct"] < float(
             v.get("min_upside_pct", 20)):
@@ -168,6 +209,44 @@ def screen_one(d: dict | None, sector_pe: float | None = None,
                         "lender": is_lender(d), "pe": pe,
                         "vs_own_history": p.get("vs_own_history"),
                         "pct_from_52w_high": off, "peg": peg}}
+
+
+def method_alerts(pubs: list, dossiers: dict, ltcg_pct: float, today: str,
+                  vcfg: dict | None = None, window_days: int = 14) -> list:
+    """Weekly lines for value names already in the book that the corrected
+    fair-value method no longer passes. `pubs` = [{ticker, ref_price,
+    fair_mid}], one per name (its first tranche). Shown only in the weeks
+    right after the correction; existing tranches stay tracked either way."""
+    v = VCFG if vcfg is None else vcfg
+    since = dt.date.fromisoformat(PE_METHOD_SINCE)
+    if not (since <= dt.date.fromisoformat(today)
+            <= since + dt.timedelta(days=window_days)):
+        return []
+    sect = sector_pe_medians(dossiers)
+    up_max = float(v.get("max_plausible_upside_pct", 60))
+    out = []
+    for p in pubs:
+        tk = p.get("ticker")
+        d = dossiers.get(tk)
+        r = screen_one(d, sect.get((d or {}).get("sector")), v, ltcg_pct)
+        fv = r.get("fair_value")
+        now = fv["after_tax_upside_pct"] if fv else None
+        if r["passed"] and now is not None and now <= up_max:
+            continue
+        was = None
+        if p.get("ref_price") and p.get("fair_mid"):
+            up = (p["fair_mid"] / p["ref_price"] - 1) * 100
+            was = up * (1 - ltcg_pct / 100) if up > 0 else up
+        was_t = f"{was:+.0f}%" if was is not None else "n/a"
+        now_t = f"{now:+.0f}%" if now is not None else "no fair value"
+        out.append({"ticker": tk, "was_pct": None if was is None
+                    else round(was, 1), "now_pct": now,
+                    "failed": r["failed"],
+                    "line": (f"Fair-value method corrected on "
+                             f"{PE_METHOD_SINCE}: {tk} no longer meets the "
+                             f"value test (was {was_t}, now {now_t}). Review "
+                             f"before adding tranches.")})
+    return out
 
 
 # ----------------------------------------------------------- staged buying
@@ -324,6 +403,10 @@ def run() -> dict:
             "Every number here is Python's. fair_value is latest EPS x the "
             "name's own 5-year median P/E (low) and x its sector median P/E "
             "(high); upside is to the midpoint, taxed at the long-term rate. "
+            "Years with depressed EPS are left out of the own median; "
+            "cyclicals (fair_value.cyclical) use average EPS, not the "
+            "latest. Above the plausible-upside cap an idea goes to YOUR "
+            "CALL, not the value book. "
             "You judge why it is cheap, whether that is a trap, moat, "
             "management and the thesis-break condition. You may adjust the "
             "range only with a stated reason; Python keeps the original."),
