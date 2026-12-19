@@ -1,15 +1,17 @@
 {
- "date": "2026-12-08",
+ "date": "2026-12-19",
  "data_quality": {
-  "headline_count": 60,
-  "news_blind": false
+  "headline_count": 545,
+  "news_blind": false,
+  "news_note": "filled by scripts/news.py",
+  "news_clusters": 447
  },
  "regime_mechanical": {
   "state": "BULLISH",
   "detail": "NIFTY above rising 50DMA",
   "index": "NIFTY",
-  "pct_from_50dma": 8.7,
-  "breadth_pct": 61.7,
+  "pct_from_50dma": 5.0,
+  "breadth_pct": 54.5,
   "recovery_triggers": []
  },
  "regimes": {
@@ -17,20 +19,17 @@
    "state": "BULLISH",
    "detail": "NIFTY above rising 50DMA",
    "index": "NIFTY",
-   "pct_from_50dma": 8.7,
-   "breadth_pct": 61.7,
+   "pct_from_50dma": 5.0,
+   "breadth_pct": 54.5,
    "recovery_triggers": []
   },
   "us": {
-   "state": "RECOVERY",
-   "detail": "S&P 500 recovering: breadth crossed above 50% within 15 sessions",
+   "state": "BEARISH",
+   "detail": "S&P 500 below falling 50DMA",
    "index": "S&P 500",
-   "pct_from_50dma": -3.49,
-   "breadth_pct": 63.9,
-   "recovery_triggers": [
-    "breadth crossed above 50% within 15 sessions"
-   ],
-   "carried_from": "2026-12-07"
+   "pct_from_50dma": -1.85,
+   "breadth_pct": 42.4,
+   "recovery_triggers": []
   },
   "crypto": {
    "state": "UNKNOWN",
@@ -40,381 +39,807 @@
  "indices": [
   {
    "index": "NIFTY 50",
-   "last": 26109.85,
-   "chg_1d_pct": 0.73,
-   "chg_1w_pct": 0.84
+   "last": 25728.55,
+   "chg_1d_pct": 0.27,
+   "chg_1w_pct": -0.75
   },
   {
    "index": "BANK NIFTY",
-   "last": 64464.45,
-   "chg_1d_pct": 0.31,
-   "chg_1w_pct": 0.46
+   "last": 63909.6,
+   "chg_1d_pct": 0.52,
+   "chg_1w_pct": -1.0
   },
   {
    "index": "SENSEX",
-   "last": 85082.91,
-   "chg_1d_pct": 0.72,
-   "chg_1w_pct": 0.71
+   "last": 83654.4,
+   "chg_1d_pct": 0.08,
+   "chg_1w_pct": -1.12
   },
   {
    "index": "S&P 500",
-   "last": 7222.54,
-   "chg_1d_pct": -1.02,
-   "chg_1w_pct": -1.66
+   "last": 7301.33,
+   "chg_1d_pct": 1.46,
+   "chg_1w_pct": 3.33
   },
   {
    "index": "NASDAQ",
-   "last": 23826.04,
-   "chg_1d_pct": -1.49,
-   "chg_1w_pct": -2.67
+   "last": 24888.18,
+   "chg_1d_pct": 1.92,
+   "chg_1w_pct": 5.51
   },
   {
    "index": "USD/INR",
-   "last": 92.53,
-   "chg_1d_pct": -0.48,
-   "chg_1w_pct": 0.28
+   "last": 92.31,
+   "chg_1d_pct": 0.02,
+   "chg_1w_pct": -0.08
   }
  ],
+ "world": [
+  {
+   "name": "US 10Y yield",
+   "symbol": "^TNX",
+   "level": 4.979,
+   "as_of": "2026-12-18",
+   "chg_1d_pct": 0.16,
+   "chg_5d_pct": 1.97,
+   "chg_1d_bp": 0.8,
+   "chg_5d_bp": 9.6
+  },
+  {
+   "name": "Dollar index",
+   "symbol": "DX-Y.NYB",
+   "level": 106.29,
+   "as_of": "2026-12-18",
+   "chg_1d_pct": 0.23,
+   "chg_5d_pct": 0.74
+  },
+  {
+   "name": "Brent crude",
+   "symbol": "BZ=F",
+   "level": 90.02,
+   "as_of": "2026-12-18",
+   "chg_1d_pct": 0.4,
+   "chg_5d_pct": 6.19
+  },
+  {
+   "name": "Gold",
+   "symbol": "GC=F",
+   "level": 3677.9,
+   "as_of": "2026-12-18",
+   "chg_1d_pct": -1.52,
+   "chg_5d_pct": -1.76
+  },
+  {
+   "name": "India VIX",
+   "symbol": "^INDIAVIX",
+   "level": 13.39,
+   "as_of": "2026-12-18",
+   "chg_1d_pct": -5.44,
+   "chg_5d_pct": -9.83
+  },
+  {
+   "name": "US VIX",
+   "symbol": "^VIX",
+   "level": 17.39,
+   "as_of": "2026-12-18",
+   "chg_1d_pct": -14.67,
+   "chg_5d_pct": -25.2
+  },
+  {
+   "name": "USD/INR",
+   "symbol": "INR=X",
+   "level": 92.31,
+   "as_of": "2026-12-19",
+   "chg_1d_pct": 0.02,
+   "chg_5d_pct": -0.08
+  }
+ ],
+ "flows": {
+  "available": false,
+  "days": 0,
+  "history": [],
+  "note": "not fetched: www.nseindia.com: NSE terms of use (checked Dec 2026) prohibit systematic or automated data collection, including scraping and data extraction"
+ },
  "commodities": [
   {
    "commodity": "Gold",
-   "last_usd": 3802.8,
-   "chg_1d_pct": 0.48,
-   "chg_1w_pct": 4.83,
-   "chg_1m_pct": -6.68
+   "last_usd": 3677.9,
+   "chg_1d_pct": -1.52,
+   "chg_1w_pct": -1.76,
+   "chg_1m_pct": -1.71
   },
   {
    "commodity": "Silver",
-   "last_usd": 45.99,
-   "chg_1d_pct": 3.05,
-   "chg_1w_pct": 7.47,
-   "chg_1m_pct": -11.21
+   "last_usd": 42.75,
+   "chg_1d_pct": -1.33,
+   "chg_1w_pct": -1.26,
+   "chg_1m_pct": -5.01
   },
   {
    "commodity": "Crude (WTI)",
-   "last_usd": 81.36,
-   "chg_1d_pct": -0.28,
-   "chg_1w_pct": -5.84,
-   "chg_1m_pct": -10.43
+   "last_usd": 81.25,
+   "chg_1d_pct": -0.32,
+   "chg_1w_pct": 5.25,
+   "chg_1m_pct": -2.41
   },
   {
    "commodity": "Brent",
-   "last_usd": 89.77,
-   "chg_1d_pct": -0.13,
-   "chg_1w_pct": -5.3,
-   "chg_1m_pct": -8.7
+   "last_usd": 90.02,
+   "chg_1d_pct": 0.4,
+   "chg_1w_pct": 6.19,
+   "chg_1m_pct": -2.1
   },
   {
    "commodity": "Nat Gas",
-   "last_usd": 3.52,
-   "chg_1d_pct": 1.29,
-   "chg_1w_pct": 1.06,
-   "chg_1m_pct": 17.48
+   "last_usd": 3.57,
+   "chg_1d_pct": -1.0,
+   "chg_1w_pct": -10.07,
+   "chg_1m_pct": 5.9
   },
   {
    "commodity": "Copper",
-   "last_usd": 5.62,
-   "chg_1d_pct": 2.81,
-   "chg_1w_pct": 2.15,
-   "chg_1m_pct": -9.58
+   "last_usd": 5.38,
+   "chg_1d_pct": -0.53,
+   "chg_1w_pct": -0.11,
+   "chg_1m_pct": -4.89
   }
  ],
  "crypto": [
   {
    "coin": "BTC",
    "name": "Bitcoin",
-   "price_usd": 47639,
-   "chg_24h_pct": 0.12,
-   "chg_7d_pct": -21.89,
-   "chg_30d_pct": -37.68,
+   "price_usd": 47017,
+   "chg_24h_pct": 4.88,
+   "chg_7d_pct": -0.9,
+   "chg_30d_pct": -25.7,
    "mcap_rank": 1
   },
   {
    "coin": "ETH",
    "name": "Ethereum",
-   "price_usd": 1451.75,
-   "chg_24h_pct": -2.0,
-   "chg_7d_pct": -15.24,
-   "chg_30d_pct": -35.39,
+   "price_usd": 1564.51,
+   "chg_24h_pct": 9.41,
+   "chg_7d_pct": 7.35,
+   "chg_30d_pct": -12.97,
    "mcap_rank": 2
   },
   {
    "coin": "BNB",
    "name": "BNB",
-   "price_usd": 452.79,
-   "chg_24h_pct": -1.55,
-   "chg_7d_pct": -20.58,
-   "chg_30d_pct": -35.44,
+   "price_usd": 454.13,
+   "chg_24h_pct": 5.19,
+   "chg_7d_pct": 1.36,
+   "chg_30d_pct": -22.55,
    "mcap_rank": 5
   },
   {
    "coin": "XRP",
    "name": "XRP",
-   "price_usd": 0.796918,
-   "chg_24h_pct": 2.12,
-   "chg_7d_pct": -17.09,
-   "chg_30d_pct": -31.71,
+   "price_usd": 0.794087,
+   "chg_24h_pct": 4.14,
+   "chg_7d_pct": 1.85,
+   "chg_30d_pct": -18.47,
    "mcap_rank": 6
   },
   {
    "coin": "SOL",
    "name": "Solana",
-   "price_usd": 60.0,
-   "chg_24h_pct": -2.04,
-   "chg_7d_pct": -19.24,
-   "chg_30d_pct": -33.15,
+   "price_usd": 60.12,
+   "chg_24h_pct": 7.94,
+   "chg_7d_pct": 3.99,
+   "chg_30d_pct": -19.4,
    "mcap_rank": 7
   },
   {
    "coin": "ADA",
    "name": "Cardano",
-   "price_usd": 0.129727,
-   "chg_24h_pct": 0.15,
-   "chg_7d_pct": -14.87,
-   "chg_30d_pct": -28.5,
+   "price_usd": 0.135528,
+   "chg_24h_pct": 6.36,
+   "chg_7d_pct": 7.72,
+   "chg_30d_pct": -11.36,
    "mcap_rank": 18
   }
  ],
  "headlines": [
   {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Why IT Stocks are up Today: Nifty IT Surges Nearly 3% in Early Trade as Infosys, Tech Mahindra, TCS, and HCL Tech Lead Gains - Kotak Neo"
+   "source": "\u0627\u0633\u0644\u0627\u0645 \u062a\u0627\u064a\u0645\u0632",
+   "title": "Bank of Japan Raises Interest Rates to 31-Year High as Inflation, Yen Weakness Persist"
   },
   {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Stock Market Today: Gift Nifty Signals Positive Start - HDFC Sky"
+   "source": "Magzter",
+   "title": "Rupee falls 8 paise to close at 92.35 against US dollar | The Pioneer Bhubaneswar - newspaper"
   },
   {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Sensex, Nifty trade flat as IT stocks slide; realty and PSU banks support market - India Today"
+   "source": "HDFC Sky",
+   "title": "Stock Market 2026: 6 Events That Shaped Sensex, Nifty"
   },
   {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "OI Spurts \u2014 Open Interest Gainers & Buildup in F&O Stocks - NiftyTrader"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Strong start ahead for Indian stocks? GIFT NIFTY futures signal gap-up open on Dec 8; key things to track today - Upstox"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "India\u2019s Stock Rally Fuels Record Leveraged Bets by Retail Traders - Bloomberg.com"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Pre-Market 08 December 2026: GIFT Nifty Hints at Higher Start After IT Stocks Lead Sensex Rally; US Fed Decision and AI Shares in Focus - Kotak Neo"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "IT stocks slip as Sensex, Nifty open flat - BusinessLine"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Bank stocks shine: ICICI Bank hits new peak; BoI, Maha Bank at 52-wk highs - Business Standard"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Stock Market Today: Sensex, Nifty Trade Higher - HDFC Sky"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "National Stock Exchange of Ind Share Price - Live NSE Stock Price & Chart - Upstox"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Stock Market Update 8 December 2026: Sensex Down by Over 100 Pts; Nifty 50 Close to 25,900 at the Opening Bell - Kotak Neo"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Sensex, Nifty trade flat in early deals ahead of RBI MPC outcome - DD News"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "INDO-MIM LIMITED Share Price - Live NSE: INDOMIM Stock Price & Chart - Upstox"
-  },
-  {
-   "source": "\"NSE OR Nifty stocks when:1d\" - Google N",
-   "title": "Stock Market Today: Sensex, Nifty Rise at Pre-Open - HDFC Sky"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Stock Market Update 8 December 2026: Sensex Down by Over 100 Pts; Nifty 50 Close to 25,900 at the Opening Bell - Kotak Neo"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "India\u2019s Stock Rally Fuels Record Leveraged Bets by Retail Traders - Bloomberg.com"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Foreign investors return to India but its economy faces fresh challenges - BBC"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Sensex Today Trades Flat | Nifty Above 25,900 | Asian Paints & Titan Company Top Gainers - Equitymaster"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Indian stocks set for modest 2027 gains as macro support fades, Nomura says - Reuters"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Stock Market Today: Gift Nifty Signals Positive Start - HDFC Sky"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Sensex rises 145 points, Nifty tops 25,950 on lower crude prices, positive Asian cues - Telegraph India"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "US Stock Market Timings in India Change From December 7 as Nasdaq Introduces 23-Hour Trading - Kotak Neo"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Strong start ahead for Indian stocks? GIFT NIFTY futures signal gap-up open on Dec 8; key things to track today - Upstox"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Indian Stocks Edge Higher as Oil Prices Ease and Gold Advances - Investing.com India"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Saatvik Green Energy Secures Solar Module Order | Swara Baby Products Reduces Proposed IPO Size | Top Buzzing Stocks Today - Equitymaster"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "10 big market signals for December 2026 & fresh buy calls from Motilal Oswal - The Economic Times"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Top 5 stocks to buy today: Stock market recommendations for December 8, 2026; check list - The Times of India"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "Global Markets Rebound; Sensex, Nifty Open Higher - DD News"
-  },
-  {
-   "source": "\"Indian stock market when:1d\" - Google N",
-   "title": "23-hour US market trading: Indian investment platforms play catch-up - Business Standard"
-  },
-  {
-   "source": "Moneycontrol Latest News",
-   "title": "Buy HDFC Bank; target of Rs 1,850: ICICI Securities"
-  },
-  {
-   "source": "Moneycontrol Latest News",
-   "title": "Buy Tejas Networks; target of Rs 1100: Emkay Global Financial"
-  },
-  {
-   "source": "Moneycontrol Latest News",
-   "title": "Buy Bajaj Finance; target of Rs 9000: Emkay Global Financial"
+   "source": "Economy News, Latest Economic News Today",
+   "title": "India to always retain lower US tariff than competitors; full BTA talks to resume soon"
   },
   {
    "source": "Markets-Economic Times",
-   "title": "\u200bNomura, Goldman Sachs, JPMorgan set Nifty targets for 2027. How much upside do they see?"
+   "title": "Gold set for second weekly fall as hawkish Fed keeps investors wary"
+  },
+  {
+   "source": "Press Trust of India",
+   "title": "India's comparative advantage to always remain intact: Goyal on US tariffs"
+  },
+  {
+   "source": "Daily Voice Of Asia",
+   "title": "India and US seal interim trade deal with a 17 per cent benchmark"
+  },
+  {
+   "source": "The Washington Post",
+   "title": "Trump says he would like to fire Federal Reserve governor Lisa Cook"
+  },
+  {
+   "source": "Livemint",
+   "title": "Best 3 stocks to buy: Nestle India, Tech Mahindra, LT by Sumeet Bagadia | Target price, stop-loss, market outlook"
+  },
+  {
+   "source": "ChiniMandi",
+   "title": "Trade deals with US, EU and Canada to give Indian exporters tariff edge over China: Goyal"
+  },
+  {
+   "source": "New India Abroad",
+   "title": "India will spend $600 billion in US, claims Trump"
+  },
+  {
+   "source": "EnergyNow.com",
+   "title": "Oil Prices Rebound More Than 5% This Week as Middle East Tanker Attacks Renew Supply Concerns \u2013 WTI Closes at $81.25, Brent at $90.01"
+  },
+  {
+   "source": "bfsi.economictimes.indiatimes.com",
+   "title": "Rupee seen weakening to 100 against dollar in 2027, but bank forecasts diverge sharply"
+  },
+  {
+   "source": "Livemint",
+   "title": "Nifty prediction for Monday, December 21: Experts see pullback towards 26,000; Lupin, L&T top stocks to buy"
+  },
+  {
+   "source": "APAC Media",
+   "title": "PSU Bank Stocks Rise on 49% FDI Hike Proposal; SBI, PNB, Bank of India Gain"
+  },
+  {
+   "source": "The Economic Times",
+   "title": "Weekly Winners! These 12 Nifty 500 stocks delivered double-digit returns of up to 22%"
+  },
+  {
+   "source": "Livemint",
+   "title": "Top 3 stocks to buy under \u20b9200: Central Bank of India, NOCIL, CESC by Mehul Kothari of Anand Rathi | Target, stop-loss"
+  },
+  {
+   "source": "INSIGHTS IAS",
+   "title": "UPSC Editorial Analysis: India\u2013US Interim Trade Agreement"
+  },
+  {
+   "source": "Daily Excelsior",
+   "title": "India secures USD 250 bn FDI commitment from Canada under trade deal: Goyal"
+  },
+  {
+   "source": "PressReader",
+   "title": "Canada commits $250 billion investment over 15 years: Goyal"
+  },
+  {
+   "source": "NYT > Business",
+   "title": "Fed Vote on Bank Rules Shows Trump\u2019s Influence"
   },
   {
    "source": "Markets-Economic Times",
-   "title": "Tesla-SpaceX merger talks collapse: $168 billion wiped out in record stock rout; what's next for Elon Musk?"
+   "title": "Wall Street Week Ahead: Inflation data headlines holiday-shortened week as investors hope for Santa rally"
+  },
+  {
+   "source": "Clark Hill",
+   "title": "EU's 22nd Russia Sanctions Package: Key Business Impacts"
+  },
+  {
+   "source": "International: Top News And Analysis",
+   "title": "Oil gains more than 5% this week as Iranian tanker attacks spread beyond Strait of Hormuz"
+  },
+  {
+   "source": "Business Today",
+   "title": "Rate cuts off the table for now, no preset path for monetary policy: RBI Governor Sanjay Malhotra"
+  },
+  {
+   "source": "OilPrice.com",
+   "title": "China Is Breaking Russia's Grip on Central Asia's Arms Market - Crude Oil Prices Today"
+  },
+  {
+   "source": "Kotak Neo",
+   "title": "Crude Oil Price Today in India: MCX Crude Gains Nearly 1% as Brent Rises Above $95 per Barrel"
+  },
+  {
+   "source": "Howl.link",
+   "title": "Crude Oil Holds Above $80 As Tanker Attacks Feed A Recovery - TalkMarkets"
+  },
+  {
+   "source": "Baird Maritime",
+   "title": "EU adds 74 vessels to Russia sanctions list and bars services to Russian-insured tankers"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "Chile firefighters, forestry workers get long jail terms for fatal arson"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "Mangione sentenced to 35 years in killing of UnitedHealthcare CEO"
   },
   {
    "source": "Markets-Economic Times",
-   "title": "Swiggy, ixigo and 8 other stocks saw sharpest decline in FII holdings in Q2. Check full list"
+   "title": "Rupee slips to one-week low on dollar rally, debt outflows"
+  },
+  {
+   "source": "Livemint",
+   "title": "RBI minutes show governor Malhotra made strongest case for sharper rate hike"
+  },
+  {
+   "source": "OilPrice.com",
+   "title": "Iran's Escalation Threatens to Send Oil Prices Even Higher - Crude Oil Prices Today"
+  },
+  {
+   "source": "Livemint",
+   "title": "India to have lower tariffs than peers in US market at all times: Goyal"
+  },
+  {
+   "source": "Al Jazeera",
+   "title": "Japan hikes interest rates to highest level since 1995"
+  },
+  {
+   "source": "OilPrice.com",
+   "title": "Angola's Oil Production Dips Below Government Target - Crude Oil Prices Today"
+  },
+  {
+   "source": "IndexBox",
+   "title": "China\u2019s Economy: Growth Outlook and Risks for 2027 - News and Statistics"
+  },
+  {
+   "source": "Middle East Eye",
+   "title": "Israel tightens military measures across occupied West Bank, report says"
+  },
+  {
+   "source": "Madhyamam",
+   "title": "US trade court expands tariff refund process, covers duties on Indian goods"
+  },
+  {
+   "source": "jeevanutsahnews.in",
+   "title": "Canada Nears US Tariff Deal, Seals Historic India Trade Pact | Jeevan Utsah News"
+  },
+  {
+   "source": "FXEmpire",
+   "title": "Oil Prices Surge After Reports of Iranian Strikes on 8 Tankers"
+  },
+  {
+   "source": "ETV Bharat",
+   "title": "India-US Trade Deal: New Hope For Rajasthan's Gems & Jewellery Industry"
+  },
+  {
+   "source": "Hindusthan Samachar English",
+   "title": "Dollar Strength and Rising Crude Oil Prices Weigh on Rupee; Indian Currency Sheds 11 Paise on Weekly Basis"
+  },
+  {
+   "source": "Seeking Alpha",
+   "title": "World August Oil Production Drops"
+  },
+  {
+   "source": "BBC News",
+   "title": "Ukraine strikes Russian bridge to Crimea, Russia says"
+  },
+  {
+   "source": "South China Morning Post",
+   "title": "China to start issuing zero-carbon certificates for nuclear power in 2027"
+  },
+  {
+   "source": "The Economic Times",
+   "title": "Eco Fuel Systems (India) Share Price Today, Eco Fuel Systems (India) Stock Price Live NSE/BSE Updates"
+  },
+  {
+   "source": "Vartha Bharati",
+   "title": "The RBI's 50 Basis Point Hike and the Silence of the Rural Economy"
+  },
+  {
+   "source": "Goa Chronicle",
+   "title": "Rupee Touches One-Week Low as Companies Buy Dollars to Repay Debt"
   },
   {
    "source": "Markets-Economic Times",
-   "title": "Coforge among 9 stocks showing White Marubozu pattern"
+   "title": "European shares gain as investors digest ECB rate decision"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Dixon Technologies among 6 stocks showing RSI trending up"
+   "source": "BigGo Finance",
+   "title": "CLS Tongxue Year-End Review: China's GDP Growth Falls Below 5% for First Time, While Monthly Exports Hit Record NT$5.16 Trillion"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Karur Vysya Bank among 3 stocks that closed above VWAP"
+   "source": "The 420.in",
+   "title": "New Banking Bill Proposes Mandatory RBI Approval for Stakes of 5% or More"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "US Stock Market Live Updates: Nasdaq futures rise as Nvidia rebounds, oil extends losses for fourth day"
+   "source": "The Economic Times",
+   "title": "Sebi likely to consider plan to scrap additional disclosures for FPIs"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Positive Breakout: These 5 stocks close above their 200 DMA"
+   "source": "Middle East Eye",
+   "title": "Live: Israel says it will control bridges and area south of Lebanon\u2019s Litani River"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Amid fears of new-age tech, Bitcoin recovers from 3-year low"
+   "source": "Middle East Eye",
+   "title": "US Representative accuses Trump of bypassing Congress over Israel, UAE arms sales"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Adani Enterprises' Rs 1,000 crore NCD issue opens tomorrow, offers up to 9.25% yield"
+   "source": "NYT > Business",
+   "title": "F.A.A. Officials Privately Push for A.I. to Take Over Some Air Traffic Duties"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Wall Street extends the trading day, faces test of overnight liquidity"
+   "source": "Bloomberg",
+   "title": "ECB\u2019s Moulin Says Rates Are Still Very Moderate Despite Hike"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Aussie dollar slips ahead of RBA decision, Fed meeting looms"
+   "source": "CMB News",
+   "title": "Palm Oil Prices Rise in Southeast Asia, 19 Dec 2026"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Gold holds steady as investors await Fed decision"
+   "source": "PwC",
+   "title": "Middle East AI Infrastructure Advantage 2026"
   },
   {
-   "source": "Markets-Economic Times",
-   "title": "Stock Market Live Updates: Sensex surges 550 points, Nifty above 26,050; auto, realty stocks rally"
-  },
-  {
-   "source": "Markets-Economic Times",
-   "title": "Global Market Today: Asian stocks drop on AI trade woes, oil declines"
+   "source": "Realnews Magazine",
+   "title": "Nigeria\u2019s Crude Oil Production Drops to 1.542m bpd in October \u2013 OPEC"
   },
   {
    "source": "mint - markets",
-   "title": "Reliance Industries shares: Why Goldman Sachs sees 33% upside despite 15% YTD crash; Mukesh Ambani-led RIL stock target"
+   "title": "Widening Cracks Threaten AI-Driven Fundraising Boom in Taiwan"
+  },
+  {
+   "source": "The Herald Journal",
+   "title": "China US Economy"
+  },
+  {
+   "source": "Kotak Neo",
+   "title": "Stock Market Holiday Next Week \u2013 NSE, BSE to Remain Closed on December 25 for Christmas; Check MCX and US Market Schedule"
+  },
+  {
+   "source": "The Times of India",
+   "title": "Future rate action to be data driven: MPC"
+  },
+  {
+   "source": "Mid-Day",
+   "title": "Rupee rises 7 paise to 93.70 against US dollar amid FII inflows - Mid-Day"
+  },
+  {
+   "source": "The Financial Express",
+   "title": "Prior RBI approval must for 5%-plus stake or voting rights"
+  },
+  {
+   "source": "Middle East Eye",
+   "title": "Two Palestinians killed in Israeli airstrike on Gaza's Maghazi refugee camp"
+  },
+  {
+   "source": "LEADERSHIP Newspapers",
+   "title": "Nigeria\u2019s Bid For Higher OPEC Quota Faces Uncertainty As OPEC+ Delays 2027 Decision"
+  },
+  {
+   "source": "Economy-News-Economic Times",
+   "title": "US imposes Iran-linked sanctions on two Indian companies, their three officials"
+  },
+  {
+   "source": "The Economic Times",
+   "title": "Foreign investors ditch old favourites for a very different 'new India' bet"
+  },
+  {
+   "source": "Middle East Eye",
+   "title": "Iran says US continues to arm insurgents, 500 weapons seized"
+  },
+  {
+   "source": "News On AIR",
+   "title": "RBI minutes signal no immediate rate cuts amid elevated inflation"
+  },
+  {
+   "source": "Kotak Neo",
+   "title": "Stocks to Watch: Tata Motors PV, IndiGo, Tata Steel, Paytm, BSE, KEC International and More on 18 December 2026"
+  },
+  {
+   "source": "Seeking Alpha",
+   "title": "Oil prices mixed Friday after ending week higher on Middle East attacks (USO:NYSEARCA)"
+  },
+  {
+   "source": "DW.com",
+   "title": "Birds on beautiful bills: ECB reveals new euro look"
+  },
+  {
+   "source": "Oil & Gas Journal",
+   "title": "On-going attacks resurrect the risk premium in oil prices"
+  },
+  {
+   "source": "BigGo Finance",
+   "title": "Treasuries Slide as AI Rebound Lifts Stocks; Dollar Rises for Eighth Straight Week"
+  },
+  {
+   "source": "The Arkansas Democrat-Gazette",
+   "title": "Hill, financial experts meet in Little Rock to look at AI\u2019s impact on banks, federal regulators - The Arkansas Democrat-Gazette"
+  },
+  {
+   "source": "TradingView",
+   "title": "The Weekly Bond Spread: AI Rebound Hits Treasuries As Dollar Extends Win Streak To Eight Weeks"
+  },
+  {
+   "source": "Politico",
+   "title": "Trump suggests he wants to try again to fire Fed\u2019s Cook, citing interest rates"
+  },
+  {
+   "source": "Kyiv Post",
+   "title": "Major Russian Oil Refinery Ablaze After Reported Drone Strike"
+  },
+  {
+   "source": "Nation Thailand",
+   "title": "Spot gold falls 1% on Dec 18 as dollar and bond yields rise"
+  },
+  {
+   "source": "South China Morning Post",
+   "title": "China\u2019s C919 jet expands network outside mainland China with Macau flights"
+  },
+  {
+   "source": "Bloomberg",
+   "title": "Global Funds Bet on \u2018New India\u2019 in Search of Growth Beyond AI"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "Iran war live: Tehran accuses US of arming dissidents, seizes weapons"
+  },
+  {
+   "source": "Industry Odisha",
+   "title": "Trump Regime\u2019s Phased-Tariff Slap Prompts Indian Pharma To Reduce Single Export Market, Diversify Globally: Experts"
+  },
+  {
+   "source": "BigGo Finance",
+   "title": "Federal Reserve's Suspension of Dollar Transactions Chokes Libya's Imports and Drives Dinar to 12 per Dollar"
+  },
+  {
+   "source": "MarketWatch.com - Top Stories",
+   "title": "\u2018This keeps me awake at night\u2019: Could rogue AI agents empty my bank account and life savings?"
+  },
+  {
+   "source": "The Economic Times",
+   "title": "ETMarkets Smart Talk| NRIs can tap India's corporate bonds for 8-9% yields, but currency risk remains key:"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "Hull City under investigation by regulator over stadium security disclosure"
+  },
+  {
+   "source": "WSJ",
+   "title": "BOJ Poised to Deliver Third Rate Hike of Year as Focus Turns to 2027 Path"
+  },
+  {
+   "source": "Morningstar",
+   "title": "Will the ECB Raise Interest Rates Again in 2027?"
+  },
+  {
+   "source": "Bloomberg",
+   "title": "Trump Renews Wish to Fire Fed\u2019s Lisa Cook With Report Due Soon"
   },
   {
    "source": "mint - markets",
-   "title": "Why Adani Power shares fell 9% in intraday today; buy or avoid? Stock up 33% in 1 year; know reason behind jump &amp; slump"
+   "title": "Gold, silver prices buy range - Gold near  \u20b91.23 lk/10g, silver at  \u20b91.4 lk/kg; MOSL's Navneet Damani sets key levels"
+  },
+  {
+   "source": "NDTV Profit",
+   "title": "Stock Market LIVE Today: Nifty, Sensex Updates & Business News"
+  },
+  {
+   "source": "Economy News, Latest Economic News Today",
+   "title": "Union Transport Ministry encouraging use of alternative material in highway construction: Gadkari"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Gold and Silver in 2026: From record highs to sharp corrections, what lies ahead in 2027?"
+  },
+  {
+   "source": "The Spectator",
+   "title": "Putin wants to make it harder to trace his shadow fleet"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "Who is David Lisnard, the Cannes mayor shaking up French presidential race?"
+  },
+  {
+   "source": "\u5bcc\u9014\u725b\u725b",
+   "title": "Record-breaking bullish trades emerge in the U.S. Treasury options market: Betting on the 10-year Treasury yield falling below 4% within over a month!"
+  },
+  {
+   "source": "International: Top News And Analysis",
+   "title": "Countries are racing to build small nuclear reactors. They disagree on who should pay"
+  },
+  {
+   "source": "Middle East Eye",
+   "title": "Large number of Israeli soldiers deployed across West Bank, Israeli media reports"
+  },
+  {
+   "source": "Reuters",
+   "title": "Trump says he wants Fed's Cook out, as Hassett prepares report"
+  },
+  {
+   "source": "Economy News, Latest Economic News Today",
+   "title": "Centre to procure over 3 lakh tonnes of pulses, oilseeds from farmers in UP, Chhattisgarh"
+  },
+  {
+   "source": "CEO Economy",
+   "title": "Gold falls 1.63% to $3,673.60 as dollar index climbs 0.38% in Friday trading"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "MLS Cup: Vancouver Whitecaps beat New England 1-0 to win first title"
+  },
+  {
+   "source": "EnergyNow.com",
+   "title": "Banks Hike Oil Price Forecasts on Prolonged Gulf Disruptions"
+  },
+  {
+   "source": "GreekReporter.com",
+   "title": "EU Adopts New Russia Sanctions, Extending Economic Measures Through 2029"
+  },
+  {
+   "source": "FF News",
+   "title": "Fed President John Williams Signals Higher Rates as AI Spending Fuels Inflation"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "Hegseth casts himself apart from \u2018boring\u2019 conservatives"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "\u2018Shielding families from collapse\u2019: Yemeni women take on low-paid jobs"
+  },
+  {
+   "source": "EnergyNow.com",
+   "title": "A Look at Iran\u2019s Kharg Island and Energy Sector"
+  },
+  {
+   "source": "ASHARQ AL-AWSAT English",
+   "title": "China Seen Holding Lending Rates for 19th Month - ASHARQ AL-AWSAT English"
+  },
+  {
+   "source": "Energy Connects",
+   "title": "Oil Steadies After Two-Day Jump as Iran Steps Up Gulf Attacks"
+  },
+  {
+   "source": "Middle East Eye",
+   "title": "Somali refugees without permanent resident status face deportation"
+  },
+  {
+   "source": "Fortune India",
+   "title": "RBI MPC minutes: Six-member panel votes 5-1 for 50-bps rate hike; inflation seen around 6% for three quarters"
+  },
+  {
+   "source": "Cointelegraph.com News",
+   "title": "Binance restricts KuCoin transactions following EU sanctions"
+  },
+  {
+   "source": "EnergyNow.com",
+   "title": "RANKED: The Top Crude Oil Producers in 2025 \u2013 Visual Capitalist \u2013 See How Countries Rank"
   },
   {
    "source": "mint - markets",
-   "title": "Shukra MedTech shares rise 218% in 6 months; what's driving this multibagger stock? Should you buy more or book profits?"
+   "title": "Vedanta Aluminium shares down 33% in 2026: Can FTSE inclusion trigger $320 million buying for Anil Agarwal-led stock?"
+  },
+  {
+   "source": "EnergyNow.com",
+   "title": "Oil Price Uncertainty as Negotiations Continue - Energy News, Top Headlines, Commentaries, Features & Events"
+  },
+  {
+   "source": "MarketWatch.com - Top Stories",
+   "title": "Why cybersecurity stocks are a \u2018contra-AI trade\u2019 built to win in almost any scenario, according to BofA"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Bitcoin sell-offs attract more buyers than sellers. Should investors view this as a buying opportunity?"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "Rubio clears way to deport Somali refugees without permanent residence"
+  },
+  {
+   "source": "bfsi.economictimes.indiatimes.com",
+   "title": "RBI's 50 bps repo hike gets 5-1 backing; MPC divided on policy stance"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "US judge bars use of Guantanamo to hold immigrants awaiting deportation"
+  },
+  {
+   "source": "Business Standard",
+   "title": "MPC minutes: Resilient growth, broadening price pressures drove 50 bps hike"
+  },
+  {
+   "source": "FedScoop",
+   "title": "Fed policy allowed staffers to download \u2018high-risk\u2019 apps to work devices"
+  },
+  {
+   "source": "MarketWatch.com - Top Stories",
+   "title": "How Nvidia\u2019s stock faded from the market\u2019s hottest AI trade to one of its biggest laggards"
+  },
+  {
+   "source": "Economy-News-Economic Times",
+   "title": "Eighth Pay Commission may raise government salary, pension bill by up to 1% of GDP: Morgan Stanley"
+  },
+  {
+   "source": "BBC News",
+   "title": "Fiji extends state of disaster as El Ni\u00f1o fuels severe drought"
+  },
+  {
+   "source": "WSJ",
+   "title": "U.S. Treasury Yields Little Changed, European Bond Yields Fall"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Stocks to buy in 2027: ICICI Direct lists top 10 stock picks with up to 28% upside potential"
+  },
+  {
+   "source": "The Indian Express",
+   "title": "RBI Governor favours continued tightening as inflation risks persist: MPC minutes"
+  },
+  {
+   "source": "Oilprice.com",
+   "title": "Houthis Claim Attacks on Two Saudi Oil Refineries"
+  },
+  {
+   "source": "International: Top News And Analysis",
+   "title": "Micron offers year-end reassurance on AI buildout. But skepticism remains"
+  },
+  {
+   "source": "NYT > Business",
+   "title": "The Tug of War Between A.I. and Interest Rates in Your 401(k)"
+  },
+  {
+   "source": "International: Top News And Analysis",
+   "title": "U.S. soldier convicted of wire fraud in Polymarket bets case over Maduro raid"
+  },
+  {
+   "source": "Middle East Institute",
+   "title": "US Basing and Force Posture in the Middle East"
+  },
+  {
+   "source": "Upstox",
+   "title": "KANOHAR ELECTRICALS LTD Share Price"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Yen lower after BOJ delivers expected hike, dollar on best run since 2023"
+  },
+  {
+   "source": "EnergyNow.com",
+   "title": "Global Oil Inventories Depleted, Next Price Spike Could Roil Economies, Markets"
+  },
+  {
+   "source": "EnergyNow.com",
+   "title": "Oil Prices Settle Slightly Higher as Optimism Around US Inflation Data Outweighs OPEC Supply Concerns"
+  },
+  {
+   "source": "Cointelegraph.com News",
+   "title": "Texas adopts new power grid fees for Bitcoin miners, AI data centers"
+  },
+  {
+   "source": "Geopolitical Futures",
+   "title": "Weekly Graphic: Oil Price Fluctuations"
+  },
+  {
+   "source": "Markets-Economic Times",
+   "title": "Stocks jump more than 1%; yen briefly strengthens after BOJ hike"
+  },
+  {
+   "source": "The Guardian",
+   "title": "ECB criticised over block on Harry Brook\u2019s Pakistan Super League move"
+  },
+  {
+   "source": "Al Jazeera \u2013 Breaking News, World News a",
+   "title": "Hezbollah supporters launch fireworks toward govt headquarters"
   },
   {
    "source": "mint - markets",
-   "title": "Bharat Forge, BEML, Data Patterns, other defence stocks soar up to 13%: What's driving the rally? Should you buy any?"
+   "title": "Upcoming dividend, bonus issue, stock split record dates next week Dec 21-24: GAIL, Bosch, and Bambino Agro Industries"
   },
   {
-   "source": "mint - markets",
-   "title": "Top IT stocks to buy: Nifty IT index up 24% since September 2026 end; Tech Mahindra, Coforge, TCS among 6 shares; list"
-  },
-  {
-   "source": "mint - markets",
-   "title": "Data Patterns skyrockets 13% today as  \u20b915,000-crore fighter jet project sparks rally in defence stock; should you buy?"
-  },
-  {
-   "source": "mint - markets",
-   "title": "Gold, silver prices today, 8 December 2026: MCX gold, silver rates in India shine amid 25 bps US Fed's rate hike buzz"
-  },
-  {
-   "source": "mint - markets",
-   "title": "Tesla stock registers biggest monthly loss of 10% as Elon Musk terminates merger talks with SpaceX. Details here"
-  },
-  {
-   "source": "mint - markets",
-   "title": "Indian shares seen higher as oil slides; Fed in focus"
-  },
-  {
-   "source": "mint - markets",
-   "title": "Top stocks to watch today: AU Small, Dilip Buildcon, LG Electronics, VA Tech, Tips Films and 5 others in focus on 8 Dec"
-  },
-  {
-   "source": "mint - markets",
-   "title": "India\u2019s Blue-Chip Comeback May Gather Pace After RBI Rate Hike"
-  },
-  {
-   "source": "mint - markets",
-   "title": "Aurobindo Pharma, HCL Tech, Acutaas shares: Top 3 stocks to buy on 8 Dec;check expected returns, stop loss, target price"
+   "source": "WSJ",
+   "title": "Oil Futures End Week Higher on Stepped-Up Middle East Tensions"
   }
  ]
 }
