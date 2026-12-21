@@ -124,6 +124,12 @@ stage value python3 scripts/value.py >>"$LOG" 2>&1 || \
 stage news python3 scripts/news.py india >>"$LOG" 2>&1 || \
   echo "[warn] news collection failed — news layer is blind today" | tee -a "$LOG"
 
+# 2.66) chart analysis (levels, trend, setup labels) from the price store ->
+#       out/charts.json; the brief carries one CHART line per name. Failure
+#       only warns: the brief then simply has no CHART lines.
+stage chart python3 scripts/chart.py run >>"$LOG" 2>&1 || \
+  echo "[warn] chart analysis failed — no CHART lines today" | tee -a "$LOG"
+
 # 2.7) pre-gate, analyst brief, research-cache housekeeping, lite decision.
 #      Every step is best-effort and fails toward the FULL run: a failed
 #      pre-gate means the analyst sees every candidate, a failed brief means
@@ -180,6 +186,8 @@ stage plan_enrich python3 scripts/plan.py enrich  >>"$LOG" 2>&1 || echo "[warn] 
 # 4) log today's calls, then send
 stage tracker_log python3 scripts/tracker.py log >>"$LOG" 2>&1 || fail "tracker log failed"
 stage send_telegram_daily python3 scripts/send_telegram.py daily >>"$LOG" 2>&1 || fail "telegram send failed"
+# one PNG per published pick (entry band, stop, target); best effort
+stage chart_images python3 -c "import sys; sys.path.insert(0,'scripts'); import chart; chart.send_images('out/report.json')" >>"$LOG" 2>&1 || true
 
 # the weekly catch-up below logs itself as its own run
 usage_end india ok

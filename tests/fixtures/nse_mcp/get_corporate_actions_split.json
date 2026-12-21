@@ -1,0 +1,20 @@
+{
+ "symbol": "HDFCBANK",
+ "from": "2023-01-01",
+ "to": "2026-12-31",
+ "count": 6,
+ "actions": [
+  {
+   "exDate": "2025-08-26",
+   "actionType": "BONUS",
+   "purpose": "Bonus 1:1",
+   "adjustmentFactor": 0.5
+  },
+  {
+   "exDate": "2023-05-16",
+   "actionType": "DIVIDEND",
+   "purpose": "Dividend - Rs 19 Per Share",
+   "adjustmentFactor": 1.0
+  }
+ ]
+}

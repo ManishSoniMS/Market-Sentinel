@@ -1780,6 +1780,25 @@ def weekly() -> None:
             verdict = f"{fw['published']} idea(s) cleared every check."
         msg.append(f"└ Verdict: {verdict}")
 
+    # ============ SHADOW CHECKS (never gates) ============
+    cs, bs = sc.get("chart_shadow"), sc.get("breadth_shadow")
+    if cs or bs:
+        msg.append("\n🧪 <b>SHADOW CHECKS</b> <i>(recorded only, no gate)</i>")
+        if cs:
+            b, o = cs["would_block"], cs["would_pass"]
+            msg.append(f"├ Chart checks: would-block {b['n']} closed "
+                       f"(hit {b['hit_rate_pct']}%, avg {b['avg_return_pct']}%)"
+                       f" vs others {o['n']} (hit {o['hit_rate_pct']}%, avg "
+                       f"{o['avg_return_pct']}%)")
+            msg.append(f"├ {esc(cs['recommendation'])}")
+        if bs:
+            msg.append(f"└ Breadth regime disagreed with the live regime on "
+                       f"{bs['days']} day(s)")
+            for r in bs["rows"][-3:]:
+                msg.append(f"   {r['date']}: live {r['live']}, shadow "
+                           f"{r['shadow']}, NIFTY next 10 sessions "
+                           f"{r['next_return_pct']}%")
+
     # ============ PART 2: SIGNAL TRACK RECORD ============
     msg += [
         "\n<b>📡 Signal performance (paper-tracked)</b>",

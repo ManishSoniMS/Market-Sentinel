@@ -197,7 +197,8 @@ screener, so it downloads only US prices (new days only, from
 `data/prices.db`); India's shortlist and regime are carried over from the
 morning and labelled with their date. After the value screen it collects
 the news (`news.py us`, the same world stories, tagged with US sectors), then
-runs `pregate.py us`, builds
+computes chart levels (`chart.py run`, the brief's CHART lines; no NSE data
+in the US run), runs `pregate.py us`, builds
 the brief (`brief.py lite us`) and sizes `--max-turns` from logged runs. A
 quiet US evening can be a *lite run*; the message says so. See
 [Operations](operations.md#resource-use).
@@ -279,15 +280,15 @@ Worth ten minutes in the app.
 
 ## Troubleshooting
 
-| Symptom                                   | Cause and fix                                                                                                                  |
-|-------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------|
-| Exits immediately, no message             | Normal. The gate said wrong slot, weekend, or US holiday. `python3 scripts/market_calendar.py us_gate` prints the reason.      |
-| `tzdata present: false`                   | The timezone database is missing. The built-in DST rule is used, tested and correct — but install it: `apt install -y tzdata`. |
-| Ran at the wrong hour                     | Check both cron slots are installed. `crontab -l                                                                               | grep run_us` should show two lines, 17:30 and 18:30. |
-| No US ideas, ever                         | Likely correct — see above. Check the `WHY NO US IDEAS TONIGHT` block for the named reason per candidate.                      |
+| Symptom                                   | Cause and fix                                                                                                                             |
+|-------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|
+| Exits immediately, no message             | Normal. The gate said wrong slot, weekend, or US holiday. `python3 scripts/market_calendar.py us_gate` prints the reason.                 |
+| `tzdata present: false`                   | The timezone database is missing. The built-in DST rule is used, tested and correct — but install it: `apt install -y tzdata`.            |
+| Ran at the wrong hour                     | Check both cron slots are installed. `crontab -l                                                                                          | grep run_us` should show two lines, 17:30 and 18:30. |
+| No US ideas, ever                         | Likely correct — see above. Check the `WHY NO US IDEAS TONIGHT` block for the named reason per candidate.                                 |
 | Block says results feeds were unreachable | `earnings.py scan` found no source. Run `python3 scripts/earnings.py scan` and read its error lines; the run continues without the block. |
-| US ideas rejected for "no lifecycle data" | `lifecycle.py build` failed or was skipped. Run `python3 scripts/lifecycle.py show` to see coverage.                           |
-| Report overwrote the India one            | Should be impossible: separate report files and a test asserting the India run never touches `report_us.json`. File a bug.     |
+| US ideas rejected for "no lifecycle data" | `lifecycle.py build` failed or was skipped. Run `python3 scripts/lifecycle.py show` to see coverage.                                      |
+| Report overwrote the India one            | Should be impossible: separate report files and a test asserting the India run never touches `report_us.json`. File a bug.                |
 
 ---
 

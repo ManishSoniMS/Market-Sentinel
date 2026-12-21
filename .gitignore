@@ -7,3 +7,12 @@
 .idea/
 __pycache__/
 /config.local.yaml
+
+# generated / local
+/graphify-out
+.env.*
+*.db
+*.db-journal
+*.pyc
+.pytest_cache/
+.claude/settings.local.json

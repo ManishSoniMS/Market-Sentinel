@@ -1,0 +1,38 @@
+{
+ "symbol": "INFY",
+ "from": "2025-01-01",
+ "to": "2026-12-31",
+ "count": 5,
+ "actions": [
+  {
+   "exDate": "2025-05-30",
+   "actionType": "DIVIDEND",
+   "purpose": "Dividend - Rs 22 Per Share",
+   "adjustmentFactor": 1.0
+  },
+  {
+   "exDate": "2025-10-27",
+   "actionType": "DIVIDEND",
+   "purpose": "Interim Dividend - Rs 23 Per Share",
+   "adjustmentFactor": 1.0
+  },
+  {
+   "exDate": "2025-11-14",
+   "actionType": "OTHER",
+   "purpose": "Buy Back",
+   "adjustmentFactor": 1.0
+  },
+  {
+   "exDate": "2026-06-10",
+   "actionType": "DIVIDEND",
+   "purpose": "Dividend - Rs 25 Per Share",
+   "adjustmentFactor": 1.0
+  },
+  {
+   "exDate": "2026-11-03",
+   "actionType": "DIVIDEND",
+   "purpose": "Interim Dividend - Rs 26 Per Share",
+   "adjustmentFactor": 1.0
+  }
+ ]
+}

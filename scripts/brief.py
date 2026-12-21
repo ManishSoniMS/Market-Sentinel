@@ -187,10 +187,20 @@ def build(kind: str, out: str | None = None, root: str | None = None,
                           "fair_value": v.get("fair_value"),
                           "metrics": v.get("metrics")})
     ipo = _load("ipo.json", out, {}) or {}
+    # CHART lines (scripts/chart.py): computed levels the analyst must quote
+    # from; only for names this brief carries
+    ch_lines = (_load("charts.json", out, {}) or {}).get("lines") or {}
+    want = ([c.get("ticker") for c in cands] + [h.get("ticker") for h in holdings]
+            + [c.get("ticker") for c in calls])
+    charts = [ch_lines[t] for t in dict.fromkeys(want) if t in ch_lines]
+    nse_line = ((ctx.get("nse") or {}).get("line")
+                if market == "india" else None)
     brief = {
         "as_of": dt.datetime.now().isoformat(timespec="minutes"),
         "date": today, "market": market,
         "regimes": ctx.get("regimes") or {},
+        "nse": nse_line,
+        "charts": charts,
         "indices": ctx.get("indices") or [],
         "data_quality": ctx.get("data_quality") or {},
         "candidates": cands,

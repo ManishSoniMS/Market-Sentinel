@@ -12,18 +12,18 @@ the part you needed.
 
 ## The new structure
 
-| File | Lines | Purpose |
-|---|---|---|
-| `README.md` | 142 | What it is, the schedule, a doc map, honest status |
-| `docs/how-it-works.md` | 429 | **Plain English first, then technical** |
-| `docs/setup.md` | 350 | Phone → Linux → Claude → Telegram → scheduled |
-| `docs/run-india.md` | 240 | The 07:15 India run, step by step |
-| `docs/run-us.md` | 269 | The US evening run, DST, the slot gate |
-| `docs/reports.md` | 384 | Every block on your phone, explained |
-| `docs/portfolio-and-tax.md` | 325 | Ledger, wallet, fee and tax engine |
-| `docs/international.md` | 209 | Routes, premium trap, LRS, Schedule FA |
-| `docs/operations.md` | 300 | Doctor, troubleshooting, state sync, upgrades |
-| `docs/reference.md` | 387 | Every command, file, config key, glossary |
+| File                        | Lines | Purpose                                            |
+|-----------------------------|-------|----------------------------------------------------|
+| `README.md`                 | 142   | What it is, the schedule, a doc map, honest status |
+| `docs/how-it-works.md`      | 429   | **Plain English first, then technical**            |
+| `docs/setup.md`             | 350   | Phone → Linux → Claude → Telegram → scheduled      |
+| `docs/run-india.md`         | 240   | The 07:15 India run, step by step                  |
+| `docs/run-us.md`            | 269   | The US evening run, DST, the slot gate             |
+| `docs/reports.md`           | 384   | Every block on your phone, explained               |
+| `docs/portfolio-and-tax.md` | 325   | Ledger, wallet, fee and tax engine                 |
+| `docs/international.md`     | 209   | Routes, premium trap, LRS, Schedule FA             |
+| `docs/operations.md`        | 300   | Doctor, troubleshooting, state sync, upgrades      |
+| `docs/reference.md`         | 387   | Every command, file, config key, glossary          |
 
 `docs/how-it-works.md` is new, and is the one to hand to someone who asks
 what the project does. Part 1 explains the whole system with no code — the

@@ -105,6 +105,19 @@ most when a book is concentrated.
 
 ---
 
+### The NSE and CHART lines
+
+Two lines in the analyst's brief (not separate blocks of the Telegram
+message): `NSE breadth: A/D 1.8 (5d 1.3) · NIFTY PE 22.4 (pct n/a, 12/60 d)
+· shadow breadth regime neutral`, and one `CHART TCS: up · pullback · S 3,412
+(3x, -0.6 ATR) R 3,690 (4x, +2.9 ATR) · RSI 48 · RS20 +1.2% · vol 1.3` per
+candidate, holding and open call. `S` and `R` are the nearest support and
+resistance with the number of touches and the distance in ATRs; `vol` is
+up-day volume over down-day volume for 20 sessions. `insufficient history`
+means fewer than 200 sessions and no chart view. After the report, up to
+`chart.images_max` PNGs (price with the entry band, stop and target) follow
+for the published picks; without matplotlib they are skipped.
+
 ### The world block
 
 Directly under the regime line (and under "US tape" in the US report):
@@ -208,13 +221,13 @@ growth percentages and the stance**, and measures the reaction (gap and return
 in % and ATR units, return relative to its own index, volume against the
 20-day average). "Day D" counts sessions since the reaction.
 
-| Stance | Meaning |
-|---|---|
-| 👀 **WATCH** | Good result, reaction happening or about to. Do not buy the jump; the system looks for a pullback. Shown the morning after an evening result. |
-| 🎯 **SETUP** | A pullback entry exists now; a full idea card follows. |
-| ⚠️ **QUALITY CONCERN** | Headline profit up but from one-offs, or revenue or operating profit did not grow. Never a setup. |
-| 🔻 **NEGATIVE** | Weak result. If you hold it, your holdings section also carries a 🔎 REVIEW row. |
-| — | Reported, nothing material. |
+| Stance                 | Meaning                                                                                                                                       |
+|------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
+| 👀 **WATCH**           | Good result, reaction happening or about to. Do not buy the jump; the system looks for a pullback. Shown the morning after an evening result. |
+| 🎯 **SETUP**           | A pullback entry exists now; a full idea card follows.                                                                                        |
+| ⚠️ **QUALITY CONCERN** | Headline profit up but from one-offs, or revenue or operating profit did not grow. Never a setup.                                             |
+| 🔻 **NEGATIVE**        | Weak result. If you hold it, your holdings section also carries a 🔎 REVIEW row.                                                              |
+| —                      | Reported, nothing material.                                                                                                                   |
 
 A held company that reported always gets a line: if the analyst skipped it, the
 block says so. If the results feeds were unreachable the block says that too
@@ -629,6 +642,14 @@ and **deleted when contradicted or stale beyond 8 weeks**. Superstition is
 not allowed to accumulate.
 
 ---
+
+### Shadow checks in the weekly review
+
+A **SHADOW CHECKS** block compares closed calls whose chart checks would have
+blocked them against the rest (hit rate and average return), says how many
+more closed calls it needs (20 in each group), and lists days when the shadow
+breadth regime disagreed with the live regime together with NIFTY's next 10
+sessions. Nothing in it is a gate.
 
 ## System health warnings
 

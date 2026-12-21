@@ -128,16 +128,16 @@ logged yet.)
 
 ## Before and after: two forced India runs (Mac, 2026-12-10)
 
-| Stage | Before (avg, last 10 ok runs) | Run 1 | Run 2 |
-|---|---|---|---|
-| screener | 47.6 s | 0 s | 0 s |
-| lifecycle_build | 30.7 s | 3 s | 3 s |
-| earnings_scan | 29.6 s | 25 s | 29 s |
-| send_telegram_daily | 23.2 s | 95 s | 32 s |
-| portfolio_poll | 20.2 s | 31 s | 31 s |
-| all Python stages | 162 s | 163 s | 100 s |
-| Claude | 211 s | 182 s | 150 s |
-| wall time | 507 s | 363 s | 266 s |
+| Stage               | Before (avg, last 10 ok runs) | Run 1 | Run 2 |
+|---------------------|-------------------------------|-------|-------|
+| screener            | 47.6 s                        | 0 s   | 0 s   |
+| lifecycle_build     | 30.7 s                        | 3 s   | 3 s   |
+| earnings_scan       | 29.6 s                        | 25 s  | 29 s  |
+| send_telegram_daily | 23.2 s                        | 95 s  | 32 s  |
+| portfolio_poll      | 20.2 s                        | 31 s  | 31 s  |
+| all Python stages   | 162 s                         | 163 s | 100 s |
+| Claude              | 211 s                         | 182 s | 150 s |
+| wall time           | 507 s                         | 363 s | 266 s |
 
 The screener shows 0 s because it had already run today (the A/B check
 and the first forced run), so `screener.py` exits early; the lifecycle

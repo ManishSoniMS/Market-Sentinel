@@ -2,7 +2,7 @@
 
 # Command and config reference
 
-- [Command index](#command-index)
+- [Command index](#command-index) (one-page summary with guide links: [commands.md](commands.md))
 - [File map](#file-map)
 - [config.yaml](#configyaml)
 - [Generated files in out/](#generated-files-in-out)
@@ -122,7 +122,11 @@ python3 scripts/value.py show                # print out/value.json
 python3 scripts/lessons.py check             # are lessons dated, scoped to a regime state, and fresh? (never edits the file)
 
 python3 scripts/news.py [india|us|weekly]    # world + market news -> out/news.json (stories, channels, holdings, GDELT, events ahead)
-python3 scripts/official.py run              # official exchange data the fetch policy allows -> out/official.json
+python3 scripts/official.py run              # official exchange data the fetch policy allows, plus NSE's MCP stage -> out/official.json
+python3 scripts/nse_mcp.py tools             # list both NSE MCP servers' tools -> out/nse_mcp_tools.json
+python3 scripts/nse_mcp.py call SERVER TOOL JSON   # one tool call (cached for the day; --fresh skips the cache)
+python3 scripts/nse_mcp.py status            # reachable? calls used, cache hits
+python3 scripts/chart.py [TICKER]            # chart features of one ticker, or every watched name -> out/charts.json
 python3 scripts/official.py status           # each official source: allowed or not, and why
 python3 scripts/fetch.py check URL           # would the fetch policy fetch this URL, and why (no request made)
 
@@ -257,6 +261,7 @@ market-sentinel/
 │
 ├── docs/
 │   ├── how-it-works.md        plain English, then technical
+│   ├── sources.md             each data source's terms, quoted, and why it is allowed or refused
 │   ├── setup.md               complete setup
 │   ├── run-india.md           the 07:15 India run
 │   ├── run-us.md              the US evening run + DST
@@ -300,6 +305,10 @@ market-sentinel/
 │   ├── earnings.py            fresh results, measured reaction, stances (out/earnings.json)
 │   ├── news.py                world + market news: collect, deduplicate into stories, tag channels and holdings, score (out/news.json)
 │   ├── fetch.py               the one door for automated collection: domain allowlist, robots.txt, politeness, stop on 403/429
+│   ├── nse_mcp.py             minimal MCP client (streamable HTTP, JSON-RPC) for NSE's own servers; allowlist, call cap, daily cache, 403/429 stop
+│   ├── nse_context.py         what the pipeline takes from NSE's MCP: official closes, corporate actions, breadth and NIFTY valuation, candidate history cross-check; the shadow breadth regime
+│   ├── chart.py               deterministic chart analysis (ATR, trend, swing levels, breakout, squeeze, divergence, setup label) -> out/charts.json; shadow checks; plan images
+│   ├── shadow_review.py       weekly review of the two shadow features (chart checks, breadth regime); report only
 │   ├── official.py            official exchange data (filed results, shareholding, deals, daily price file, FII/DII) through fetch.py
 │   ├── costs.py               cost models + the safety gates
 │   ├── plan.py                fees, tax, FIFO, FX, cash ledger
@@ -748,56 +757,80 @@ official:
     shareholding: ...        # {symbol} is filled in
 ```
 
+```yaml
+nse_mcp:                     # NSE's own MCP servers, called by Python only (docs/sources.md)
+  enabled: true
+  servers: {bhavcopy: "https://mcp.nseindia.in/bhavcopy/cm/mcp", cmmkt: "https://mcp.nseindia.in/cmmkt/mcp"}
+  max_calls_per_run: 25      # network tool calls; cached repeats are free
+  tools:                     # our need -> {server, tool}; a missing need switches that feature off
+    breadth: {server: bhavcopy, tool: get_market_breadth}
+    # also index_snapshot, index_valuation, market_mood, bulk_quote,
+    # corporate_actions, stock_history, volume_analysis; there is no
+    # fii_dii key because neither server offers flows
+  history_file: "data/nse_history.jsonl"   # our own daily breadth/valuation log
+chart:                       # scripts/chart.py; shadow checks only, no gate
+  min_history: 200           # fewer sessions: "insufficient history"
+  pivot_window: 5            # bars each side of a swing high/low
+  level_merge_atr: 0.5       # pivots this close (in ATR) form one level
+  extended_atr: 2.5          # extension above this is "extended"
+  breakout_lookback: 55      # highest close of the prior N sessions
+  breakout_volume_x: 1.5     # breakout volume vs its 50-day average
+  images_max: 3              # entry/stop/target PNGs after a report
+```
+
 Adding a domain to `allowed_domains` (here or in `config.local.yaml`) is
 the owner's decision, after reading that site's terms. As shipped, only the
-GDELT API is allowed; every NSE source and NSDL's FPI pages are under
+GDELT API and NSE's MCP host (`mcp.nseindia.in`) are allowed; every NSE website source and NSDL's FPI pages are under
 `not_allowed`, with the reason.
 
 ---
+
+Sources and the terms behind each allow or refuse decision:
+[sources.md](sources.md).
 
 ## Generated files in out/
 
 All regenerable; none backed up.
 
-| File                       | Written by      | Contents                                                                        |
-|----------------------------|-----------------|---------------------------------------------------------------------------------|
-| `market_context.json`      | screener, news  | indices, world levels, FII/DII flows, commodities, crypto, per-market regimes; news.py adds headlines and data-quality flags |
-| `news.json`                | news            | top stories (sources, channels, sectors, holdings, links), GDELT tone, global events ahead |
-| `official.json`            | official        | each official source's status, deals in watched names, close mismatches, filed results, shareholding |
-| `fetch_cache/<date>/`      | fetch           | the day's fetched files and robots.txt; a `STOPPED_<host>` marker after a 403/429; two days kept |
-| `shortlist.json`           | screener        | `india` and `us` candidate sections with technical metrics                      |
-| `lifecycle.json`           | lifecycle       | per-asset past/present facts, durability, flags                                 |
-| `portfolio.json`           | portfolio       | your real positions, P&L, wallet snapshot                                       |
-| `risk.json`                | risk            | factor exposures, correlations, VaR, stress tests                               |
-| `intl.json`                | intl            | route costs, ETF premiums, LRS headroom                                         |
-| `open_calls.json`          | tracker         | calls still open or pending                                                     |
-| `closed_this_week.json`    | tracker         | post-mortem input                                                               |
-| `market_status.json`       | market_calendar | open/closed flags, US session in IST                                            |
-| `usage.jsonl`              | usage           | one line per run: stages, Claude turns/tokens/cost, output measures; last ~400 kept |
-| `pre_gate.json`            | pregate         | per market: candidates removed before the analyst, with the reason; `shadow_trade_long` counts (21 vs 40 days, never used) |
-| `analyst_brief.json`       | brief           | the compact input the analyst reads first                                       |
-| `lite_run.json`            | brief           | written only on a quiet day; makes the message say "lite run"                   |
-| `research_cache/<T>.json`  | Claude, research | per-ticker research note; deleted after 3 days                                 |
-| `claude_last.json`         | run scripts     | the last `claude -p --output-format json` result, for usage.py                  |
-| `price_cache.json`         | screener        | a year of close and volume per screened name; read by `/gp`, `/hp`, `/most`, `/des`; a cache miss adds one name |
-| `dividends_cache.json`     | terminal        | dividend history fetched by `/dvd`, kept 7 days                                 |
-| `ask_log.json`             | terminal        | `/ask` calls today, for the daily cap                                           |
-| `telegram_consumer.lock`   | portfolio       | the lock `poll` and `listen` share so only one reads Telegram updates           |
-| `listen_offset.json`       | portfolio       | update offset for a reader device's listener (a writer keeps it in the ledger db) |
-| `terminal_gp_*.png`        | terminal        | the last `/gp` chart per ticker, at most 200 KB                                 |
-| `earnings.json`            | earnings        | reporters in the window with the measured reaction; upcoming reporters; blind flags |
-| `ipo_raw.json`, `ipo.json` | ipo             | the feed and the computed analysis                                              |
-| `ipo_docs/<slug>/`         | ipo_doc         | the RHP, `pages.json` and `pages/<N>.txt`, `sections.json`, `status.json`; deleted 7 days after listing |
-| `ipo_docs/index.json`      | ipo_doc         | which live issues have a document, for the analyst                              |
-| `report.json`              | Claude          | the India research output                                                       |
-| `report_us.json`           | Claude          | the US research output                                                          |
-| `week_ahead.json`          | Claude          | Sunday calendar and levels                                                      |
-| `scorecard.json`           | scorecard       | weekly performance, epochs, invariants                                          |
-| `attribution.json`         | attribution     | follow-through, MAE, P&L split                                                  |
-| `health_warnings.txt`      | run scripts     | advisory self-test failures to surface                                          |
-| `self_update.json`         | self_update     | today's update decision: action, the `🔄 Updated to` line, SYSTEM HEALTH lines, rollback alert |
-| `self_update.log`          | run scripts     | the update's log lines, copied into the run log                                 |
-| `run_*.log`                | run scripts     | full run logs, last 30 kept                                                     |
+| File                       | Written by       | Contents                                                                                                                     |
+|----------------------------|------------------|------------------------------------------------------------------------------------------------------------------------------|
+| `market_context.json`      | screener, news   | indices, world levels, FII/DII flows, commodities, crypto, per-market regimes; news.py adds headlines and data-quality flags |
+| `news.json`                | news             | top stories (sources, channels, sectors, holdings, links), GDELT tone, global events ahead                                   |
+| `official.json`            | official         | each official source's status, deals in watched names, close mismatches, filed results, shareholding                         |
+| `fetch_cache/<date>/`      | fetch            | the day's fetched files and robots.txt; a `STOPPED_<host>` marker after a 403/429; two days kept                             |
+| `shortlist.json`           | screener         | `india` and `us` candidate sections with technical metrics                                                                   |
+| `lifecycle.json`           | lifecycle        | per-asset past/present facts, durability, flags                                                                              |
+| `portfolio.json`           | portfolio        | your real positions, P&L, wallet snapshot                                                                                    |
+| `risk.json`                | risk             | factor exposures, correlations, VaR, stress tests                                                                            |
+| `intl.json`                | intl             | route costs, ETF premiums, LRS headroom                                                                                      |
+| `open_calls.json`          | tracker          | calls still open or pending                                                                                                  |
+| `closed_this_week.json`    | tracker          | post-mortem input                                                                                                            |
+| `market_status.json`       | market_calendar  | open/closed flags, US session in IST                                                                                         |
+| `usage.jsonl`              | usage            | one line per run: stages, Claude turns/tokens/cost, output measures; last ~400 kept                                          |
+| `pre_gate.json`            | pregate          | per market: candidates removed before the analyst, with the reason; `shadow_trade_long` counts (21 vs 40 days, never used)   |
+| `analyst_brief.json`       | brief            | the compact input the analyst reads first                                                                                    |
+| `lite_run.json`            | brief            | written only on a quiet day; makes the message say "lite run"                                                                |
+| `research_cache/<T>.json`  | Claude, research | per-ticker research note; deleted after 3 days                                                                               |
+| `claude_last.json`         | run scripts      | the last `claude -p --output-format json` result, for usage.py                                                               |
+| `price_cache.json`         | screener         | a year of close and volume per screened name; read by `/gp`, `/hp`, `/most`, `/des`; a cache miss adds one name              |
+| `dividends_cache.json`     | terminal         | dividend history fetched by `/dvd`, kept 7 days                                                                              |
+| `ask_log.json`             | terminal         | `/ask` calls today, for the daily cap                                                                                        |
+| `telegram_consumer.lock`   | portfolio        | the lock `poll` and `listen` share so only one reads Telegram updates                                                        |
+| `listen_offset.json`       | portfolio        | update offset for a reader device's listener (a writer keeps it in the ledger db)                                            |
+| `terminal_gp_*.png`        | terminal         | the last `/gp` chart per ticker, at most 200 KB                                                                              |
+| `earnings.json`            | earnings         | reporters in the window with the measured reaction; upcoming reporters; blind flags                                          |
+| `ipo_raw.json`, `ipo.json` | ipo              | the feed and the computed analysis                                                                                           |
+| `ipo_docs/<slug>/`         | ipo_doc          | the RHP, `pages.json` and `pages/<N>.txt`, `sections.json`, `status.json`; deleted 7 days after listing                      |
+| `ipo_docs/index.json`      | ipo_doc          | which live issues have a document, for the analyst                                                                           |
+| `report.json`              | Claude           | the India research output                                                                                                    |
+| `report_us.json`           | Claude           | the US research output                                                                                                       |
+| `week_ahead.json`          | Claude           | Sunday calendar and levels                                                                                                   |
+| `scorecard.json`           | scorecard        | weekly performance, epochs, invariants                                                                                       |
+| `attribution.json`         | attribution      | follow-through, MAE, P&L split                                                                                               |
+| `health_warnings.txt`      | run scripts      | advisory self-test failures to surface                                                                                       |
+| `self_update.json`         | self_update      | today's update decision: action, the `🔄 Updated to` line, SYSTEM HEALTH lines, rollback alert                               |
+| `self_update.log`          | run scripts      | the update's log lines, copied into the run log                                                                              |
+| `run_*.log`                | run scripts      | full run logs, last 30 kept                                                                                                  |
 
 ---
 

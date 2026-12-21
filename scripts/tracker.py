@@ -65,6 +65,20 @@ CREATE TABLE IF NOT EXISTS value_tranches (
   nifty_at_fill REAL, last_price REAL, updated TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+-- A split or bonus rescales an open call's levels once (task 15). The
+-- original levels are kept here; (call_id, ex_date) makes it idempotent.
+CREATE TABLE IF NOT EXISTS call_adjustments (
+  call_id INTEGER, ex_date TEXT, action_type TEXT, factor REAL,
+  old_entry_lo REAL, old_entry_hi REAL, old_stop REAL, old_target_1 REAL,
+  old_target_2 REAL, old_entry_fill REAL, applied_on TEXT,
+  PRIMARY KEY (call_id, ex_date)
+);
+-- shadow chart checks per published call / near miss; never a gate (task 15)
+CREATE TABLE IF NOT EXISTS chart_shadow (
+  call_id INTEGER, pub_date TEXT, ticker TEXT, setup TEXT,
+  checks_json TEXT, would_block INTEGER,
+  PRIMARY KEY (call_id)
+);
 """
 
 
@@ -97,7 +111,9 @@ def db() -> sqlite3.Connection:
                      ("day1_pct", "REAL"),
                      ("mae_pct", "REAL"),
                      ("mfe_pct", "REAL"),
-                     ("timing_days", "INTEGER")):
+                     ("timing_days", "INTEGER"),
+                     # chart label at publication (task 15); older rows NULL
+                     ("chart_setup", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {ddl}")
     conn.execute("UPDATE calls SET setup='general' WHERE setup IS NULL")
@@ -224,9 +240,40 @@ def log_report() -> None:
         n += 1
     n_nm = log_near_misses(conn, rep, nifty)
     conn.commit()
+    try:
+        n_ch = log_chart_shadow(conn, rep["date"])
+        if n_ch:
+            print(f"[tracker] chart shadow checks recorded for {n_ch} call(s)")
+    except Exception as e:  # noqa: BLE001
+        print(f"[tracker] chart shadow logging failed: {e}")
     print(f"[tracker] logged {n} new calls"
           + (f" + {n_nm} near-miss paper call(s)" if n_nm else "")
           + (f" + {n_value} value tranche(s)" if n_value else ""))
+
+
+def log_chart_shadow(conn, pub_date: str, charts: dict | None = None) -> int:
+    """Record the shadow chart checks for calls published today (published
+    and near-miss). Pure bookkeeping: nothing reads would_block except the
+    weekly review, and no gate does."""
+    import chart
+    doc = charts if charts is not None else chart.load(OUT)
+    n = 0
+    for r in conn.execute(
+            "SELECT * FROM calls WHERE pub_date=? AND id NOT IN "
+            "(SELECT call_id FROM chart_shadow)", (pub_date,)).fetchall():
+        ch = (doc.get("charts") or {}).get(r["ticker"])
+        sh = chart.shadow_checks(ch, r["entry_lo"], r["entry_hi"],
+                                 r["target_1"]) if ch else {}
+        if not sh:
+            continue
+        conn.execute("INSERT OR IGNORE INTO chart_shadow VALUES (?,?,?,?,?,?)",
+                     (r["id"], pub_date, r["ticker"], sh["setup"],
+                      json.dumps(sh["checks"]), sh["would_block"]))
+        conn.execute("UPDATE calls SET chart_setup=? WHERE id=?",
+                     (sh["setup"], r["id"]))
+        n += 1
+    conn.commit()
+    return n
 
 
 def nifty_now() -> float | None:
@@ -468,9 +515,68 @@ def value_book() -> list:
     return out
 
 
+# ------------------------------------------------- split / bonus rescaling
+def apply_corporate_actions(conn, actions: dict, today: str) -> list:
+    """Rescale the levels of OPEN calls across a split or bonus ex-date, once.
+
+    Yahoo's history is back-adjusted for splits, so a call written in
+    pre-split prices would show a fake stop hit the day after the ex-date.
+    `actions` is {ticker: [{ex_date, type, factor}]} (official.json). The
+    NSE adjustmentFactor is new/old price (1:1 bonus = 0.5). Dividends are
+    never scaled. Keyed on (call_id, ex_date): a second run changes nothing.
+    Returns the log lines."""
+    log = []
+    rows = conn.execute("SELECT * FROM calls WHERE status IN "
+                        "('PENDING','TRIGGERED')").fetchall()
+    for r in rows:
+        acts = (actions.get(r["ticker"])
+                or actions.get(yahoo_symbol(r["ticker"], r["section"])) or [])
+        for a in acts:
+            f, ex = a.get("factor"), a.get("ex_date") or ""
+            if (a.get("type") not in ("SPLIT", "BONUS") or not f
+                    or not 0 < f < 1 or not ex or ex > today
+                    or ex < (r["pub_date"] or "")):
+                continue
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO call_adjustments VALUES "
+                "(?,?,?,?,?,?,?,?,?,?,?)",
+                (r["id"], ex, a["type"], f, r["entry_lo"], r["entry_hi"],
+                 r["stop_loss"], r["target_1"], r["target_2"],
+                 r["entry_fill"], today))
+            if cur.rowcount != 1:
+                continue
+            def sc(v):
+                return None if v is None else round(v * f, 2)
+            conn.execute(
+                "UPDATE calls SET entry_lo=?, entry_hi=?, stop_loss=?, "
+                "target_1=?, target_2=?, entry_fill=? WHERE id=?",
+                (sc(r["entry_lo"]), sc(r["entry_hi"]), sc(r["stop_loss"]),
+                 sc(r["target_1"]), sc(r["target_2"]), sc(r["entry_fill"]),
+                 r["id"]))
+            log.append(f"[tracker] {r['ticker']} call {r['id']}: "
+                       f"{a['type'].lower()} ex {ex}, levels x{f} "
+                       f"(stop {r['stop_loss']} -> {sc(r['stop_loss'])})")
+    conn.commit()
+    return log
+
+
+def _apply_actions_from_official(conn) -> None:
+    try:
+        with open(os.path.join(OUT, "official.json")) as f:
+            acts = json.load(f).get("corporate_actions") or {}
+        for line in apply_corporate_actions(conn, acts,
+                                            dt.date.today().isoformat()):
+            print(line)
+    except (OSError, ValueError):
+        pass
+    except Exception as e:  # noqa: BLE001
+        print(f"[tracker] corporate-action rescaling failed: {e}")
+
+
 # -------------------------------------------------------------- evaluate
 def evaluate() -> None:
     conn = db()
+    _apply_actions_from_official(conn)
     try:
         evaluate_value()
     except Exception as e:  # noqa: BLE001

@@ -56,6 +56,7 @@ arithmetic, and a validator cannot be argued with.
 | Guide                                                    | What it covers                                                                                            |
 |----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
 | **[Operations and troubleshooting](docs/operations.md)** | The doctor, the Android failures that actually happen, encrypted state backup, and what a failed run does |
+| **[Every command in one place](docs/commands.md)**       | One page listing every Telegram, terminal and shell command, with the guide that explains each            |
 | **[Command and config reference](docs/reference.md)**    | Every command, every file, every config key, and a glossary                                               |
 | **[Hardening roadmap](HARDENING.md)**                    | What is still wrong, ranked, and what to fix next                                                         |
 

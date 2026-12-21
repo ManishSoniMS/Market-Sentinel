@@ -1159,6 +1159,9 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int,
     return {
         "date": rep.get("date"),
         "regime": regime,
+        # SHADOW (task 15): breadth-based regime beside the live one; it
+        # never feeds a gate. None for the US run and when NSE data is off.
+        "breadth_regime_shadow": _breadth_shadow(mkt),
         "screened": screened,
         "considered": proposed + len(rejected),
         "rejected_by_analyst": len(rejected),
@@ -1177,6 +1180,17 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int,
             "window_live", "window_long", "checked", "feasible_live",
             "feasible_long")} if isinstance(shadow, dict) else None),
     }
+
+
+def _breadth_shadow(mkt: str):
+    if mkt != "india":
+        return None
+    try:
+        with open(os.path.join(OUT, "market_context.json")) as f:
+            return (json.load(f).get("nse") or {}).get(
+                "breadth_regime_shadow")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def save_funnel(f: dict) -> None:

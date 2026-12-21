@@ -110,14 +110,14 @@ date            close   chg% vol x20d
 
 ### `/eqs [preset]` screens
 
-| Preset       | What it lists                                                                            | Source                  |
-|--------------|------------------------------------------------------------------------------------------|-------------------------|
-| `value`      | The names that passed the value screen, with durability, after-tax upside and P/E        | `out/value.json`        |
-| `quality`    | Durability and ROE above the `value.*` thresholds                                        | lifecycle dossiers      |
-| `momentum`   | Top trade scores in today's shortlist                                                    | `out/shortlist.json`    |
-| `dividend`   | Highest dividend yields (above 15% dropped as data noise)                                | lifecycle dossiers      |
-| `near52wlow` | Closest to the 52-week closing low                                                       | `out/price_cache.json`  |
-| `results`    | Companies that reported with their price reaction, and results due within 7 days          | `out/earnings.json`     |
+| Preset       | What it lists                                                                     | Source                 |
+|--------------|-----------------------------------------------------------------------------------|------------------------|
+| `value`      | The names that passed the value screen, with durability, after-tax upside and P/E | `out/value.json`       |
+| `quality`    | Durability and ROE above the `value.*` thresholds                                 | lifecycle dossiers     |
+| `momentum`   | Top trade scores in today's shortlist                                             | `out/shortlist.json`   |
+| `dividend`   | Highest dividend yields (above 15% dropped as data noise)                         | lifecycle dossiers     |
+| `near52wlow` | Closest to the 52-week closing low                                                | `out/price_cache.json` |
+| `results`    | Companies that reported with their price reaction, and results due within 7 days  | `out/earnings.json`    |
 
 `value` is the output of `value.py`, not a second screen, and `results` is
 `earnings.json`; a self-test pins both. `/eqs` alone lists the presets.
@@ -233,11 +233,11 @@ as of 2026-11-26 12:16 · dividend cache / yfinance
 model, `--max-turns 6`, and only `Read` and `WebSearch`. It answers in 120
 words or fewer with sources, and says it used Pro usage.
 
-| Config key              | Default  | Meaning                                  |
-|-------------------------|----------|------------------------------------------|
-| `terminal.ask_enabled`  | `false`  | Off until you turn it on                 |
-| `terminal.ask_model`    | `haiku`  | The cheapest model                       |
-| `terminal.ask_daily_limit` | `5`   | Calls per day, counted before the call   |
+| Config key                 | Default | Meaning                                |
+|----------------------------|---------|----------------------------------------|
+| `terminal.ask_enabled`     | `false` | Off until you turn it on               |
+| `terminal.ask_model`       | `haiku` | The cheapest model                     |
+| `terminal.ask_daily_limit` | `5`     | Calls per day, counted before the call |
 
 The call runs with `MS_HEADLESS=1`, so [CLAUDE.md](../CLAUDE.md) Part A
 applies, and `ANTHROPIC_API_KEY` is removed from its environment (the
@@ -252,6 +252,17 @@ inside `terminal.listen_hours` (default `07:00-23:30` IST) and then exits.
 Start-up from cron and Termux:Boot is in [setup](setup.md#part-6--schedule-it);
 the lock it shares with `poll`, and troubleshooting, are in
 [operations](operations.md#the-telegram-listener-and-its-lock).
+
+## Asking NSE's MCP servers in your own chats
+
+Separate from the pipeline: NSE publishes two MCP servers, and you can add
+them as custom connectors in claude.ai (Settings, Connectors, Add custom
+connector, Pro plan) with the URLs `https://mcp.nseindia.in/bhavcopy/cm/mcp`
+and `https://mcp.nseindia.in/cmmkt/mcp`, then ask ad-hoc questions in a chat
+("how did the market do today", "compare TCS and INFY"). That is your own
+conversation. The pipeline never uses your connectors: its numbers come from
+Python only, which calls the same servers itself (see
+[sources.md](sources.md)). NSE's terms limit the data to informational use.
 
 ## What this is not
 

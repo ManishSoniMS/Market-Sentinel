@@ -313,6 +313,33 @@ under `scrape.not_allowed` with its reason, and `python3 scripts/official.py
 status` prints them. Allowing one is the owner's decision, after reading the
 site's terms; the code then works without further change.
 
+**NSE's MCP servers (`nse_mcp.py`, `nse_context.py`).** NSE publishes its own
+MCP servers for third-party applications; they are a different host from the
+blocked website, and the one NSE channel meant for programs
+([sources.md](sources.md)). Python calls them over HTTPS (no Node, no new
+dependency) in the official-data stage of the India run: previous-day exchange
+closes for holdings, open calls and the shortlist feed `close_mismatches()`;
+corporate actions (5 days back, 30 ahead) go into dossiers, and a split or
+bonus rescales an open call's entry band, stop and target once, keeping the
+originals in `call_adjustments` (Yahoo's history is back-adjusted, so an
+unscaled stop would show a fake hit); a dividend of 1% of price or more is
+flagged, never scaled. Market breadth and NIFTY valuation go into the `nse`
+block of `market_context.json` and one brief line, and each day is appended to
+`data/nse_history.jsonl`: a percentile of our own history shows only from 60
+days. The analyst never gets MCP tools. Neither server offers FII/DII or
+delivery data, so flows stay unavailable.
+
+**Chart analysis (`chart.py`).** Levels, trend and setup labels are computed
+from the price store and written to `out/charts.json`; the brief carries one
+`CHART` line per name and the analyst may only quote levels from them. Three
+checks run in shadow and block nothing: `target_blocked` (a level with 3 or
+more touches between entry and target), `extended_entry` (extension above 2.5
+ATR) and `against_trend`. They are stored per call in `chart_shadow` and
+compared weekly on closed calls; a recommendation needs 20 closed calls in
+each group, and even then turning one into a gate is the owner's decision. A
+second shadow, the breadth regime (`thrust`, `firm`, `neutral`, `weak`), is
+logged beside the live regime in `data/funnel.jsonl` and never changes it.
+
 ## Architecture
 
 Three processes, no server, no database server, no web framework.
@@ -337,7 +364,9 @@ Three processes, no server, no database server, no web framework.
 │         │                                                      │
 │  screener.py ─────────▶ out/market_context.json                │
 │         │               out/shortlist.json                     │
-│  official.py ─────────▶ out/official.json (fetch.py policy)    │
+│  official.py ─────────▶ out/official.json (fetch.py policy;    │
+│         │               NSE MCP stage -> context `nse` block)  │
+│  chart.py ────────────▶ out/charts.json (CHART lines)          │
 │  lifecycle.py ────────▶ out/lifecycle.json                     │
 │  news.py ─────────────▶ out/news.json (+ market_context heads) │
 │  brief.py ────────────▶ out/analyst_brief.json                 │
@@ -369,20 +398,20 @@ irrelevant at this scale.
 
 ## The division of labour, precisely
 
-| Concern                             | Owner                        | Why                                           |
-|-------------------------------------|------------------------------|-----------------------------------------------|
-| Which stocks are interesting        | `screener.py`                | Mechanical, reproducible, no judgement needed |
-| Multi-year fundamentals             | `lifecycle.py`               | API data; the model would hallucinate figures |
-| Collecting, deduplicating, tagging news | `news.py`                | Mechanical; keeps raw feeds out of the prompt |
-| Which world events matter today     | Claude                       | Needs judgement                               |
-| News, sentiment, rumour credibility | Claude                       | Needs language understanding                  |
-| Thesis, entry/stop/target levels    | Claude                       | Needs judgement                               |
-| Whether those levels are sane       | `costs.py`                   | Must be unarguable                            |
-| Fees, tax, position sizing, FX      | `plan.py`                    | Must be exact                                 |
-| Grading past calls                  | `tracker.py`, `scorecard.py` | Must be immune to optimism                    |
-| Fetching the IPO offer document     | `ipo_doc.py`                 | The company's own RHP, not a web summary      |
-| Reading it and quoting facts        | Claude                       | Needs language understanding; page + quote    |
-| Checking quotes, units, P/E, markup | `ipo_doc.py`                 | Must be unarguable; a bad quote is unverified |
+| Concern                                 | Owner                        | Why                                           |
+|-----------------------------------------|------------------------------|-----------------------------------------------|
+| Which stocks are interesting            | `screener.py`                | Mechanical, reproducible, no judgement needed |
+| Multi-year fundamentals                 | `lifecycle.py`               | API data; the model would hallucinate figures |
+| Collecting, deduplicating, tagging news | `news.py`                    | Mechanical; keeps raw feeds out of the prompt |
+| Which world events matter today         | Claude                       | Needs judgement                               |
+| News, sentiment, rumour credibility     | Claude                       | Needs language understanding                  |
+| Thesis, entry/stop/target levels        | Claude                       | Needs judgement                               |
+| Whether those levels are sane           | `costs.py`                   | Must be unarguable                            |
+| Fees, tax, position sizing, FX          | `plan.py`                    | Must be exact                                 |
+| Grading past calls                      | `tracker.py`, `scorecard.py` | Must be immune to optimism                    |
+| Fetching the IPO offer document         | `ipo_doc.py`                 | The company's own RHP, not a web summary      |
+| Reading it and quoting facts            | Claude                       | Needs language understanding; page + quote    |
+| Checking quotes, units, P/E, markup     | `ipo_doc.py`                 | Must be unarguable; a bad quote is unverified |
 
 IPOs follow the same split. Python downloads the offer document and indexes
 it; the analyst reads the listed pages and writes each fact with its page and
@@ -399,36 +428,38 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 
 ## The scripts
 
-| Script                | Role                                                                                                                                                                                                                                                                                                     |
-|-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `screener.py`         | Downloads 1y OHLCV for the universe, computes RSI/ATR/SMA/volume metrics, scores a TRADE and an INVEST score per name, writes the shortlist. Also builds market context: indices, world levels (yields, dollar, oil, gold, VIX, USD/INR), FII/DII flows, commodities, crypto, and a **per-market regime** (India from NIFTY, US from S&P 500). |
-| `news.py`             | Collects every news feed, deduplicates headlines into stories, tags each with its transmission channel, sectors and the holdings it names, scores them, adds GDELT tone and the global events ahead: `out/news.json`. |
-| `fetch.py`            | The one door for automated data collection: domain allowlist with reasons, robots.txt, one polite request at a time per host, daily cache, stop on 403/429. |
-| `official.py`         | Official exchange data through `fetch.py`: FII/DII flows, filed results (XBRL), shareholding and pledge flags, bulk and block deals, exchange-close cross-check. |
-| `value.py`            | Value screen over the whole India universe: durability, ROE, debt/equity (not for banks), cash flow, valuation against the name's own history; fair-value range, after-tax upside, staged-buying plan; target-weight rebalance lines for gold and silver. Writes `out/value.json`. |
-| `lessons.py`          | Reads `data/lessons.md` (never edits it): each lesson's date, evidence count and regime state(s); flags unscoped and stale (older than 8 weeks) lessons. |
-| `lifecycle.py`        | Per-asset dossier: revenue/profit trajectory, margin direction, loss years, one-off-profit detection, max drawdown and recovery months, valuation vs the asset's own 5y median, sector PE median, debt direction, interest coverage, consensus spread, and an 8-component durability score. Cached ~20h. |
-| `earnings.py`         | Finds every universe company that reported in the last few sessions (NSE filings, Google News, Nasdaq calendar), measures the price reaction, computes result growth and the stance, and lists reporters due in the next five sessions.                                                              |
-| `costs.py`            | Round-trip cost models per venue and ticket size; the geometry, patient-entry, post-earnings, ETF-premium, classification, stop-cap, risk-budget and net-edge gates; the funnel record.                                                                                                                                 |
-| `plan.py`             | Rupee-exact buy/sell planning. FIFO lots, marginal tax against the real annual book, Sec 112A allowance, set-off ordering, per-asset holding periods, FX with per-transaction stored rates, cash ledger.                                                                                                 |
-| `tracker.py`          | Append-only call log in SQLite; daily evaluation against real prices; time exits; runaway cancellation; exports for the analyst.                                                                                                                                                                         |
-| `scorecard.py`        | Weekly performance by segment and ruleset epoch, index benchmarks, invariant guards on cumulative counters.                                                                                                                                                                                              |
-| `attribution.py`      | Follow-through, P&L attribution between system picks and your own, maximum adverse excursion.                                                                                                                                                                                                            |
-| `risk.py`             | Factor regression, correlation clustering, risk contribution vs capital weight, historical VaR, scenario stress tests.                                                                                                                                                                                   |
-| `portfolio.py`        | Telegram command intake (`/buy`, `/sell`, `/wallet`, `/fx`…), the transaction ledger, FIFO-derived positions, price resolution.                                                                                                                                                                          |
-| `terminal.py`         | Sentinel Terminal: `/des`, `/fa`, `/rv`, `/gp`, `/hp`, `/eqs`, `/wei`, `/most`, `/eco`, `/ern`, `/n`, `/port`, `/dvd` answered from local caches with no Claude call; `/ask` is the only one that uses Claude (off by default). See [terminal.md](terminal.md). |
-| `pricecache.py`       | `out/price_cache.json`: a year of close and volume per screened name, written by the screener from the download it already makes; a cache miss fetches one name. |
-| `intl.py`             | Route cost comparison by amount, AMFI NAV premium checks on India-listed global ETFs, crossover analysis.                                                                                                                                                                                                |
-| `compliance.py`       | Daily foreign-asset snapshots (peak value cannot be reconstructed later), LRS remittance log, Schedule FA figures.                                                                                                                                                                                       |
-| `ipo.py`              | Mainboard IPO affordability, allotment probability, net-of-tax listing gain, expected value.                                                                                                                                                                                                             |
-| `ipo_doc.py`          | Downloads each live issue's RHP, locates its standard sections, checks every analyst fact against the page it cites, converts units to ₹ crore, computes P/E and pre-IPO markup, and caps an unverified `APPLY` at `NEUTRAL`.                                                                           |
-| `market_calendar.py`  | NSE/NYSE open/closed, the US session in IST, and the DST-aware slot gate. NYSE holidays are **computed from rules**, not read from a list.                                                                                                                                                               |
-| `send_telegram.py`    | Renders each report type; chunks on line boundaries so HTML tags never split; non-zero exit on delivery failure.                                                                                                                                                                                         |
-| `self_update.py`      | First step of every run on the writer: run lock, clean-tree and branch checks, fetch, fast-forward or a rebase of the phone's state-only commits, `pip install` on a changed `requirements.txt`, the critical self-tests on the new code, rollback to the last good commit with a Telegram alert. |
-| `config_loader.py`    | The one config reader: `config.yaml` with the gitignored `config.local.yaml` (your capital, slab, broker) deep-merged over it. |
-| `prices.py`           | `data/prices.db`, the one price store. The screener backfills a year once and then fetches only new days; every other script reads through `frames()` / `last_close()`, batched, and a name refreshed within `fresh_minutes` costs no request. |
-| `state.py`, `sync.sh` | Text dumps of the databases, AES-256 encryption of the holdings dump, push/pull against a private git repo.                                                                                                                                                                                              |
-| `doctor.sh`           | Environment, packages, network, secrets, delivery, data, self-test, git and scheduler checks, each with its exact fix.                                                                                                                                                                                   |
+| Script                         | Role                                                                                                                                                                                                                                                                                                                                           |
+|--------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `screener.py`                  | Downloads 1y OHLCV for the universe, computes RSI/ATR/SMA/volume metrics, scores a TRADE and an INVEST score per name, writes the shortlist. Also builds market context: indices, world levels (yields, dollar, oil, gold, VIX, USD/INR), FII/DII flows, commodities, crypto, and a **per-market regime** (India from NIFTY, US from S&P 500). |
+| `news.py`                      | Collects every news feed, deduplicates headlines into stories, tags each with its transmission channel, sectors and the holdings it names, scores them, adds GDELT tone and the global events ahead: `out/news.json`.                                                                                                                          |
+| `fetch.py`                     | The one door for automated data collection: domain allowlist with reasons, robots.txt, one polite request at a time per host, daily cache, stop on 403/429.                                                                                                                                                                                    |
+| `nse_mcp.py`, `nse_context.py` | NSE's MCP servers called from Python: official closes, corporate actions, breadth, NIFTY valuation, history cross-check.                                                                                                                                                                                                                       |
+| `chart.py`                     | Deterministic chart features, setup labels and shadow checks from the price store.                                                                                                                                                                                                                                                             |
+| `official.py`                  | Official exchange data through `fetch.py`: FII/DII flows, filed results (XBRL), shareholding and pledge flags, bulk and block deals, exchange-close cross-check.                                                                                                                                                                               |
+| `value.py`                     | Value screen over the whole India universe: durability, ROE, debt/equity (not for banks), cash flow, valuation against the name's own history; fair-value range, after-tax upside, staged-buying plan; target-weight rebalance lines for gold and silver. Writes `out/value.json`.                                                             |
+| `lessons.py`                   | Reads `data/lessons.md` (never edits it): each lesson's date, evidence count and regime state(s); flags unscoped and stale (older than 8 weeks) lessons.                                                                                                                                                                                       |
+| `lifecycle.py`                 | Per-asset dossier: revenue/profit trajectory, margin direction, loss years, one-off-profit detection, max drawdown and recovery months, valuation vs the asset's own 5y median, sector PE median, debt direction, interest coverage, consensus spread, and an 8-component durability score. Cached ~20h.                                       |
+| `earnings.py`                  | Finds every universe company that reported in the last few sessions (NSE filings, Google News, Nasdaq calendar), measures the price reaction, computes result growth and the stance, and lists reporters due in the next five sessions.                                                                                                        |
+| `costs.py`                     | Round-trip cost models per venue and ticket size; the geometry, patient-entry, post-earnings, ETF-premium, classification, stop-cap, risk-budget and net-edge gates; the funnel record.                                                                                                                                                        |
+| `plan.py`                      | Rupee-exact buy/sell planning. FIFO lots, marginal tax against the real annual book, Sec 112A allowance, set-off ordering, per-asset holding periods, FX with per-transaction stored rates, cash ledger.                                                                                                                                       |
+| `tracker.py`                   | Append-only call log in SQLite; daily evaluation against real prices; time exits; runaway cancellation; exports for the analyst.                                                                                                                                                                                                               |
+| `scorecard.py`                 | Weekly performance by segment and ruleset epoch, index benchmarks, invariant guards on cumulative counters.                                                                                                                                                                                                                                    |
+| `attribution.py`               | Follow-through, P&L attribution between system picks and your own, maximum adverse excursion.                                                                                                                                                                                                                                                  |
+| `risk.py`                      | Factor regression, correlation clustering, risk contribution vs capital weight, historical VaR, scenario stress tests.                                                                                                                                                                                                                         |
+| `portfolio.py`                 | Telegram command intake (`/buy`, `/sell`, `/wallet`, `/fx`…), the transaction ledger, FIFO-derived positions, price resolution.                                                                                                                                                                                                                |
+| `terminal.py`                  | Sentinel Terminal: `/des`, `/fa`, `/rv`, `/gp`, `/hp`, `/eqs`, `/wei`, `/most`, `/eco`, `/ern`, `/n`, `/port`, `/dvd` answered from local caches with no Claude call; `/ask` is the only one that uses Claude (off by default). See [terminal.md](terminal.md).                                                                                |
+| `pricecache.py`                | `out/price_cache.json`: a year of close and volume per screened name, written by the screener from the download it already makes; a cache miss fetches one name.                                                                                                                                                                               |
+| `intl.py`                      | Route cost comparison by amount, AMFI NAV premium checks on India-listed global ETFs, crossover analysis.                                                                                                                                                                                                                                      |
+| `compliance.py`                | Daily foreign-asset snapshots (peak value cannot be reconstructed later), LRS remittance log, Schedule FA figures.                                                                                                                                                                                                                             |
+| `ipo.py`                       | Mainboard IPO affordability, allotment probability, net-of-tax listing gain, expected value.                                                                                                                                                                                                                                                   |
+| `ipo_doc.py`                   | Downloads each live issue's RHP, locates its standard sections, checks every analyst fact against the page it cites, converts units to ₹ crore, computes P/E and pre-IPO markup, and caps an unverified `APPLY` at `NEUTRAL`.                                                                                                                  |
+| `market_calendar.py`           | NSE/NYSE open/closed, the US session in IST, and the DST-aware slot gate. NYSE holidays are **computed from rules**, not read from a list.                                                                                                                                                                                                     |
+| `send_telegram.py`             | Renders each report type; chunks on line boundaries so HTML tags never split; non-zero exit on delivery failure.                                                                                                                                                                                                                               |
+| `self_update.py`               | First step of every run on the writer: run lock, clean-tree and branch checks, fetch, fast-forward or a rebase of the phone's state-only commits, `pip install` on a changed `requirements.txt`, the critical self-tests on the new code, rollback to the last good commit with a Telegram alert.                                              |
+| `config_loader.py`             | The one config reader: `config.yaml` with the gitignored `config.local.yaml` (your capital, slab, broker) deep-merged over it.                                                                                                                                                                                                                 |
+| `prices.py`                    | `data/prices.db`, the one price store. The screener backfills a year once and then fetches only new days; every other script reads through `frames()` / `last_close()`, batched, and a name refreshed within `fresh_minutes` costs no request.                                                                                                 |
+| `state.py`, `sync.sh`          | Text dumps of the databases, AES-256 encryption of the holdings dump, push/pull against a private git repo.                                                                                                                                                                                                                                    |
+| `doctor.sh`                    | Environment, packages, network, secrets, delivery, data, self-test, git and scheduler checks, each with its exact fix.                                                                                                                                                                                                                         |
 
 ## The gates, with their actual thresholds
 

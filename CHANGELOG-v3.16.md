@@ -12,25 +12,25 @@ rejections; only today's `rejected_candidates` survive on disk). NIFTY close
 is the previous session's, as the 07:15 run sees it; 50DMA slope is 5 days.
 `regime` is the funnel's recorded regime at run time.
 
-| Date | Regime | NIFTY | 50DMA | Considered | Proposed | Published | Top blockers (count) |
-|---|---|---|---|---|---|---|---|
-| 10-30 | BEARISH | 22,937 | 23,277 falling | 5 | 0 | 0 | catalyst 3, other 1 |
-| 11-02 | BEARISH | 23,053 | 23,255 falling | 5 | 0 | 0 | news 1, geometry 1, theme cap 1 |
-| 11-03 | NEUTRAL | 23,441 | 23,242 falling | 5 | 0 | 0 | other 1, sector cap 1, regime 1 |
-| 11-04 | NEUTRAL | 23,811 | 23,234 falling | 6 | 1 | 1 | theme cap 2, catalyst 1 |
-| 11-05 | NEUTRAL | 23,961 | 23,228 falling | 5 | 0 | 0 | geometry 2, other 2, lesson 1 |
-| 11-06 | NEUTRAL | 24,537 | 23,234 falling | 6 | 1 | 0 | geometry 2, lesson 1, net R:R gate 1 |
-| 11-10 | BULLISH | 25,045 | 23,265 rising | 1 | 0 | 0 | other 1 |
-| 11-11 | BULLISH | 25,045 | 23,265 rising | 6 | 1 | 1 | lesson 2, news 1, geometry 1 |
-| 11-12 | BULLISH | 25,255 | 23,288 rising | 8 | 3 | 1 | valuation 2, geometry 2, regime 1, post-earnings gate 1, net R:R gate 1 |
-| 11-13 | BULLISH | 25,299 | 23,311 rising | 5 | 0 | 0 | catalyst 1, lesson 1, valuation 1, regime 1 |
-| 11-16 | BULLISH | 25,144 | 23,332 rising | 6 | 1 | 0 | geometry 2, lesson 1, stop-cap gate 1 |
-| 11-17 | BULLISH | 25,291 | 23,356 rising | 5 | 0 | 0 | other 2, catalyst 1, valuation 1 |
-| 11-18 | BULLISH | 25,387 | 23,386 rising | 6 | 1 | 0 | geometry 1, valuation 1, net R:R gate 1 |
-| 11-19 | BULLISH | 25,228 | 23,413 rising | 7 | 2 | 1 | theme cap 2, news 1, post-earnings gate 1 |
-| 11-23 | BULLISH | 25,801 | 23,486 rising | 5 | 0 | 0 | lesson 2, news 2, catalyst 1 |
-| 11-24 | BULLISH | 25,350 | 23,520 rising | 3 | 0 | 0 | other 3 |
-| 11-25 | BULLISH | 25,350 | 23,520 rising | 5 | 0 | 0 | lesson 2, valuation 2, news 1 |
+| Date  | Regime  | NIFTY  | 50DMA          | Considered | Proposed | Published | Top blockers (count)                                                    |
+|-------|---------|--------|----------------|------------|----------|-----------|-------------------------------------------------------------------------|
+| 10-30 | BEARISH | 22,937 | 23,277 falling | 5          | 0        | 0         | catalyst 3, other 1                                                     |
+| 11-02 | BEARISH | 23,053 | 23,255 falling | 5          | 0        | 0         | news 1, geometry 1, theme cap 1                                         |
+| 11-03 | NEUTRAL | 23,441 | 23,242 falling | 5          | 0        | 0         | other 1, sector cap 1, regime 1                                         |
+| 11-04 | NEUTRAL | 23,811 | 23,234 falling | 6          | 1        | 1         | theme cap 2, catalyst 1                                                 |
+| 11-05 | NEUTRAL | 23,961 | 23,228 falling | 5          | 0        | 0         | geometry 2, other 2, lesson 1                                           |
+| 11-06 | NEUTRAL | 24,537 | 23,234 falling | 6          | 1        | 0         | geometry 2, lesson 1, net R:R gate 1                                    |
+| 11-10 | BULLISH | 25,045 | 23,265 rising  | 1          | 0        | 0         | other 1                                                                 |
+| 11-11 | BULLISH | 25,045 | 23,265 rising  | 6          | 1        | 1         | lesson 2, news 1, geometry 1                                            |
+| 11-12 | BULLISH | 25,255 | 23,288 rising  | 8          | 3        | 1         | valuation 2, geometry 2, regime 1, post-earnings gate 1, net R:R gate 1 |
+| 11-13 | BULLISH | 25,299 | 23,311 rising  | 5          | 0        | 0         | catalyst 1, lesson 1, valuation 1, regime 1                             |
+| 11-16 | BULLISH | 25,144 | 23,332 rising  | 6          | 1        | 0         | geometry 2, lesson 1, stop-cap gate 1                                   |
+| 11-17 | BULLISH | 25,291 | 23,356 rising  | 5          | 0        | 0         | other 2, catalyst 1, valuation 1                                        |
+| 11-18 | BULLISH | 25,387 | 23,386 rising  | 6          | 1        | 0         | geometry 1, valuation 1, net R:R gate 1                                 |
+| 11-19 | BULLISH | 25,228 | 23,413 rising  | 7          | 2        | 1         | theme cap 2, news 1, post-earnings gate 1                               |
+| 11-23 | BULLISH | 25,801 | 23,486 rising  | 5          | 0        | 0         | lesson 2, news 2, catalyst 1                                            |
+| 11-24 | BULLISH | 25,350 | 23,520 rising  | 3          | 0        | 0         | other 3                                                                 |
+| 11-25 | BULLISH | 25,350 | 23,520 rising  | 5          | 0        | 0         | lesson 2, valuation 2, news 1                                           |
 
 Totals 30 Oct to 25 Nov (17 runs, 7 published): analyst rejections by stage
 were other 17, **lesson 15**, geometry 11, catalyst 10, news 9, valuation 7,

@@ -567,6 +567,26 @@ def main() -> None:
                 "regimes": sorted({d.get("regime", "?") for d in days}),
             }
     scorecard["funnel_week"] = funnel_week
+    # SHADOW reviews (task 15): report only, never a gate
+    try:
+        import shadow_review
+        closed_sh = [dict(r) for r in conn.execute(
+            "SELECT c.pct_return, s.would_block FROM calls c JOIN "
+            "chart_shadow s ON s.call_id=c.id WHERE c.close_date IS NOT NULL "
+            "AND c.pct_return IS NOT NULL AND COALESCE(c.tracked,1)=1")]
+        scorecard["chart_shadow"] = shadow_review.chart_shadow_summary(closed_sh)
+        rows = []
+        if os.path.exists(fpath):
+            rows = [json.loads(l) for l in open(fpath) if l.strip()]
+        import prices
+        nf = prices.frames(["^NSEI"]).get("^NSEI")
+        closes = ({i.strftime("%Y-%m-%d"): float(v)
+                   for i, v in nf["Close"].dropna().items()}
+                  if nf is not None else {})
+        scorecard["breadth_shadow"] = shadow_review.breadth_disagreements(
+            rows, closes)
+    except Exception as e:  # noqa: BLE001
+        print(f"[scorecard] shadow review failed: {e}")
     scorecard["value_summary"] = value_summary(scorecard["value_book"],
                                                _value_pending())
 
