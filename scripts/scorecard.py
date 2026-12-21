@@ -5,20 +5,22 @@ index benchmarks — never in rupees (your real position sizes are yours).
 
 Writes out/scorecard.json consumed by send_telegram.py.
 """
+from __future__ import annotations
+
 import datetime as dt
 import json
 import os
+import sys
 import sqlite3
 
-import yaml
-import yfinance as yf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 DB = os.path.join(ROOT, "data", "calls.db")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+CFG = load_config()
 
 
 def check_invariants(previous: dict, current: dict) -> list[str]:
@@ -121,11 +123,112 @@ def _value_book() -> list:
         return []
 
 
-def bench_perf(symbol: str, since: str) -> dict:
-    hist = yf.download(symbol, start=since, interval="1d",
-                       progress=False, auto_adjust=True)
-    if hasattr(hist.columns, "levels"):
-        hist.columns = hist.columns.get_level_values(0)
+def _shadow_sum(days: list) -> dict | None:
+    """Trade feasibility at the live vs the longer window, summed over the
+    funnel days that recorded it (SHADOW, task 14)."""
+    sh = [d["shadow_trade_long"] for d in days
+          if isinstance(d.get("shadow_trade_long"), dict)]
+    if not sh:
+        return None
+    return {"days": len(sh),
+            "window_live": sh[-1].get("window_live"),
+            "window_long": sh[-1].get("window_long"),
+            "checked": sum(x.get("checked") or 0 for x in sh),
+            "feasible_live": sum(x.get("feasible_live") or 0 for x in sh),
+            "feasible_long": sum(x.get("feasible_long") or 0 for x in sh)}
+
+
+def value_summary(book: list, pending: int = 0) -> dict:
+    """One line for the value book beside the swing record. The weekly
+    health line said "0 calls, too early to judge" while five value names
+    were bought: the value book was invisible to the scorecard (task 14).
+    `book` = tracker.value_book() rows. Judged against NIFTY, not a hit
+    rate."""
+    def avg(vals):
+        vals = [x for x in vals if x is not None]
+        return round(sum(vals) / len(vals), 2) if vals else None
+    return {"names": len({r["ticker"] for r in book}),
+            "tranches_filled": len(book),
+            "tranches_pending": int(pending),
+            "avg_return_pct": avg([r.get("return_pct") for r in book]),
+            "avg_nifty_pct": avg([r.get("nifty_pct") for r in book]),
+            "avg_vs_nifty_pts": avg([r.get("vs_nifty_pts") for r in book])}
+
+
+def us_by_section(calls: list, min_trade: int = 20) -> dict:
+    """Closed US calls by section, and the recommendation the weekly must
+    make once the trade record is large enough and still losing. Shadow
+    only: us.sections_allowed is the owner's to change, never the code's."""
+    # crypto is priced in USD but belongs to the India run: not a US call
+    us = [c for c in calls if (c.get("currency") or "INR") == "USD"
+          and c.get("section") != "crypto"
+          and (c.get("tier") or "published") == "published"
+          and c.get("close_date") and c.get("pct_return") is not None]
+    out: dict = {"sections": {}, "recommendation": None}
+    for sec in sorted({c.get("section") or "?" for c in us}):
+        rows = [c for c in us if (c.get("section") or "?") == sec]
+        wins = [c for c in rows if c.get("status") == "WON"]
+        out["sections"][sec] = {
+            "closed": len(rows), "wins": len(wins),
+            "hit_rate_pct": round(100 * len(wins) / len(rows), 1),
+            "avg_return_pct": round(sum(c["pct_return"] for c in rows)
+                                    / len(rows), 2)}
+    t = out["sections"].get("trade")
+    if t and t["closed"] >= min_trade and t["avg_return_pct"] < 0:
+        out["recommendation"] = (
+            f"Restrict US to invest and value: {t['closed']} closed US trade "
+            f"calls average {t['avg_return_pct']:+.2f}% with a "
+            f"{t['hit_rate_pct']:g}% hit rate, against ~2% FX cost per round "
+            f"trip. To do it, set us.sections_allowed: [invest, value].")
+    return out
+
+
+def _value_alerts() -> list:
+    """Value names in the book that the corrected fair-value method no
+    longer passes (value.method_alerts), for the weekly."""
+    try:
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location(
+            "value", os.path.join(ROOT, "scripts", "value.py"))
+        V = ilu.module_from_spec(spec)
+        spec.loader.exec_module(V)
+        conn = sqlite3.connect(DB)
+        conn.row_factory = sqlite3.Row
+        pubs = [dict(r) for r in conn.execute(
+            "SELECT ticker, ref_price, fair_mid FROM value_tranches "
+            "WHERE COALESCE(setup,'value')='value' AND tranche_no=1 "
+            "AND status IN ('PENDING','FILLED') ORDER BY pub_date")]
+        conn.close()
+        return V.method_alerts(
+            pubs, V.load_dossiers(),
+            float(CFG["costs"]["tax"]["ltcg_equity_pct"]),
+            dt.date.today().isoformat())
+    except Exception as e:  # noqa: BLE001
+        print(f"[scorecard] value method check failed: {e}")
+        return []
+
+
+def _value_pending() -> int:
+    try:
+        conn = sqlite3.connect(DB)
+        n = conn.execute("SELECT COUNT(*) FROM value_tranches WHERE "
+                         "status='PENDING' AND "
+                         "COALESCE(setup,'value')='value'").fetchone()[0]
+        conn.close()
+        return int(n or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def bench_perf(symbol: str, since: str, frames: dict | None = None) -> dict:
+    """Week and since-inception return. `frames` is the batched read main()
+    makes for every benchmark at once (the shared price store, task 12)."""
+    if frames is None:
+        import prices
+        frames = prices.frames([symbol], start=since)
+    hist = frames.get(symbol)
+    if hist is None:
+        return {"week_pct": None, "inception_pct": None}
     c = hist["Close"].dropna()
     if len(c) < 2:
         return {"week_pct": None, "inception_pct": None}
@@ -272,9 +375,15 @@ def main() -> None:
                  "pub_date": w["pub_date"]}
 
     benchmarks = []
+    try:
+        import prices
+        bench_frames = prices.frames([b["symbol"] for b in CFG["benchmarks"]],
+                                     start=inception)
+    except Exception:  # noqa: BLE001
+        bench_frames = {}
     for b in CFG["benchmarks"]:
         try:
-            p = bench_perf(b["symbol"], inception)
+            p = bench_perf(b["symbol"], inception, bench_frames)
         except Exception:  # noqa: BLE001
             p = {"week_pct": None, "inception_pct": None}
         benchmarks.append({"name": b["name"],
@@ -398,6 +507,10 @@ def main() -> None:
         "by_setup": split_by_setup(all_calls),
         "near_misses": compare_near_misses(all_calls, near_calls),
         "value_book": _value_book(),
+        "us_by_section": us_by_section(
+            all_calls, int((CFG.get("us") or {}).get(
+                "min_closed_trade_calls_to_judge", 20))),
+        "value_alerts": _value_alerts(),
         "model_week_pct": model_week,
         "model_inception_pct": model_inception,
         "benchmarks": benchmarks,
@@ -443,6 +556,9 @@ def main() -> None:
                 "considered": sum(d.get("considered", 0) for d in days),
                 "proposed": sum(d.get("proposed", 0) for d in days),
                 "published": sum(d.get("published", 0) for d in days),
+                "published_value": sum(d.get("published_value", 0) or 0
+                                       for d in days),
+                "shadow_trade_long": _shadow_sum(days),
                 "dropped_by_gate": dict(sorted(gates.items(),
                                                key=lambda x: -x[1])),
                 "rejected_by_stage": dict(sorted(stages.items(),
@@ -451,6 +567,8 @@ def main() -> None:
                 "regimes": sorted({d.get("regime", "?") for d in days}),
             }
     scorecard["funnel_week"] = funnel_week
+    scorecard["value_summary"] = value_summary(scorecard["value_book"],
+                                               _value_pending())
 
     # ---- invariant: cumulative closed counts can only grow ----
     warnings = []

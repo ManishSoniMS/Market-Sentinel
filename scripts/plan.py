@@ -36,14 +36,14 @@ import os
 import sqlite3
 import sys
 
-import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 PDB = os.path.join(ROOT, "data", "portfolio.db")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+CFG = load_config()
 C = CFG["costs"]
 TAX = C["tax"]
 IND = C["india"]
@@ -82,10 +82,10 @@ def fx_rate(force_live: bool = False) -> dict:
             pass
     rate, source = FX_FALLBACK, "config fallback (no live quote)"
     try:
-        import yfinance as yf
-        h = yf.Ticker("USDINR=X").history(period="5d", interval="1d")
-        if len(h):
-            rate = float(h["Close"].dropna().iloc[-1])
+        import prices                    # the shared price store (task 12)
+        px = prices.last_close(["USDINR=X"])
+        if "USDINR=X" in px:
+            rate = px["USDINR=X"]
             source = "USDINR=X spot"
     except Exception:
         pass

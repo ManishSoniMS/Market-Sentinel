@@ -12,8 +12,13 @@ ROOT="$(pwd)"
 # activate venv if present (cron does NOT source .bashrc)
 [ -f .venv/bin/activate ] && source .venv/bin/activate
 source scripts/lib_usage.sh        # per-stage and per-Claude-call usage log
-MODEL="$(grep '^model:' config.yaml | awk '{print $2}' | tr -d '"')"
-FALLBACKS="$(grep '^model_fallbacks:' config.yaml | cut -d\" -f2)"
+# 0--) self-update FIRST, before the self-test and the calendar gate: pull the
+#      latest code, verified, or keep the last good code (docs/operations.md)
+source scripts/lib_update.sh
+self_update_first "$@"
+# config.yaml + the gitignored config.local.yaml, through the one loader
+MODEL="$(python3 scripts/config_loader.py get model)"
+FALLBACKS="$(python3 scripts/config_loader.py get model_fallbacks)"
 LOG="out/run_$(date +%F).log"
 
 fail() {
@@ -27,6 +32,7 @@ fail() {
 }
 
 echo "=== Market Sentinel daily $(date) ===" | tee "$LOG"
+cat out/self_update.log >>"$LOG" 2>/dev/null; tail -n 1 out/self_update.log 2>/dev/null
 usage_begin india
 
 # 0-) self-check: a broken script must fail HERE, in two seconds, not after
@@ -88,6 +94,12 @@ stage tracker_export python3 scripts/tracker.py export   >>"$LOG" 2>&1 || fail "
 # 2) quantitative screen + market context (the slow step, ~5–10 min)
 stage screener python3 scripts/screener.py --markets india >>"$LOG" 2>&1 || fail "screener failed"
 
+# 2.1) official exchange data (filed results, shareholding, deals, the daily
+#      price file) through the fetch policy: a source whose domain is not on
+#      scrape.allowed_domains is reported "not allowed" and never fetched.
+stage official python3 scripts/official.py run >>"$LOG" 2>&1 || \
+  echo "[warn] official data step failed" | tee -a "$LOG"
+
 # 2.2) who reported in the last few sessions and how the price reacted. Runs
 #      BEFORE lifecycle so fresh reporters get a rebuilt dossier. Failure
 #      only warns; the scan marks itself blind and the report says so.
@@ -104,6 +116,14 @@ stage lifecycle_build python3 scripts/lifecycle.py build >>"$LOG" 2>&1 || \
 stage value python3 scripts/value.py >>"$LOG" 2>&1 || \
   echo "[warn] value screen failed — no value candidates today" | tee -a "$LOG"
 
+# 2.65) world + market news: every feed collected, deduplicated into stories,
+#       tagged with the channel each works through and the holdings it names
+#       -> out/news.json (the analyst reads the clusters, never raw feeds).
+#       Runs after value so candidates are tagged too. Failure only warns:
+#       market_context.json then says news_blind and the report says so.
+stage news python3 scripts/news.py india >>"$LOG" 2>&1 || \
+  echo "[warn] news collection failed — news layer is blind today" | tee -a "$LOG"
+
 # 2.7) pre-gate, analyst brief, research-cache housekeeping, lite decision.
 #      Every step is best-effort and fails toward the FULL run: a failed
 #      pre-gate means the analyst sees every candidate, a failed brief means
@@ -115,7 +135,7 @@ rm -f out/analyst_brief.json out/lite_run.json
 MAXT="$(usage_turns india 40)"
 PROMPT="Follow the instructions in scripts/analyst_prompt_daily.md exactly."
 if python3 scripts/brief.py lite india >>"$LOG" 2>&1; then
-  MAXT="$(python3 -c "import yaml;print(int(yaml.safe_load(open('config.yaml')).get('lite_max_turns',12)))")"
+  MAXT="$(python3 scripts/config_loader.py get lite_max_turns 12)"
   PROMPT="$PROMPT This is a LITE RUN: follow the section 'LITE RUN' of that prompt."
   echo "[lite] quiet day: holdings-only analyst run, --max-turns $MAXT" | tee -a "$LOG"
 fi

@@ -5,7 +5,10 @@ Formats report/scorecard JSON into Telegram messages and sends them.
   send_telegram.py daily     out/report.json
   send_telegram.py weekly    out/scorecard.json + out/week_ahead.json
   send_telegram.py error "message"
+  send_telegram.py alert "message"   a whole message (self-update rollback)
 """
+from __future__ import annotations
+
 import datetime as dt
 import html
 import json
@@ -117,29 +120,82 @@ HEALTH_HINTS = {
 }
 
 
-def health_warning_lines() -> list:
-    """Advisory self-test warnings, carried to your phone.
+def health_warning_lines(extra: list | None = None) -> list:
+    """Advisory self-test warnings, carried to your phone, plus `extra`
+    lines (already HTML) from the self-update and the backup check.
 
     These do not make today's figures wrong, which is why they did not stop
     the run — but a warning that only ever lands in a log file is a warning
     nobody reads.
     """
+    names = []
     path = os.path.join(OUT, "health_warnings.txt")
-    if not os.path.exists(path):
-        return []
     try:
-        names = [n.strip() for n in open(path) if n.strip()]
+        if os.path.exists(path):
+            names = [n.strip() for n in open(path) if n.strip()]
     except OSError:
-        return []
-    if not names:
+        names = []
+    extra = [e for e in (extra or []) if e]
+    if not names and not extra:
         return []
     lines = ["\n🔧 <b>SYSTEM HEALTH — needs your attention</b>"]
+    lines += [f"• {e}" for e in extra]
     for n in names:
         lines.append(f"• {HEALTH_HINTS.get(n, f'self-test advisory: <code>{esc(n)}</code>')}")
     lines.append("<i>Today's numbers are unaffected — these are setup "
                  "issues. Run <code>bash scripts/doctor.sh</code> for the "
                  "exact fixes.</i>")
     return lines
+
+
+def _self_update_status() -> dict:
+    """out/self_update.json from TODAY's run (scripts/self_update.py), or {}.
+    An older file says nothing about this run."""
+    try:
+        with open(os.path.join(OUT, "self_update.json")) as f:
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(d, dict) or d.get("dry_run") \
+            or d.get("date") != dt.date.today().isoformat():
+        return {}
+    return d
+
+
+def update_lines() -> list:
+    """One line when this run's code changed: what it now runs."""
+    u = _self_update_status().get("updated") or {}
+    if not u.get("sha"):
+        return []
+    return [f"\n\U0001F504 Updated to <code>{esc(u['sha'])}</code> "
+            f"\"{esc(u.get('subject', ''))}\""]
+
+
+def self_update_health() -> list:
+    """The self-update's warnings (rollback, dirty tree, no role ...)."""
+    return [esc(h) for h in (_self_update_status().get("health") or [])]
+
+
+def backup_health_lines(root: str | None = None,
+                        env: dict | None = None) -> list:
+    """The state backup (sync.sh, state.py) needs both a device role and a
+    passphrase. Until both exist on the writer, the encrypted portfolio,
+    compliance snapshots and lessons never reach GitHub, silently. A reader
+    device (the Mac) is not expected to back anything up."""
+    root = root or ROOT
+    env = os.environ if env is None else env
+    try:
+        with open(os.path.join(root, "data", "device_role")) as f:
+            role = f.read().strip().lower()
+    except OSError:
+        role = ""
+    if role == "reader":
+        return []
+    if role == "writer" and env.get("STATE_PASSPHRASE"):
+        return []
+    return ["Your holdings are not backed up: set <code>STATE_PASSPHRASE</code>"
+            " in <code>.env</code> and run: <code>echo writer &gt; "
+            "data/device_role</code>"]
 
 
 _LIFECYCLE_CACHE: dict | None = None
@@ -259,6 +315,11 @@ def fmt_value_card(i: dict) -> str:
             f"\u251c Price {inr(v['price'])} \u00b7 fair value "
             f"{inr(v['fair_low'])}\u2013{inr(v['fair_high'])} "
             f"(own median P/E {v.get('own_median_pe')}{sec})")
+        if v.get("cyclical"):
+            lines.append(
+                f"├ <i>cyclical — normalised EPS</i>"
+                + (f" ({v['eps_used']:g}, the average of the years on file)"
+                   if isinstance(v.get("eps_used"), (int, float)) else ""))
         if v.get("adjusted"):
             o = v.get("original_fair") or {}
             lines.append(
@@ -534,10 +595,58 @@ def fmt_results_block(rep: dict, market: str) -> list:
         if x.get("held"):
             head += " 💼 <i>you hold this</i>"
         out.append(head)
+        for fl in x.get("filed_flags") or []:
+            out.append(f"│ ⚠️ <i>{esc(fl)}</i>")
     for m in miss:
         out.append(f"⚠️ <b>{esc(m['ticker'])}</b> — you hold this and it just "
                    f"reported; this report has no review of the result. "
                    f"Check it before the open.")
+    return out
+
+
+WORLD_CHANNEL = {"fed_rates": "Fed / US rates", "dollar": "dollar",
+                 "oil": "oil", "tariffs": "tariffs", "china": "China",
+                 "geopolitics": "geopolitics", "rupee": "rupee / foreign flows",
+                 "rbi": "RBI", "global_central_banks": "central banks",
+                 "ai_tech": "tech / AI cycle", "india_policy": "India policy"}
+
+
+def fmt_world_block(rep: dict) -> list:
+    """The 🌍 WORLD block under the regime line: at most 3 lines, each
+    event -> channel -> effect on the owner's book. The analyst writes them
+    from news.json; nothing here is computed. Absent or empty: no block."""
+    rows = [w for w in (rep.get("world") or []) if isinstance(w, dict)
+            and (w.get("event") or w.get("effect"))][:3]
+    if not rows:
+        return []
+    out = ["\U0001F30D <b>WORLD</b>"]
+    for w in rows:
+        ch = WORLD_CHANNEL.get(w.get("channel"), w.get("channel") or "?")
+        out.append(f" • {esc(w.get('event', ''))} → {esc(ch)} → "
+                   f"{esc(w.get('effect', ''))}")
+    return out
+
+
+def fmt_events_ahead(news: dict, limit: int = 8) -> list:
+    """Weekly: the central-bank and US data dates from
+    calendar/global_events.yaml (via news.json), shown by Python so a date
+    never depends on the analyst copying it. Says so when the file needs its
+    yearly update."""
+    ea = (news or {}).get("events_ahead") or {}
+    ev = ea.get("events") or []
+    out = []
+    if ev:
+        out.append("\n\U0001F5D3 <b>Central banks and data</b>")
+        for e in ev[:limit]:
+            try:
+                day = dt.date.fromisoformat(e["date"]).strftime("%a %b %d")
+            except (KeyError, ValueError):
+                day = str(e.get("date", "?"))
+            out.append(f" • {esc(day)}: {esc(e.get('event', ''))} "
+                       f"[{esc(e.get('region', ''))}]")
+    if ea.get("stale"):
+        out.append("⚠️ <i>calendar/global_events.yaml does not cover the "
+                   "coming days: it needs its yearly update.</i>")
     return out
 
 
@@ -974,6 +1083,7 @@ def daily() -> None:
         f"📡 <b>MARKET SENTINEL — {esc(rep['date'])}</b>",
         f"\n🌐 <b>Regime:</b> {esc(rep.get('regime',''))}",
     ]
+    head += fmt_world_block(rep)
     head[1:1] = fmt_capital_line(rep)
     for a in rep.get("exit_alerts", []):
         head.append(
@@ -991,7 +1101,8 @@ def daily() -> None:
                 f"\n📚 <b>Book status:</b> {gov['open_count']} open vs cap "
                 f"{gov['cap']} — over the limit, so this is a pruning phase: "
                 f"exits first, no new slots.")
-    head += health_warning_lines()
+    head += update_lines()
+    head += health_warning_lines(self_update_health() + backup_health_lines())
     head += lite_lines("india")
     try:
         with open(os.path.join(OUT, "market_context.json")) as f:
@@ -1047,6 +1158,7 @@ def daily() -> None:
             "classification": "label vs horizon", "geometry": "unreachable levels",
             "post_earnings": "post-earnings rules not met",
             "stop_cap": "stop too wide", "value": "value rules not met",
+            "us_section": "US section switched off",
             "net_rr": "weak reward after costs",
             "net_edge": "profit too small after tax", "portfolio_full": "book full",
             "other": "other"}
@@ -1138,10 +1250,12 @@ def us_daily() -> None:
     if sess.get("early_close"):
         head.append("⏱ <i>Early close today (13:00 ET) — short session, "
                     "thinner afternoon liquidity.</i>")
-    head += health_warning_lines()
+    head += update_lines()
+    head += health_warning_lines(self_update_health())
     head += lite_lines("us")
     head[1:1] = fmt_capital_line(rep)
     head.append(f"\n🌐 <b>US tape:</b> {esc(rep.get('us_regime', ''))}")
+    head += fmt_world_block(rep)
     if rep.get("macro_today"):
         head.append(f"📅 <b>Today:</b> {esc(rep['macro_today'])}")
     if rep.get("india_regime_note"):
@@ -1363,6 +1477,25 @@ def fmt_diagnose_block() -> list:
     return lines
 
 
+def fmt_us_sections(sc: dict) -> list:
+    """Weekly: closed US calls by section, and the recommendation once 20+
+    US trade calls have closed with a negative average (shadow, task 14)."""
+    u = sc.get("us_by_section") or {}
+    secs = u.get("sections") or {}
+    if not secs:
+        return []
+    lines = ["\n\U0001F30E <b>US closed calls by section</b>"]
+    for k, (name, st) in enumerate(secs.items()):
+        mark = "\u2514" if k == len(secs) - 1 and not u.get(
+            "recommendation") else "\u251c"
+        lines.append(f"{mark} {esc(name)}: {st['closed']} closed, "
+                     f"{st['hit_rate_pct']:g}% won, average "
+                     f"{st['avg_return_pct']:+.2f}%")
+    if u.get("recommendation"):
+        lines.append(f"\u2514 \u26a0\ufe0f {esc(u['recommendation'])}")
+    return lines
+
+
 def fmt_value_book_block() -> list:
     """Weekly: each filled value tranche against NIFTY 50 since its fill.
     Judged on return vs the index, never on a hit rate."""
@@ -1375,6 +1508,13 @@ def fmt_value_book_block() -> list:
         return []
     lines = ["\n\U0001F48E <b>VALUE BOOK</b> <i>(return since each tranche "
              "filled, vs NIFTY 50)</i>"]
+    try:
+        with open(os.path.join(OUT, "scorecard.json")) as f:
+            sc = json.load(f)
+    except Exception:  # noqa: BLE001
+        sc = {}
+    for a in sc.get("value_alerts") or []:
+        lines.append(f"\u26a0\ufe0f {esc(a.get('line', ''))}")
     for k, r in enumerate(rows):
         mark = "\u2514" if k == len(rows) - 1 else "\u251c"
         ret = (f"{r['return_pct']:+.1f}%" if r.get("return_pct") is not None
@@ -1470,7 +1610,8 @@ def weekly() -> None:
     with open(os.path.join(OUT, "scorecard.json")) as f:
         sc = json.load(f)
     msg = [f"📊 <b>WEEKLY REVIEW — w/e {esc(sc['week_ending'])}</b>"]
-    msg += health_warning_lines()
+    msg += update_lines()
+    msg += health_warning_lines(self_update_health())
     msg += usage_lines()
 
     # ============ PART 1: YOUR REAL MONEY ============
@@ -1602,12 +1743,23 @@ def weekly() -> None:
                 "geometry": "unreachable levels", "stop_cap": "stop too wide",
                 "net_rr": "weak reward after costs",
                 "net_edge": "profit too small after tax",
+                "value": "value rules not met",
+                "us_section": "US section switched off",
                 "portfolio_full": "book full", "other": "other"}
         msg.append(f"\n🔍 <b>IDEA FUNNEL</b> — {fw['days']} trading days "
                    f"<i>(regime: {esc(', '.join(fw['regimes']))})</i>")
+        pv = fw.get("published_value") or 0
         msg.append(f"├ {fw['screened']} screened → {fw['considered']} "
                    f"considered → {fw['proposed']} proposed → "
-                   f"<b>{fw['published']} published</b>")
+                   f"<b>{fw['published']} published</b>"
+                   + (f" ({pv} of them value ideas)" if pv else ""))
+        sh = fw.get("shadow_trade_long")
+        if sh and sh.get("checked"):
+            msg.append(
+                f"├ Shadow, not switched on: a trade could work for "
+                f"{sh['feasible_live']} of {sh['checked']} candidate-days at "
+                f"{sh['window_live']} days, {sh['feasible_long']} at "
+                f"{sh['window_long']} days")
         if fw["rejected_by_stage"]:
             msg.append("├ Claude said no because: " + ", ".join(
                 f"{STAGE.get(k, k)} {v}"
@@ -1726,6 +1878,7 @@ def weekly() -> None:
                     + (f", exp {ss['expectancy_r']}R"
                        if ss['expectancy_r'] is not None else ""))
         msg.append(f"└ Open positions: {s['open']}")
+    msg += fmt_us_sections(sc)
     msg.append(
         f"\n<b>Σ Combined model:</b> {sc['model_week_pct']:+.2f}% wk | "
         f"{sc['model_inception_pct']:+.2f}% since {esc(sc['inception'])}"
@@ -1750,6 +1903,18 @@ def weekly() -> None:
             verdict = ("negative — the system is currently destroying value; "
                        "review lessons.md and cut position count")
         msg.append(f"\n🩺 <b>Health:</b> {verdict}")
+    vs = sc.get("value_summary") or {}
+    if vs.get("names"):
+        line = (f"💎 Value book: {vs['names']} name(s), "
+                f"{vs['tranches_filled']} tranche(s) filled"
+                + (f", {vs['tranches_pending']} pending"
+                   if vs.get("tranches_pending") else ""))
+        if vs.get("avg_return_pct") is not None:
+            line += f", average {vs['avg_return_pct']:+.1f}% since fill"
+            if vs.get("avg_nifty_pct") is not None:
+                line += f" vs NIFTY {vs['avg_nifty_pct']:+.1f}%"
+        msg.append(line + " <i>(judged against the index, not a hit "
+                   "rate)</i>")
     if sc.get("worst_call"):
         w = sc["worst_call"]
         msg.append(
@@ -1815,6 +1980,15 @@ def weekly() -> None:
         if wa.get("opportunity_theme"):
             msg.append(f"🔍 <b>For new opportunities:</b> "
                        f"{esc(wa['opportunity_theme'])}")
+        world = fmt_world_block(wa)
+        if world:
+            msg.append("")
+            msg += world
+        try:
+            with open(os.path.join(OUT, "news.json")) as f:
+                msg += fmt_events_ahead(json.load(f))
+        except Exception:  # noqa: BLE001
+            pass
         msg.append("\n🔭 <b>Week ahead</b>")
         for e in wa.get("calendar", [])[:8]:
             flag = "💼 " if e.get("holding") else ""
@@ -1839,6 +2013,11 @@ def weekly() -> None:
 
 def error(text: str) -> None:
     send(f"⚠️ <b>Market Sentinel error:</b> {esc(text[:1000])}")
+
+
+def alert(text: str) -> None:
+    """A complete message from Python (the self-update rollback alert)."""
+    send(esc(text[:1500]))
 
 
 def test() -> None:
@@ -1889,5 +2068,7 @@ if __name__ == "__main__":
         test()
     elif mode == "resend":
         resend()
+    elif mode == "alert":
+        alert(sys.argv[2] if len(sys.argv) > 2 else "")
     else:
         error(sys.argv[2] if len(sys.argv) > 2 else "unknown error")

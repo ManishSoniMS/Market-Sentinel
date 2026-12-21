@@ -1,0 +1,33 @@
+# ============================================================
+# config.local.yaml — YOUR personal values. Copy this file:
+#
+#     cp config.local.example.yaml config.local.yaml
+#
+# then edit config.local.yaml. It is gitignored: it never leaves this device
+# and a code pull can never conflict with it. Every key here is deep-merged
+# over config.yaml (a mapping merges key by key; a number, string or list
+# replaces the tracked value). Delete any line you do not want to override.
+#
+# Placeholders only below. This example file is tracked: never put a real
+# figure in it.
+# ============================================================
+capital:
+  investable_inr: 0             # total money you will invest, excluding
+                                #   emergency savings (0 = not set)
+  reserve_pct: 0                # share of capital never suggested for use
+
+costs:
+  tax:
+    nonequity_etf_short_pct: 31.2   # your slab incl. cess: 20.8 or 31.2
+    intraday_slab_pct: 31.2         # your slab incl. cess: 20.8 or 31.2
+
+intl:
+  broker:
+    name: "YOUR-LRS-BROKER"
+    fractional_shares: true
+    min_investment_inr: 100
+    fx_markup_pct: 1.0              # from your broker's fee schedule
+    wire_fee_inr: 0
+    brokerage_pct: 0.25
+    brokerage_cap_usd: 35
+    withdrawal_fee_usd: 0

@@ -8,6 +8,8 @@
 - [What a failed run does](#what-a-failed-run-does)
 - [The self-test suite](#the-self-test-suite)
 - [State sync](#state-sync)
+- [Self-update](#self-update)
+- [Personal values: config.local.yaml](#personal-values-configlocalyaml)
 - [The Telegram listener and its lock](#the-telegram-listener-and-its-lock)
 - [Running on a laptop as a reader device](#running-on-a-laptop-as-a-reader-device)
 - [Resource use](#resource-use)
@@ -28,7 +30,9 @@ cd ~/market-sentinel && bash scripts/doctor.sh
 It covers: environment and OS, Python packages, network and certificates,
 secrets present, **live Telegram delivery**, Claude CLI and auth, absence of
 `ANTHROPIC_API_KEY`, universe files, news feeds, the self-test suite, the
-portfolio ledger, git and device role, and the scheduler.
+portfolio ledger, git and device role, which `config.local.yaml` keys are
+active (keys only, never values), what the next self-update would do, and the
+scheduler.
 
 Two results need interpreting:
 
@@ -257,6 +261,11 @@ any device.
   overrides, deliberately.
 - **Offline:** a failed push leaves data safe locally and retries next run.
 
+- **Known-bad code:** if the self-update just rolled the phone back from
+  `origin/main` (`data/.bad_commit`), `sync.sh push` commits the state
+  locally but does not rebase onto that broken head or push. The commit goes
+  up with the first run after a fixed push arrives.
+
 ### Manual commands
 
 ```bash
@@ -265,6 +274,96 @@ bash scripts/sync.sh pull        # fetch and rebuild the databases
 python3 scripts/state.py status  # what is dumped, when, how many rows
 python3 scripts/state.py telegram  # send the encrypted dumps to yourself
 ```
+
+---
+
+## Self-update
+
+You write code on the Mac and push to GitHub; the phone pulls it as the
+**first** step of every run (`run_daily.sh`, `run_us.sh`, `run_weekly.sh`),
+before the self-test and the calendar gate. A bad push must never cost the
+morning report, so this is a guarded pull, not `git pull`
+(`scripts/self_update.py`, wrapped by `scripts/self_update.sh`):
+
+1. **Lock.** The run writes its PID to `data/.run.lock` and holds it until
+   it exits. If another live run holds it, the update waits up to
+   `self_update.lock_wait_s` (10 minutes), then is skipped (the run still
+   goes ahead). A lock whose PID is dead is removed.
+2. **Writer only.** `data/device_role` must say `writer`. A `reader` (the
+   Mac) never pulls this way. No role file: no update, and a 🔧 SYSTEM HEALTH
+   line asks you to set it.
+3. **Clean tree.** If tracked files outside `state/` and `out/` have
+   uncommitted changes (code edited on the phone), the update is skipped and
+   the files are named. Nothing is stashed or discarded.
+4. **Fetch** `origin`, `self_update.fetch_timeout_s` (60 s), never
+   prompting for a password. Offline: today runs the current code; one log
+   line, not an error.
+5. **Branch.** Only `self_update.branch` (`main`). A phone on another branch
+   is left alone; it never switches branches.
+6. **Fast-forward** when the phone has no commits of its own.
+7. **Rebase** when it has: only if **every** local-only commit touches
+   nothing but `state/` (the phone writes `state/`, the Mac writes code).
+   Any other local commit: the current code is kept and SYSTEM HEALTH names
+   the commits. A failed rebase is aborted. Never a merge conflict waiting
+   for someone.
+8. **Dependencies.** `requirements.txt` changed in the pulled range: `pip
+   install -r requirements.txt` in the venv; failure rolls back.
+9. **Verify.** The critical self-tests run on the new code. Pass: the commit
+   is written to `data/.last_good_commit` (the only place it is written).
+10. **Roll back.** Fail: `git reset` to the last good code (`--keep` first,
+    `--hard` only if that refuses; `data/` and `out/` are untracked anyway),
+    re-test it, and send `⚠️ New code failed its self-tests — running the
+    previous version <sha>. Failing tests: …`. The failed remote head goes
+    into `data/.bad_commit`, and while `origin/main` still points at it the
+    next runs stay on the old code without re-testing or re-alerting. The
+    next push clears it.
+11. **Report.** One `[self-update]` line in the run log, and when the code
+    changed `🔄 Updated to <sha> "<subject>"` in the Telegram report.
+
+When the code changed (updated or rolled back), the run script restarts
+itself with `exec`, so the new run script is used as well as the new Python.
+The PID, and with it the lock, stays the same.
+
+```bash
+bash scripts/self_update.sh --dry-run   # what would the next run do?
+cat out/self_update.json                # what today's run decided
+cat data/.last_good_commit data/.bad_commit 2>/dev/null
+```
+
+**It stopped on local commits that touch code.** Someone committed code on
+the phone. Move the change to the Mac and push it, then on the phone:
+`git fetch origin && git reset --hard origin/main` (this discards the phone's
+local commits, so be sure they are on the Mac first).
+
+**It rolled back.** Read the failing test names in the alert, fix on the
+Mac, push. Nothing to do on the phone.
+
+**Why a rollback may lose an uncommitted `state/` dump:** `state/` files are
+dumps that `sync.sh` regenerates from `data/*.db` at the end of every run, so
+nothing is lost; the ledgers in `data/` are untracked and never touched.
+
+---
+
+## Personal values: config.local.yaml
+
+`config.yaml` is tracked and pulled onto the phone before every run, so it
+must not hold anything personal: set on the phone, the next pull conflicts;
+set on the Mac, it is published to GitHub. Your values go in the gitignored
+`config.local.yaml`, which every script reads through
+`scripts/config_loader.py` and deep-merges over `config.yaml`:
+
+```bash
+cp config.local.example.yaml config.local.yaml   # then edit
+python3 scripts/config_loader.py local-keys       # which keys it overrides
+```
+
+Keys that belong there: `capital.investable_inr`, `capital.reserve_pct`,
+`costs.tax.nonequity_etf_short_pct`, `costs.tax.intraday_slab_pct`, and
+`intl.broker.*`. A mapping merges key by key; a number, string or list
+replaces the tracked value. A local file that cannot be parsed stops the
+run loudly rather than silently running on the tracked defaults. The
+self-test ignores it (`MS_IGNORE_LOCAL_CONFIG=1`), so the Mac and the phone
+always agree about whether the code is correct.
 
 ---
 
@@ -339,10 +438,25 @@ turns, tokens, cost, and the three output measures: candidates researched,
 ideas published, holdings covered).
 
 ```bash
-python3 scripts/usage.py show      # last 10 runs and averages
+python3 scripts/usage.py show      # last 10 runs, averages, 5 slowest stages per run kind
 python3 scripts/usage.py turns us  # the --max-turns the next US run will use
 bash scripts/ab_check.sh           # old commit vs working tree, same day
+python3 tests/run_tests.py --profile   # the slowest self-tests
 ```
+
+- **One price store for every stage.** Every daily price read (tracker,
+  portfolio, risk, earnings, intl, compliance, plan, scorecard, attribution,
+  market context) goes through `prices.frames()` / `prices.last_close()`,
+  batched, and a name refreshed within `price_cache.fresh_minutes` is served
+  from `data/prices.db` with no request. Only the lifecycle dossier (10-year
+  history plus fundamentals, its own cache) and `/dvd` dividends download
+  directly; a self-test enforces that list.
+- **Closed calls are measured once.** A call's day-one move, worst drawdown
+  and best run-up are stored on the call (`day1_pct`, `mae_pct`, `mfe_pct`)
+  when it closes, over trigger day to close day. The weekly attribution
+  downloads only open calls, so it no longer slows down as history grows.
+- **Lifecycle dossiers** are fetched `lifecycle.workers` at a time (4) with
+  a polite pause; a 429 or block drops to one worker after a pause.
 
 - **Network bytes** are recorded on Linux and Android from `/proc/net/dev`
   around each stage; on a laptop the field is empty, and requests and rows
@@ -368,8 +482,10 @@ bash scripts/ab_check.sh           # old commit vs working tree, same day
   `lite_mode: false`. `out/lite_run.json` exists only on a quiet day.
 - **A/B check.** `ab_check.sh` runs the previous commit's screener (in a
   temporary git worktree) and the working tree's, both with `--force`, then
-  compares shortlist membership, metrics (tolerance 0.1%) and regimes. It
-  downloads prices three times, so run it on Wi-Fi. The analyst's output is
+  compares shortlist membership, metrics (tolerance 0.1%) and regimes, then
+  the earnings scan's reporters, lifecycle values on a cold cache (durability,
+  flags, PE within 1%) and the value screen's candidates. It downloads prices
+  several times, so run it on Wi-Fi. The analyst's output is
   compared by hand for the same day, then tracked for a week through the three
   output measures in the weekly ⚙️ line.
 
@@ -382,11 +498,13 @@ universes, prunes logs and rewrites the lessons file.
 
 **Each January**, two things:
 
-1. **Verify `data/nse_holidays.csv`** against the official NSE circular.
-   Indian holidays follow no derivable rule, so this file genuinely needs
-   maintaining. The self-test warns (advisory) if the list looks too short.
-2. **Re-check the tax rates** in `config.yaml` after the Budget, particularly
-   your slab rates and commodity-fund treatment, which has changed recently.
+1. **Verify `calendar/nse_holidays.csv`** against the official NSE circular,
+   then commit and push it from the Mac (the phone pulls it). Indian holidays
+   follow no derivable rule, so this file genuinely needs maintaining. The
+   self-test warns (advisory) if the list looks too short.
+2. **Re-check the tax rates** in `config.yaml` after the Budget, and your
+   slab rates in `config.local.yaml`, particularly commodity-fund treatment,
+   which has changed recently.
 
 US holidays need nothing — they are computed from rules. See
 [US market run](run-us.md#the-nyse-calendar-computes-itself).

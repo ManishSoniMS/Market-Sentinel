@@ -17,6 +17,7 @@ a database builds a throwaway one in a temp directory.
   python3 tests/run_tests.py            # everything
   python3 tests/run_tests.py plan       # only tests whose name matches
   python3 tests/run_tests.py -v         # show every passing test
+  python3 tests/run_tests.py --profile  # also print the slowest tests
 """
 from __future__ import annotations
 
@@ -27,6 +28,10 @@ import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
+# Critical tests see the TRACKED config only. A device's config.local.yaml
+# (its tax slab, its capital) must never change what the suite asserts, or
+# the phone and the Mac would disagree about whether the code is correct.
+os.environ["MS_IGNORE_LOCAL_CONFIG"] = "1"
 
 TESTS: list[tuple[str, callable]] = []
 ADVISORY: set[str] = set()
@@ -1197,7 +1202,11 @@ def critical_tests_depend_only_on_code():
     survive the third time.
     """
     import inspect
-    SUBPROCESS_FIXTURE_TESTS = {"docs_gate_exits_clean_when_headless"}
+    # these shell out only against temp-dir fixtures (a throwaway git
+    # origin/clone, a reaped `true` process), never this repo or the network
+    SUBPROCESS_FIXTURE_TESTS = {
+        "docs_gate_exits_clean_when_headless",
+        "run_lock_blocks_concurrent_update_and_clears_stale_locks"}
     FORBIDDEN = (
         ('join(ROOT, "data"', "reads a data file"),
         ("load_holidays(", "reads a holiday CSV"),
@@ -1380,7 +1389,8 @@ def holiday_csv_overrides_look_sane_if_present():
     """The CSVs are now an optional ADDITION for unscheduled closures only.
     Advisory, because the computed calendar is what the run depends on."""
     mc = load("market_calendar")
-    nse = mc.load_holidays("nse_holidays.csv")
+    # the TRACKED list alone: a fresh clone has no data/ copy
+    nse = mc.load_holidays("nse_holidays.csv", dirs=("calendar",))
     true(len(nse) >= 10,
          f"NSE holidays cannot be computed from rules and must be "
          f"maintained — found only {len(nse)}. Verify against the NSE "
@@ -3379,7 +3389,9 @@ def config_capital_keys_are_sane():
          and 0 <= cfg["max_near_misses"] <= 10)
     true(0 < cfg["costs"]["liquid_fund_rate_pct"] < 15,
          "liquid_fund_rate_pct outside (0, 15)")
-    eq(cfg["ruleset_version"], "v2.7", "ticket sizing changed selection")
+    # at least v2.7 (ticket sizing changed selection); later bumps are fine
+    true(tuple(int(x) for x in cfg["ruleset_version"].lstrip("v").split("."))
+         >= (2, 7), "ticket sizing changed selection: ruleset must be >= v2.7")
     eq(cap["investable_inr"], 0,
        "the owner sets investable_inr; the repo ships it unset")
 
@@ -3631,6 +3643,7 @@ def _vdoss(**kw):
                   "profit_jump_warning": False},
          "present": {"roe_pct": 18.0, "debt_to_equity": 0.3, "pe": 15.0,
                      "eps_ttm": 10.0, "pe_own_median_5y": 20.0,
+                     "pe_method": "clean-v1", "eps_normalised": 8.0,
                      "vs_own_history": "cheap vs own history",
                      "pct_from_52w_high": -20.0, "peg": 1.0,
                      "sector_pe_median": 25.0}}
@@ -3662,6 +3675,8 @@ def value_screen_applies_every_threshold():
                            present__peg=1.5),
         "no_eps": _vdoss(present__eps_ttm=None),
         "upside": _vdoss(present__pe_own_median_5y=10.0),
+        "own_pe_implausible": _vdoss(present__pe_own_median_5y=250.0),
+        "pe_history_stale": _vdoss(present__pe_method=None),
     }
     for rule, d in cases.items():
         r = V.screen_one(d, 25.0 if rule != "upside" else 10.0)
@@ -5052,7 +5067,1601 @@ def lifecycle_cache_ttl_follows_the_kind_of_name():
     eq(lc.cache_ttl_hours("CAND.NS", musts, 7), 168, "candidates: 7 days")
     eq(lc.cache_ttl_hours("CAND.NS", musts, 3), 72, "configurable")
 
+
+
+# =====================================================================
+#  Task 12 — self-update, run lock, local config
+#  The git tests build a bare "origin", a "mac" clone and a "phone" clone in
+#  a temp folder. They never touch this repo, its remote or the network.
+# =====================================================================
+def _su_git(cwd: str, *args) -> str:
+    import subprocess
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                       text=True, env={**os.environ, "LC_ALL": "C",
+                                       "GIT_TERMINAL_PROMPT": "0"})
+    if r.returncode != 0:
+        raise AssertionError(f"fixture git {args}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def _su_write(root: str, rel: str, text: str) -> None:
+    p = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as f:
+        f.write(text)
+
+
+def _su_read(root: str, rel: str) -> str:
+    with open(os.path.join(root, rel)) as f:
+        return f.read()
+
+
+def _su_identity(repo: str) -> None:
+    for k, v in (("user.name", "fixture"), ("user.email", "fixture@example.invalid"),
+                 ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")):
+        _su_git(repo, "config", k, v)
+
+
+_SU_TEMPLATE: list = []
+
+
+def _su_fixture(role: str = "writer") -> tuple:
+    """(origin, mac, phone): one good commit pushed, phone cloned from it.
+
+    Built once per suite run and then COPIED per test, with the remote
+    paths rewritten in each .git/config: every git process costs time on the
+    phone, and this suite runs at the start of every run."""
+    import shutil
+    import tempfile
+    if not _SU_TEMPLATE:
+        _SU_TEMPLATE.append(_su_build_template())
+    tpl = _SU_TEMPLATE[0]
+    base = tempfile.mkdtemp(prefix="selfupdate_")
+    for n in ("mac", "phone"):
+        shutil.copytree(os.path.join(tpl, n), os.path.join(base, n),
+                        symlinks=True)
+    for n in ("phone",):
+        cfg = os.path.join(base, n, ".git", "config")
+        with open(cfg) as f:
+            txt = f.read()
+        with open(cfg, "w") as f:
+            f.write(txt.replace(tpl, base))
+    mac, phone = (os.path.join(base, n) for n in ("mac", "phone"))
+    if role:
+        _su_write(phone, "data/device_role", role + "\n")
+    return mac, mac, phone
+
+
+def _su_build_template() -> str:
+    """The phone's origin IS the mac repo: a fetch from a plain repository
+    is real git, and it saves a push (several processes) per commit."""
+    import tempfile
+    base = tempfile.mkdtemp(prefix="selfupdate_tpl_")
+    mac, phone = (os.path.join(base, n) for n in ("mac", "phone"))
+    _su_git(base, "init", "-q", mac)
+    _su_git(mac, "checkout", "-q", "-b", "main")
+    _su_identity(mac)
+    _su_write(mac, "code.py", "v1\n")
+    _su_write(mac, "VERDICT", "good\n")
+    _su_write(mac, "requirements.txt", "pyyaml\n")
+    _su_write(mac, "state/calls.sql", "row1\n")
+    _su_write(mac, ".gitignore", "/data\n/out\n")
+    _su_git(mac, "add", "-A")
+    _su_git(mac, "commit", "-q", "-m", "first")
+    _su_git(base, "clone", "-q", mac, phone)
+    _su_identity(phone)
+    return base
+
+
+def _su_push(mac: str, rel: str, text: str, msg: str) -> str:
+    """A commit on the mac = a push: the phone fetches from it directly.
+    Only files the template tracks are changed, so `commit -a` is enough."""
+    _su_write(mac, rel, text)
+    _su_git(mac, "commit", "-qam", msg)
+    return _su_git(mac, "rev-parse", "HEAD")
+
+
+class _SuTests:
+    """Fake critical self-test: passes while VERDICT says good."""
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, root):
+        self.calls += 1
+        good = _su_read(root, "VERDICT").strip() == "good"
+        return good, "" if good else "  FAIL fake_money_test\n"
+
+
+def _su_run(phone: str, tests=None, pid=None, **cfg) -> tuple:
+    su = load("self_update")
+    alerts = []
+    tests = tests or _SuTests()
+    c = {"enabled": True, "branch": "main", "fetch_timeout_s": 30,
+         "lock_wait_s": 0}
+    c.update(cfg)
+    r = su.run(root=phone, pid=pid or os.getpid(), cfg=c, test_runner=tests,
+               pip_runner=lambda root: (True, ""), notify=alerts.append,
+               lock_poll_s=0.01)
+    return r, alerts, tests
+
+
+@test
+def self_update_fast_forwards_clean_tree():
+    _, mac, phone = _su_fixture()
+    new = _su_push(mac, "code.py", "v2\n", "better code")
+    r, alerts, tests = _su_run(phone)
+    eq(r["action"], "updated", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), new, "fast-forwarded to origin")
+    eq(_su_read(phone, "data/.last_good_commit").strip(), new,
+       "verified code is recorded as last good")
+    true(r["line"].startswith("\U0001F504 Updated to " + new[:7]), r["line"])
+    true('"better code"' in r["line"], "the report line names the commit")
+    true(r["code_changed"], "the run script must restart on new code")
+    eq(tests.calls, 1, "critical tests ran once on the new code")
+    eq(alerts, [], "a good update sends no alert")
+    r2, _, t2 = _su_run(phone)
+    eq(r2["action"], "up_to_date")
+    eq(t2.calls, 0, "nothing pulled, nothing to test")
+
+
+@test
+def self_update_rebases_state_only_local_commits():
+    _, mac, phone = _su_fixture()
+    _su_write(phone, "state/calls.sql", "row1\nrow2-from-phone\n")
+    _su_git(phone, "add", "-A")
+    _su_git(phone, "commit", "-q", "-m", "state: phone")
+    mac_new = _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "updated", r["line"])
+    head = _su_git(phone, "rev-parse", "HEAD")
+    eq(_su_git(phone, "merge-base", "--is-ancestor", mac_new, head), "",
+       "mac commit is under the phone's HEAD")
+    eq(_su_read(phone, "code.py"), "v2\n", "new code is live")
+    eq(_su_read(phone, "state/calls.sql"), "row1\nrow2-from-phone\n",
+       "the phone's state commit survived the rebase")
+    eq(_su_git(phone, "log", "-1", "--format=%s"), "state: phone",
+       "the state commit sits on top, ready for sync.sh to push")
+    true(r["line"].endswith(f'{mac_new[:7]} "code from mac"'),
+         f"the report names the PULLED code, not the state commit: {r['line']}")
+    eq(_su_read(phone, "data/.last_good_commit").strip(), head,
+       "last good is the commit actually checked out")
+
+
+@test
+def self_update_refuses_when_local_commits_touch_code():
+    _, mac, phone = _su_fixture()
+    _su_write(phone, "code.py", "hotfix typed on the phone\n")
+    _su_git(phone, "add", "-A")
+    _su_git(phone, "commit", "-q", "-m", "phone hotfix")
+    local = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, tests = _su_run(phone)
+    eq(r["action"], "diverged_code", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), local, "current code kept")
+    true(any(local[:7] in h and "phone hotfix" in h for h in r["health"]),
+         f"the health line must name the commit: {r['health']}")
+    eq(tests.calls, 0)
+    gd = os.path.join(phone, ".git")
+    true(not os.path.exists(os.path.join(gd, "rebase-merge")),
+         "never left mid-rebase")
+
+
+@test
+def self_update_skips_on_dirty_code_files_and_never_stashes():
+    _, mac, phone = _su_fixture()
+    _su_write(phone, "code.py", "edited on the phone, not committed\n")
+    before = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "dirty", r["line"])
+    true("code.py" in r["line"] and any("code.py" in h for h in r["health"]),
+         "the dirty file is named")
+    eq(_su_read(phone, "code.py"), "edited on the phone, not committed\n",
+       "the edit is untouched")
+    eq(_su_git(phone, "stash", "list"), "", "nothing was stashed")
+    eq(_su_git(phone, "rev-parse", "HEAD"), before)
+    # a dirty state/ dump is runtime, not code: it must not block the update
+    _su_git(phone, "checkout", "--", "code.py")
+    _su_write(phone, "state/calls.sql", "row1\nuncommitted dump\n")
+    r2, _, _ = _su_run(phone)
+    eq(r2["action"], "updated", r2["line"])
+    eq(_su_read(phone, "state/calls.sql"), "row1\nuncommitted dump\n",
+       "the uncommitted state dump is carried across the update")
+    eq(_su_git(phone, "stash", "list"), "", "autostash leaves no stash")
+
+
+@test
+def self_update_rolls_back_when_new_code_fails_tests():
+    _, mac, phone = _su_fixture()
+    # no last-good record yet: the pre-update HEAD is the fallback
+    first = _su_git(phone, "rev-parse", "HEAD")
+    bad = _su_push(mac, "VERDICT", "bad\n", "broken push")
+    r, alerts, tests = _su_run(phone)
+    eq(r["action"], "rolled_back", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), first, "back on the old code")
+    eq(_su_read(phone, "VERDICT").strip(), "good")
+    eq(_su_read(phone, "data/.bad_commit").strip(), bad)
+    true(not os.path.exists(os.path.join(phone, "data/.last_good_commit")),
+         "last-good is only ever written after tests PASS")
+    eq(len(alerts), 1, "one Telegram alert")
+    true(alerts[0].startswith("⚠️ New code failed its self-tests — running "
+                              "the previous version " + first[:7]), alerts[0])
+    true("fake_money_test" in alerts[0], "the failing test is named")
+    eq(tests.calls, 2, "new code tested, then the old code re-tested")
+    true(not r["code_changed"], "back on the code the run started with")
+    # with a recorded last-good commit, that is the target
+    good = _su_push(mac, "VERDICT", "good\n", "fixed")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "updated")
+    eq(_su_read(phone, "data/.last_good_commit").strip(), good)
+    true(not os.path.exists(os.path.join(phone, "data/.bad_commit")),
+         "a passing update clears the bad marker")
+    _su_push(mac, "VERDICT", "bad\n", "broken again")
+    r, alerts, _ = _su_run(phone)
+    eq(r["action"], "rolled_back")
+    eq(_su_git(phone, "rev-parse", "HEAD"), good, "reset to last good")
+
+
+@test
+def self_update_does_not_retry_a_known_bad_head():
+    _, mac, phone = _su_fixture()
+    first = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "VERDICT", "bad\n", "broken push")
+    _su_run(phone)
+    r, alerts, tests = _su_run(phone)
+    eq(r["action"], "known_bad", r["line"])
+    eq(tests.calls, 0, "the known-bad head is not re-tested every run")
+    eq(alerts, [], "and not re-alerted")
+    eq(_su_git(phone, "rev-parse", "HEAD"), first)
+    true(r["health"], "the report still says the phone runs old code")
+    fix = _su_push(mac, "VERDICT", "good\n", "the fix")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "updated", "a NEW remote head is tried")
+    eq(_su_git(phone, "rev-parse", "HEAD"), fix)
+
+
+@test
+def self_update_skips_on_reader_device_and_when_offline():
+    _, mac, phone = _su_fixture(role="reader")
+    before = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "reader")
+    eq(_su_git(phone, "rev-parse", "HEAD"), before, "a reader never pulls")
+    eq(r["health"], [], "a reader is not a problem")
+    os.remove(os.path.join(phone, "data", "device_role"))
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "no_role")
+    true(any("echo writer > data/device_role" in h for h in r["health"]),
+         "a missing role asks the owner to set it")
+    _su_write(phone, "data/device_role", "writer\n")
+    _su_git(phone, "remote", "set-url", "origin",
+            os.path.join(phone, "no-such-remote.git"))
+    r, _, tests = _su_run(phone)
+    eq(r["action"], "offline", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), before, "offline runs current code")
+    eq(r["health"], [], "offline is not an error")
+    eq(tests.calls, 0)
+    # on another branch: never switched, never pulled
+    _su_git(phone, "checkout", "-q", "-b", "experiment")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "wrong_branch")
+    eq(_su_git(phone, "rev-parse", "--abbrev-ref", "HEAD"), "experiment")
+
+
+@test
+def run_lock_blocks_concurrent_update_and_clears_stale_locks():
+    import subprocess
+    su = load("self_update")
+    _, mac, phone = _su_fixture()
+    lock = os.path.join(phone, "data", ".run.lock")
+    other = os.getppid()                   # a live process that is not us
+    _su_write(phone, "data/.run.lock", f"{other}\n")
+    ok, msg = su.acquire_lock(lock, os.getpid(), 0, poll_s=0.01)
+    true(not ok and str(other) in msg, msg)
+    before = _su_git(phone, "rev-parse", "HEAD")
+    _su_push(mac, "code.py", "v2\n", "code from mac")
+    r, _, _ = _su_run(phone)
+    eq(r["action"], "lock_busy", r["line"])
+    eq(_su_git(phone, "rev-parse", "HEAD"), before, "no pull under a live lock")
+    eq(su.lock_holder(lock), other, "the other run's lock is left alone")
+    true(not su.release_lock(lock, os.getpid()), "only the holder releases")
+    p = subprocess.Popen(["true"])         # a PID that has certainly exited
+    p.wait()
+    _su_write(phone, "data/.run.lock", f"{p.pid}\n")
+    ok, msg = su.acquire_lock(lock, os.getpid(), 0, poll_s=0.01)
+    true(ok and "stale" in msg, msg)
+    eq(su.lock_holder(lock), os.getpid())
+    true(su.acquire_lock(lock, os.getpid(), 0)[0], "re-entrant for its owner")
+    true(su.release_lock(lock, os.getpid()))
+    true(not os.path.exists(lock))
+
+
+@test
+def run_scripts_self_update_before_selftest_and_gate():
+    for script in ("run_daily.sh", "run_us.sh", "run_weekly.sh"):
+        src = open(os.path.join(SCRIPTS, script), encoding="utf-8").read()
+        true("self_update_first" in src, f"{script} must self-update")
+        i = src.index("self_update_first")
+        for later in ("tests/run_tests.py", "market_calendar.py"):
+            if later in src:
+                true(i < src.index(later),
+                     f"{script}: self-update must come before {later}")
+    lib = open(os.path.join(SCRIPTS, "lib_update.sh"), encoding="utf-8").read()
+    true("MS_SELF_UPDATED" in lib and "exec bash" in lib,
+         "restart on new code, guarded against a loop")
+    true("data/.run.lock" in lib and "trap" in lib, "lock released on exit")
+    sync = open(os.path.join(SCRIPTS, "sync.sh"), encoding="utf-8").read()
+    true(sync.index(".bad_commit") < sync.index('git rebase "origin/'),
+         "sync.sh must not rebase onto a head that failed its self-tests")
+
+
+@test
+def config_local_overrides_merge_over_tracked_config():
+    import tempfile
+    cl = load("config_loader")
+    d = tempfile.mkdtemp(prefix="cfg_")
+    _su_write(d, "config.yaml",
+              "capital: {investable_inr: 0, reserve_pct: 0, source: auto}\n"
+              "costs: {tax: {intraday_slab_pct: 31.2, crypto_pct: 31.2}}\n"
+              "benchmarks: [a, b]\nmodel: m\n")
+    base = cl.load(d, local=True)
+    eq(base["capital"]["investable_inr"], 0, "no local file: tracked values")
+    _su_write(d, "config.local.yaml",
+              "capital: {investable_inr: 250000}\n"
+              "costs: {tax: {intraday_slab_pct: 20.8}}\n"
+              "benchmarks: [c]\n")
+    eq(cl.load(d)["capital"]["investable_inr"], 0,
+       "inside the suite the local file is ignored by default")
+    c = cl.load(d, local=True)
+    eq(c["capital"]["investable_inr"], 250000, "local value wins")
+    eq(c["capital"]["source"], "auto", "sibling keys survive the merge")
+    eq(c["costs"]["tax"]["intraday_slab_pct"], 20.8, "deep merge")
+    eq(c["costs"]["tax"]["crypto_pct"], 31.2)
+    eq(c["benchmarks"], ["c"], "a list is replaced, not appended")
+    eq(c["model"], "m")
+    eq(cl.load(d, local=False)["capital"]["investable_inr"], 0,
+       "the suite can ask for tracked values only")
+    eq(sorted(cl.dotted_keys(cl.local_overrides(d))),
+       ["benchmarks", "capital.investable_inr", "costs.tax.intraday_slab_pct"],
+       "doctor lists keys, never values")
+    _su_write(d, "config.local.yaml", "capital: [unclosed\n")
+    raises(lambda: cl.load(d, local=True), "a broken local file must be loud, not "
+           "silently ignored")
+    eq(os.environ.get("MS_IGNORE_LOCAL_CONFIG"), "1",
+       "the suite must never see a device's local values")
+
+
+@test
+def every_config_reader_uses_the_shared_loader():
+    import glob
+    import re
+    allowed = {"config_loader.py",   # the loader itself
+               "docs_check.py",      # docs coverage of TRACKED keys only
+               "ab_check.sh"}        # copies the file, does not read it
+    bad = []
+    files = (glob.glob(os.path.join(SCRIPTS, "*.py"))
+             + glob.glob(os.path.join(SCRIPTS, "*.sh"))
+             + glob.glob(os.path.join(ROOT, "cron", "*.sh")))
+    py_pat = re.compile(r"""["']config\.yaml["']|safe_load\(""")
+    sh_pat = re.compile(r"(grep|awk|sed|cut|safe_load|open\().*config\.yaml"
+                        r"|config\.yaml.*\|")
+    for f in files:
+        if os.path.basename(f) in allowed:
+            continue
+        for no, ln in enumerate(open(f, encoding="utf-8"), 1):
+            code = ln.split("#", 1)[0] if f.endswith(".sh") else ln
+            pat = sh_pat if f.endswith(".sh") else py_pat
+            if pat.search(code):
+                bad.append(f"{os.path.basename(f)}:{no}: {ln.strip()[:70]}")
+    eq(bad, [], "read config through scripts/config_loader.py so "
+       "config.local.yaml applies everywhere")
+    for s in ("run_daily.sh", "run_us.sh", "run_weekly.sh"):
+        src = open(os.path.join(SCRIPTS, s), encoding="utf-8").read()
+        true("config_loader.py get model" in src, f"{s}: model via loader")
+
+
+@test
+def backup_health_line_while_role_or_passphrase_missing():
+    import tempfile
+    t = load("send_telegram")
+    d = tempfile.mkdtemp(prefix="bk_")
+    got = t.backup_health_lines(d, env={})
+    eq(len(got), 1, "no role, no passphrase: say so")
+    true("STATE_PASSPHRASE" in got[0] and "echo writer" in got[0], got[0])
+    _su_write(d, "data/device_role", "writer\n")
+    eq(len(t.backup_health_lines(d, env={})), 1, "writer without passphrase")
+    eq(t.backup_health_lines(d, env={"STATE_PASSPHRASE": "x"}), [],
+       "both set: silent")
+    _su_write(d, "data/device_role", "reader\n")
+    eq(t.backup_health_lines(d, env={}), [], "a reader backs nothing up")
+
+
+
+
+# =====================================================================
+#  Task 12 — speed: one price entry point, closed-call timing stored once,
+#  lifecycle dossiers in parallel
+# =====================================================================
+@test
+def no_direct_daily_price_downloads_outside_the_cache():
+    """Every daily price read goes through scripts/prices.py. Before this,
+    19 call sites downloaded from Yahoo directly, several once per ticker
+    inside a loop, re-fetching what the screener had stored minutes before."""
+    import glob
+    import re
+    pat = re.compile(r"yf\.download\(|yf\.Ticker\(|\.history\(\s*period"
+                     r"|import yfinance")
+    # (file, exact source fragment) that may stay: NOT daily price reads
+    allow = {
+        ("lifecycle.py", "import yfinance as yf"),          # dossier fetch:
+        ("lifecycle.py", "tk = yf.Ticker(ticker)"),         # fundamentals and
+        ("lifecycle.py", 'hist = tk.history(period="10y"'), # 10y history,
+                                                            # own 20h/7d cache
+        ("terminal.py", "import yfinance as yf"),           # /dvd dividends
+        ("terminal.py", "s = yf.Ticker(ticker).dividends"),
+    }
+    bad = []
+    for f in sorted(glob.glob(os.path.join(SCRIPTS, "*.py"))):
+        name = os.path.basename(f)
+        if name == "prices.py":                             # the store itself
+            continue
+        for no, ln in enumerate(open(f, encoding="utf-8"), 1):
+            code = ln.strip()
+            if code.startswith("#") or not pat.search(code):
+                continue
+            if any(name == a and code.startswith(b) for a, b in allow):
+                continue
+            bad.append(f"{name}:{no}: {code[:70]}")
+    eq(bad, [], "read prices through prices.frames() / prices.last_close()")
+
+
+@test
+def price_frames_serve_fresh_names_without_a_request():
+    pr = load("prices")
+    full = _px_frame("2026-01-01", 120)
+    db, calls = _px_db("fresh"), []
+    dl = _px_downloader({"ACME.NS": full, "BETA.NS": full}, calls)
+    pr.frames(["ACME.NS"], downloader=dl, path=db, today="2026-07-01",
+              fresh_s=600, now=1000.0)
+    eq(len(calls), 1, "first read fetches")
+    calls.clear()
+    got = pr.frames(["ACME.NS", "BETA.NS"], downloader=dl, path=db,
+                    today="2026-07-01", fresh_s=600, now=1300.0)
+    eq([c["tickers"] for c in calls], [["BETA.NS"]],
+       "the fresh name is served from the store; only the new one is fetched")
+    eq(sorted(got), ["ACME.NS", "BETA.NS"])
+    calls.clear()
+    pr.frames(["ACME.NS"], downloader=dl, path=db, today="2026-07-01",
+              fresh_s=600, now=1000.0 + 601)
+    eq(len(calls), 1, "past the window it asks again")
+    # a start older than the store reaches: fetched from start, not cut short
+    calls.clear()
+    old = pr.frames(["ACME.NS"], start="2025-12-01", downloader=dl, path=db,
+                    today="2026-07-01", fresh_s=600, now=2000.0)
+    true(any(c["start"] == "2025-12-01" for c in calls),
+         "a window the store cannot cover is fetched from its start")
+    eq(str(old["ACME.NS"].index[0].date()), "2026-01-01")
+    lc = pr.last_close(["ACME.NS"], downloader=dl, path=db,
+                       today="2026-07-01", fresh_s=600, now=2000.0)
+    eq(lc, {}, "a close older than max_age_days is no price (was '5d')")
+    lc = pr.last_close(["ACME.NS"], downloader=dl, path=db,
+                       today=str(full.index[-1].date()), fresh_s=600,
+                       now=2000.0)
+    close(lc["ACME.NS"], float(full["Close"].iloc[-1]), 0.001)
+
+
+def _timing_bars(days: int = 10):
+    import pandas as pd
+    idx = pd.bdate_range("2026-03-02", periods=days)
+    close_ = [100.0 + i for i in range(days)]
+    return pd.DataFrame({"Open": close_, "High": [c + 2 for c in close_],
+                         "Low": [c - 3 for c in close_], "Close": close_,
+                         "Volume": [1000] * days}, index=idx)
+
+
+@test
+def closed_call_timing_is_computed_once_and_stored():
+    import sqlite3
+    import tempfile
+    tr = load("tracker")
+    at = load("attribution")
+    tr.DB = os.path.join(tempfile.mkdtemp(prefix="timing_"), "calls.db")
+    conn = tr.db()
+    cols = [c[1] for c in conn.execute("PRAGMA table_info(calls)")]
+    for c in ("day1_pct", "mae_pct", "mfe_pct", "timing_days"):
+        true(c in cols, f"migration adds {c}")
+    conn.execute("INSERT INTO calls (id, ticker, section, action, entry_fill,"
+                 " trigger_date, close_date, stop_loss, status) VALUES "
+                 "(1,'ACME.NS','trade','BUY',101,'2026-03-02','2026-03-04',95,"
+                 "'WON'), (2,'OPEN.NS','trade','BUY',101,'2026-03-02',NULL,95,"
+                 "'TRIGGERED')")
+    conn.commit()
+    bars = _timing_bars()
+    fetched = []
+
+    def frames_fn(syms, start=None):
+        fetched.append(list(syms))
+        return {s: bars for s in syms}
+
+    def store(cid, fig):
+        c2 = tr.db()
+        tr.store_timing(c2, cid, fig)
+        c2.commit()
+        c2.close()
+
+    def calls():
+        c = sqlite3.connect(tr.DB)
+        c.row_factory = sqlite3.Row
+        return [dict(r) for r in c.execute("SELECT * FROM calls ORDER BY id")]
+
+    out = at.entry_timing(calls(), frames_fn=frames_fn, store=store,
+                          timing_fn=tr.timing_of)
+    eq(fetched, [["ACME.NS", "OPEN.NS"]], "first run: one batched read")
+    row = calls()[0]
+    # window 2026-03-02..03-04: lows 97,98,99 -> MAE vs 101 = -3.96%
+    close(row["mae_pct"], -3.96, 0.01, "closed call's MAE stored")
+    close(row["day1_pct"], -0.99, 0.01)
+    eq(row["timing_days"], 3, "window ends at the close, not today")
+    eq(calls()[1]["mae_pct"], None, "an open call is never stored")
+    eq(out["calls_measured"], 2)
+    fetched.clear()
+    out2 = at.entry_timing(calls(), frames_fn=frames_fn, store=store,
+                           timing_fn=tr.timing_of)
+    eq(fetched, [["OPEN.NS"]], "second run fetches only the OPEN call")
+    eq(out2["avg_mae_pct"], out["avg_mae_pct"], "same answer from storage")
+    # the tracker computes it at the moment it closes a call
+    t = tr.timing_of(bars, "2026-03-02", 101.0, False, "2026-03-04")
+    eq(t, {"mae_pct": -3.96, "mfe_pct": 2.97, "day1_pct": -0.99,
+           "days_tracked": 3})
+    eq(tr.timing_of(bars.iloc[:1], "2026-03-02", 101.0, False, None), None,
+       "an open call needs two bars")
+    true(tr.timing_of(bars.iloc[:1], "2026-03-02", 101.0, False,
+                      "2026-03-02") is not None,
+         "a call that closed on its trigger day is still measurable")
+
+
+@test
+def lifecycle_parallel_build_matches_sequential():
+    lc = load("lifecycle")
+    names = [f"T{i}.NS" for i in range(13)]
+
+    def fetcher(tk):
+        if tk == "T5.NS":
+            raise ValueError("no data")
+        return {"ticker": tk, "score": len(tk)}
+    seq = lc.fetch_dossiers(names, fetcher=fetcher, workers=1, pause=0,
+                            sleep=lambda s: None)
+    par = lc.fetch_dossiers(names, fetcher=fetcher, workers=4, pause=0,
+                            sleep=lambda s: None)
+    eq(par, seq, "same dossiers, same order, same failures")
+    eq(list(par[0]), [n for n in names if n != "T5.NS"], "input order kept")
+    eq(par[1], ["T5.NS: ValueError"])
+    # a 429 drops to one worker after a pause and still gets every name
+    import threading
+    lock, state, slept = threading.Lock(), {"n": 0}, []
+
+    def limited(tk):
+        with lock:
+            state["n"] += 1
+            first = state["n"] == 3
+        if first:
+            raise RuntimeError("429 Client Error: Too Many Requests")
+        return fetcher(tk)
+    got, bad = lc.fetch_dossiers(names, fetcher=limited, workers=4, pause=0,
+                                 backoff_s=7, sleep=slept.append)
+    eq(sorted(got), sorted(seq[0]), "every name still built")
+    eq(bad, ["T5.NS: ValueError"], "rate limiting is not a failure")
+    true(7 in slept, "backed off before going sequential")
+
+
+@test
+def poll_does_not_long_poll_telegram():
+    """The run-time poll waited 10 s on every run with no new messages
+    (getUpdates long-poll): ~11 s of every morning run. It must ask for what
+    is queued and return at once; live replies are the listener's job."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pf, p, conn, _ = _pf_env(tmp)
+        pf.LOCK_FILE = os.path.join(tmp, "consumer.lock")
+        net = _fail_http(pf)
+        pf.poll()
+        eq(len(net), 1, "one getUpdates call")
+        eq(net[0][1]["params"]["timeout"], 0, "a short poll, not a long one")
+
+
 # ---------------------------------------------------------------- runner
+# =====================================================================
+#  Task 13 — world news (news.py), the fetch policy (fetch.py), official
+#  exchange data (official.py) and the WORLD step. Fixtures only.
+# =====================================================================
+def _news_cfg():
+    return {
+        "news": {"cluster_similarity": 0.5, "half_life_hours": 12,
+                 "channel_weight": 0.5, "holding_weight": 1.5,
+                 "candidate_weight": 0.75},
+        "news_max_clusters": 25,
+        "news_channels": {
+            "oil": {"keywords": ["oil", "crude", "Brent", "OPEC"],
+                    "india_sectors": ["oil marketing", "paints"],
+                    "us_sectors": ["energy"]},
+            "fed_rates": {"keywords": ["Fed", "Federal Reserve", "rate cut"],
+                          "india_sectors": ["banks"],
+                          "us_sectors": ["financials"]},
+            "ai_tech": {"keywords": ["AI"], "india_sectors": ["IT services"],
+                        "us_sectors": ["technology"]},
+        },
+    }
+
+
+def _entry(title, source, ts, link="https://x/1"):
+    return {"title": title, "source": source, "ts": ts, "link": link,
+            "feed": "world"}
+
+
+@test
+def news_dedup_clusters_same_story_across_feeds():
+    n = load("news")
+    now = 1_800_000_000
+    entries = [
+        _entry("Fed holds rates steady, signals two cuts in 2027", "Reuters", now - 3600),
+        _entry("Federal Reserve holds rates steady and signals two cuts in 2027", "CNBC", now - 7200),
+        _entry("Fed holds rates steady, signals two cuts in 2027", "Mint", now - 5000),
+        _entry("Fed holds rates steady, signals two cuts in 2027", "Reuters", now - 4000),
+        _entry("Asian Paints shares slide after weak quarter", "ET", now - 3600),
+    ]
+    cl = n.cluster(entries, 0.5)
+    eq(len(cl), 2, "the three Fed headlines are one story")
+    fed = [c for c in cl if "Fed" in c["headline"]][0]
+    eq(sorted(fed["sources"]), ["CNBC", "Mint", "Reuters"],
+       "distinct outlets, a repeat from the same outlet counts once")
+    true(len(fed["links"]) <= 3, "at most 3 links per story")
+    eq(fed["newest_ts"], now - 3600, "the newest time is kept")
+    # a Google News title carries its publisher after ' - '
+    eq(n.split_publisher("Oil jumps 3% on Hormuz threat - Reuters"),
+       ("Oil jumps 3% on Hormuz threat", "Reuters"))
+
+
+@test
+def news_channel_tagging_maps_keywords_to_sectors():
+    n = load("news")
+    comp = n.compile_channels(_news_cfg()["news_channels"])
+    ch, ind, us = n.tag_channels("Brent crude jumps as OPEC cuts output",
+                                 comp)
+    eq(ch, ["oil"])
+    eq(ind, ["oil marketing", "paints"])
+    eq(us, ["energy"])
+    # capitalised keywords match that case only, whole words only
+    eq(n.tag_channels("Fans are fed up with the boil-in-bag trend", comp)[0],
+       [], "'fed up' is not the Fed; 'boil' is not oil")
+    eq(n.tag_channels("Said the chairman, without naming AI", comp)[0],
+       ["ai_tech"])
+    eq(n.tag_channels("The rain fell", comp)[0], [], "'ai' inside a word")
+    ch, ind, _ = n.tag_channels("Fed rate cut lifts oil", comp)
+    eq(sorted(ch), ["fed_rates", "oil"], "a story can touch two channels")
+    eq(len(ind), len(set(ind)), "sectors are not repeated")
+
+
+@test
+def news_tags_holdings_and_candidates():
+    n = load("news")
+    now = 1_800_000_000
+    watch = {"ASIANPAINT.NS": {"name": "Asian Paints Ltd",
+                               "roles": ["holding"]},
+             "INFY.NS": {"name": "Infosys Limited", "roles": ["shortlist"]},
+             "ON": {"name": "ON Semiconductor", "roles": ["value"]},
+             "IOC.NS": {"name": "Indian Oil Corporation",
+                        "roles": ["open_call"]}}
+    entries = [
+        _entry("Asian Paints cuts prices as crude falls", "ET", now - 600),
+        _entry("Infosys wins $1bn AI deal", "Mint", now - 600),
+        _entry("Markets turn ON the charm in a rally", "CNBC", now - 600),
+        _entry("Indian Oil raises refining margin guidance", "BS", now - 600),
+    ]
+    top, _ = n.build_clusters(entries, _news_cfg(), watch, now)
+    by = {c["headline"][:6]: c for c in top}
+    eq(by["Asian "]["holdings"], ["ASIANPAINT.NS"], "name match, holding")
+    eq(by["Infosy"]["candidates"], ["INFY.NS"], "shortlist is a candidate")
+    eq(by["Indian"]["holdings"], ["IOC.NS"],
+       "generic first word: 'Indian Oil' is the key, an open call counts "
+       "as held")
+    eq(by["Market"]["holdings"] + by["Market"]["candidates"], [],
+       "a 2-letter ticker never matches an English word")
+    eq(n.name_key("Indian Oil Corporation Ltd"), "Indian Oil")
+    eq(n.name_key("Infosys Limited"), "Infosys")
+    # live-run false positives: "Bank of" matched every Bank of Japan story,
+    # "Shipping" in any case matched a Greek shipping firm
+    eq(n.name_key("Bank of Maharashtra"), "Bank of Maharashtra")
+    eq(n.name_key("Shipping Corporation of India Ltd"), None,
+       "generic first word and nothing usable after it: ticker only")
+    eq(n.name_key("The Ramco Cements Limited"), "Ramco")
+    eq(n.name_key("Tata Gold Exchange Traded Fund"), "Tata Gold",
+       "'Tata Sons' news is not about the Tata Gold ETF")
+    w2 = {"MAHABANK.NS": {"name": "Bank of Maharashtra", "roles": ["value"]},
+          "SCI.NS": {"name": "Shipping Corporation of India Ltd",
+                     "roles": ["shortlist"]}}
+    top, _ = n.build_clusters(
+        [_entry("Bank of Japan rate rise could lift the yen", "R", now),
+         _entry("US sanctions Greek shipping firm over Iran oil", "B", now)],
+        _news_cfg(), w2, now)
+    eq([c["candidates"] for c in top], [[], []],
+       "no company tagged on a common word")
+
+
+@test
+def news_top_clusters_are_capped_and_scored():
+    n = load("news")
+    now = 1_800_000_000
+    cfg = _news_cfg()
+    cfg["news_max_clusters"] = 5
+    entries = []
+    for i in range(12):
+        entries.append(_entry(f"Story number {i} about widgets zebra{i} "
+                              f"quantum{i} falcon{i}", "S", now - 3600))
+    for src in ("A", "B", "C", "D"):
+        entries.append(_entry("OPEC agrees deep crude output cut for 2027",
+                              src, now - 3600))
+    top, heads = n.build_clusters(entries, cfg, {}, now)
+    eq(len(top), 5, "capped at news_max_clusters")
+    eq(len(heads), 13, "every story still goes to the headline list")
+    eq(top[0]["headline"], "OPEC agrees deep crude output cut for 2027",
+       "four outlets on a mapped channel outranks one-outlet stories")
+    true(all(top[i]["score"] >= top[i + 1]["score"]
+             for i in range(len(top) - 1)), "sorted by score")
+    s = cfg["news"]
+    fresh = n.score_cluster(1, 0, False, False, False, s)
+    old = n.score_cluster(1, 12, False, False, False, s)
+    close(old, fresh / 2, 0.001, "half-life: 12 hours halves the score")
+    true(n.score_cluster(1, 0, False, True, False, s)
+         > n.score_cluster(1, 0, True, False, False, s),
+         "a story about a holding outranks a mere channel story")
+    true(n.score_cluster(3, 0, False, False, False, s) > fresh,
+         "more sources, bigger story")
+
+
+@test
+def market_context_has_world_levels_and_20d_flows():
+    import json as _j
+    import tempfile
+    import pandas as pd
+    sc = load("screener")
+    idx = pd.date_range("2026-11-02", periods=8, freq="B")
+    data = {"^TNX": pd.DataFrame({"Close": [4.0, 4.0, 4.0, 4.1, 4.1, 4.2,
+                                            4.2, 4.3]}, index=idx),
+            "BZ=F": pd.DataFrame({"Close": [70, 70, 71, 72, 70, 70, 70, 77]},
+                                 index=idx)}
+    spec = [{"symbol": "^TNX", "name": "US 10Y yield", "kind": "yield"},
+            {"symbol": "BZ=F", "name": "Brent crude"},
+            {"symbol": "DX-Y.NYB", "name": "Dollar index"}]
+    rows = {r["name"]: r for r in sc.world_levels_from(data, spec)}
+    eq(sorted(rows), ["Brent crude", "US 10Y yield"],
+       "a symbol with no data is left out, not invented")
+    b = rows["Brent crude"]
+    eq((b["level"], b["chg_1d_pct"], b["chg_5d_pct"]), (77.0, 10.0, 8.45))
+    y = rows["US 10Y yield"]
+    eq((y["chg_1d_bp"], y["chg_5d_bp"]), (10.0, 30.0),
+       "a yield also moves in basis points")
+
+    o = load("official")
+
+    class FakeFetch:
+        def __init__(self, day):
+            self.day = day
+
+        def get(self, url):
+            return _j.dumps([
+                {"category": "FII/FPI", "date": self.day,
+                 "buyValue": "12,000.5", "sellValue": "10,000.5",
+                 "netValue": "2,000.00"},
+                {"category": "DII", "date": self.day, "buyValue": "9000",
+                 "sellValue": "9500", "netValue": "(500.00)"}]).encode()
+    d = tempfile.mkdtemp(prefix="flows_")
+    hist = os.path.join(d, "flows.json")
+    cfg = {"official": {"flows_history_days": 20,
+                        "sources": {"fii_dii": "https://x/fiidii"}}}
+    import datetime as _dt
+    start = _dt.date(2026, 10, 1)
+    for i in range(25):
+        day = (start + _dt.timedelta(days=i)).strftime("%d-%b-%Y")
+        fl = o.flows_block(cfg, FakeFetch(day), hist)
+    eq(fl["days"], 20, "a rolling 20-day history")
+    eq(len(fl["history"]), 20)
+    eq(fl["history"][-1]["date"], "2026-10-25")
+    eq((fl["fii_net_latest"], fl["dii_net_latest"]), (2000.0, -500.0),
+       "'(500.00)' is a net SALE")
+    eq((fl["fii_net_5d"], fl["fii_net_total"]), (10000.0, 40000.0))
+    eq((fl["fii_streak_days"], fl["dii_streak_days"]), (20, -20))
+    fl2 = o.flows_block(cfg, FakeFetch("25-Oct-2026"), hist)
+    eq(fl2["days"], 20, "the same day again replaces, never duplicates")
+
+    class Refuse:
+        def get(self, url):
+            import fetch
+            raise fetch.Refused("www.nseindia.com: not allowed")
+    load("fetch")
+    empty = o.flows_block(cfg, Refuse(), os.path.join(d, "none.json"))
+    eq(empty["available"], False)
+    true("not allowed" in empty.get("note", ""),
+         "no flows says WHY, never a silent blank")
+
+
+class _FakeSession:
+    """Answers by URL: {url: (status, body, headers)}; records calls."""
+
+    def __init__(self, routes):
+        self.routes, self.calls = routes, []
+
+    def get(self, url, headers=None, timeout=None, allow_redirects=True):
+        self.calls.append(url)
+        fetch = sys.modules["fetch"]
+        st, body, hd = self.routes.get(url, (404, b"", {}))
+        return fetch._Resp(st, body, hd)
+
+
+def _fetcher(routes, allowed=("data.example.org",), gap=0):
+    import tempfile
+    f = load("fetch")
+    cfg = {"scrape": {"user_agent": "MarketSentinel-test", "min_gap_s": gap,
+                      "allowed_domains": [{"domain": d, "why": "fixture"}
+                                          for d in allowed],
+                      "not_allowed": [{"domain": "www.nseindia.com",
+                                       "why": "terms forbid scraping"}]}}
+    sess = _FakeSession(routes)
+    t = [1000.0]
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        t[0] += s
+    fx = f.Fetcher(cfg, cache_root=tempfile.mkdtemp(prefix="fc_"),
+                   session=sess, clock=lambda: t[0], sleep=sleep,
+                   today="2026-12-10", log=lambda *a: None)
+    return f, fx, sess, slept
+
+
+@test
+def fetch_wrapper_refuses_domains_not_on_allowlist():
+    f, fx, sess, _ = _fetcher({})
+    for url in ("https://www.nseindia.com/api/fiidiiTradeReact",
+                "https://evil.example.com/x", "ftp://data.example.org/x",
+                "https://data.example.org.evil.com/x"):
+        try:
+            fx.get(url)
+            raise AssertionError(f"fetched {url}")
+        except f.Refused as e:
+            if "nseindia" in url:
+                true("terms forbid" in str(e), "the configured reason")
+    eq(sess.calls, [], "a refused URL makes no request at all, robots "
+       "included")
+    # an allowed URL that redirects off the allowlist is refused there
+    f, fx, sess, _ = _fetcher({
+        "https://data.example.org/robots.txt": (404, b"", {}),
+        "https://data.example.org/a": (302, b"",
+                                       {"Location": "https://other.com/b"})})
+    raises(lambda: fx.get("https://data.example.org/a"),
+           "redirect onto a domain that is not allowed")
+    true("https://other.com/b" not in sess.calls)
+    ok, _ = f.policy("https://data.example.org/x", fx.cfg)
+    true(ok)
+
+
+@test
+def fetch_wrapper_obeys_robots_and_stops_on_403_429():
+    robots = b"User-agent: *\nDisallow: /private/\n"
+    f, fx, sess, slept = _fetcher({
+        "https://data.example.org/robots.txt": (200, robots, {}),
+        "https://data.example.org/ok.csv": (200, b"a,b\n1,2\n", {}),
+        "https://data.example.org/ok2.csv": (200, b"x", {}),
+        "https://data.example.org/limit": (429, b"", {}),
+        "https://data.example.org/after": (200, b"x", {}),
+    }, gap=2)
+    raises(lambda: fx.get("https://data.example.org/private/x"),
+           "robots.txt disallows /private/")
+    true("https://data.example.org/private/x" not in sess.calls)
+    eq(fx.get("https://data.example.org/ok.csv"), b"a,b\n1,2\n")
+    n = len(sess.calls)
+    eq(fx.get("https://data.example.org/ok.csv"), b"a,b\n1,2\n")
+    eq(len(sess.calls), n, "cached for the day: no second request")
+    fx.get("https://data.example.org/ok2.csv")
+    true(slept and all(s <= 2.0 for s in slept) and sum(slept) > 0,
+         "polite: waits out the gap between requests to one host")
+    try:
+        fx.get("https://data.example.org/limit")
+        raise AssertionError("429 not raised")
+    except f.Stopped:
+        pass
+    n = len(sess.calls)
+    raises(lambda: fx.get("https://data.example.org/after"),
+           "after a 429 the host is left alone for the day")
+    eq(len(sess.calls), n, "no retry, no further request to that host")
+    # 403 on robots.txt itself stops the host too
+    f, fx, sess, _ = _fetcher({
+        "https://data.example.org/robots.txt": (403, b"", {})})
+    raises(lambda: fx.get("https://data.example.org/x"))
+    true(fx.is_stopped("data.example.org"))
+    # unreadable robots (5xx) fails closed
+    f, fx, sess, _ = _fetcher({
+        "https://data.example.org/robots.txt": (503, b"", {}),
+        "https://data.example.org/x": (200, b"x", {})})
+    raises(lambda: fx.get("https://data.example.org/x"),
+           "robots.txt that cannot be read means refuse")
+
+
+@test
+def fetch_wrapper_never_uses_browser_or_stealth_modes():
+    """Source check. The project uses a plain HTTP client only: no headless
+    browser, no stealth/anti-bot bypass, no challenge solving, no proxies.
+    A site that walls off scripts has said no (docs/how-it-works.md)."""
+    import glob
+    import re
+    banned = re.compile(
+        r"playwright|patchright|selenium|camoufox|undetected|StealthyFetcher"
+        r"|DynamicFetcher|PlayWrightFetcher|StealthySession|solve_cloudflare"
+        r"|cloudscraper|curl_cffi|impersonate=|2captcha|anticaptcha"
+        r"|capsolver|proxies\s*=", re.I)
+    bad = []
+    for p in glob.glob(os.path.join(SCRIPTS, "*.py")):
+        for no, ln in enumerate(open(p, encoding="utf-8"), 1):
+            code = ln.split("#", 1)[0]
+            if banned.search(code):
+                bad.append(f"{os.path.basename(p)}:{no}: {ln.strip()[:60]}")
+    eq(bad, [], "browser, stealth or block-dodging code in scripts/")
+    req = open(os.path.join(ROOT, "requirements.txt")).read().lower()
+    for pkg in ("playwright", "patchright", "selenium", "scrapling[",
+                "cloudscraper", "curl_cffi"):
+        true(pkg not in req, f"requirements.txt pulls in {pkg}")
+    src = open(os.path.join(SCRIPTS, "fetch.py"), encoding="utf-8").read()
+    true("allow_redirects=False" in src,
+         "redirects are followed by hand so each hop is policy-checked")
+
+
+@test
+def exchange_results_vs_yahoo_difference_is_flagged():
+    o = load("official")
+    xbrl = b"""<?xml version="1.0"?>
+<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+            xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin">
+ <xbrli:context id="OneD"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier></xbrli:entity>
+  <xbrli:period><xbrli:startDate>2026-07-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate></xbrli:period></xbrli:context>
+ <xbrli:context id="SixD"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier></xbrli:entity>
+  <xbrli:period><xbrli:startDate>2026-04-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate></xbrli:period></xbrli:context>
+ <xbrli:context id="Seg"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier><xbrli:segment>s</xbrli:segment></xbrli:entity>
+  <xbrli:period><xbrli:startDate>2026-07-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate></xbrli:period></xbrli:context>
+ <in-bse-fin:RevenueFromOperations contextRef="OneD">10000000000</in-bse-fin:RevenueFromOperations>
+ <in-bse-fin:RevenueFromOperations contextRef="SixD">19000000000</in-bse-fin:RevenueFromOperations>
+ <in-bse-fin:RevenueFromOperations contextRef="Seg">1</in-bse-fin:RevenueFromOperations>
+ <in-bse-fin:ProfitBeforeTax contextRef="OneD">2000000000</in-bse-fin:ProfitBeforeTax>
+ <in-bse-fin:FinanceCosts contextRef="OneD">100000000</in-bse-fin:FinanceCosts>
+ <in-bse-fin:OtherIncome contextRef="OneD">300000000</in-bse-fin:OtherIncome>
+ <in-bse-fin:ProfitLossForPeriod contextRef="OneD">1500000000</in-bse-fin:ProfitLossForPeriod>
+</xbrli:xbrl>"""
+    q = o.parse_results_xbrl(xbrl)
+    eq((q["period_end"], q["revenue"], q["pat"]),
+       ("2026-09-30", 1e10, 1.5e9), "the 3-month, unsegmented context")
+    eq(q["op_profit"], 1.8e9, "PBT + finance costs - other income")
+    same = {"revenue": 1.01e10, "op_profit": 1.8e9, "pat": 1.5e9}
+    eq(o.compare_results(q, same, 2.0), [], "1% apart is within tolerance")
+    off = {"revenue": 1.05e10, "op_profit": 1.8e9, "pat": 1.2e9}
+    fl = o.compare_results(q, off, 2.0)
+    eq(len(fl), 2, "revenue +5% and PAT -20% are both flagged")
+    true("+5.0%" in fl[0] and "filed" in fl[0], fl[0])
+    # attached to a COPY of the dossier, only when the quarters match
+    lc = load("lifecycle")
+    assets = {"ABC.NS": {"name": "ABC", "flags": ["existing"]}}
+    doc = {"results": {"ABC.NS": q}}
+    out = lc.with_official(assets, doc, {"official": {"results_diff_pct": 2}},
+                           lambda tk: {**off, "period_end": "2026-09-30"})
+    eq(len(out["ABC.NS"]["flags"]), 3)
+    eq(assets["ABC.NS"]["flags"], ["existing"],
+       "the cached dossier is not mutated (no flag pile-up)")
+    out = lc.with_official(assets, doc, {},
+                           lambda tk: {**off, "period_end": "2026-06-30"})
+    eq(out["ABC.NS"]["flags"], ["existing"], "different quarters: no flag")
+    # earnings: the analyst's reported figures vs the filing
+    e = load("earnings")
+    entry = {"unit": "INR crore", "current": {"revenue": 1100, "pat": 150}}
+    fl = e.filed_flags(entry, q, 2.0)
+    eq(len(fl), 1, "reported revenue 1,100 Cr vs filed 1,000 Cr")
+    true(fl[0].startswith("Reported revenue"), fl[0])
+    eq(e.filed_flags(entry, None), [])
+    # the exchange's close vs Yahoo's
+    mm = o.close_mismatches({"ABC": 100.0, "XYZ": 50.0},
+                            {"ABC.NS": 100.4, "XYZ.NS": 50.5, "Q.NS": 9.0})
+    eq([m["ticker"] for m in mm], ["XYZ.NS"], "0.4% passes, 1% is flagged")
+
+
+@test
+def shareholding_pledge_rise_becomes_a_flag():
+    o = load("official")
+    cfg = {"official": {"pledge_rise_pp": 1.0, "promoter_fall_pp": 1.0}}
+    qs = [{"quarter": "2026-09-30", "promoter_pct": 52.0,
+           "pledged_pct": 8.5, "fii_pct": 20.0, "mf_pct": 9.0},
+          {"quarter": "2026-06-30", "promoter_pct": 54.5,
+           "pledged_pct": 6.0, "fii_pct": 19.0, "mf_pct": 9.5}]
+    r = o.shareholding_flags(qs, cfg)
+    eq((r["pledged_qoq_pp"], r["promoter_qoq_pp"],
+        r["fii_qoq_pp"], r["mf_qoq_pp"]), (2.5, -2.5, 1.0, -0.5),
+       "bug: flags read pledged_pct_qoq_pp, a key never written (KeyError)")
+    eq(len(r["flags"]), 2, "rising pledge AND falling promoter holding")
+    true("pledge rose 2.50" in r["flags"][0], r["flags"][0])
+    calm = [{"quarter": "b", "promoter_pct": 54.0, "pledged_pct": 6.5},
+            {"quarter": "a", "promoter_pct": 54.5, "pledged_pct": 6.0}]
+    eq(o.shareholding_flags(calm, cfg)["flags"], [], "0.5 points is noise")
+    eq(o.shareholding_flags([qs[0]], cfg)["flags"], [],
+       "one quarter alone: no change, no flag")
+    lc = load("lifecycle")
+    out = lc.with_official({"ABC.NS": {}},
+                           {"shareholding": {"ABC.NS": r}}, cfg)
+    eq(len(out["ABC.NS"]["flags"]), 2, "the flags reach the dossier")
+    eq(out["ABC.NS"]["shareholding"]["promoter_pct"], 52.0)
+    # bulk/block deals in a watched name are tagged
+    csv_txt = ("Date,Symbol,Security Name,Client Name,Buy/Sell,"
+               "Quantity Traded,Trade Price / Wght. Avg. Price,Remarks\n"
+               "09-Dec-2026,ABC,ABC Ltd,BIG FUND,BUY,1000000,250.00,-\n"
+               "09-Dec-2026,ZZZ,ZZZ Ltd,X,SELL,10,1.00,-\n")
+    rows = o.parse_deals_csv(csv_txt, "bulk")
+    tagged = o.tag_deals(rows, {"ABC.NS": {"roles": ["holding"]}})
+    eq([(t["ticker"], t["value_cr"], t["roles"]) for t in tagged],
+       [("ABC.NS", 25.0, ["holding"])])
+
+
+@test
+def global_events_calendar_parses_and_feeds_week_ahead():
+    import datetime as _dt
+    import json as _j
+    import tempfile
+    n = load("news")
+    d = tempfile.mkdtemp(prefix="ev_")
+    p = os.path.join(d, "ev.yaml")
+    with open(p, "w") as f:
+        f.write("covers_through: 2026-12-31\nevents:\n"
+                "  - {date: 2026-12-16, event: FOMC rate decision, "
+                "region: US, channel: fed_rates}\n"
+                "  - {date: 2026-12-11, event: ECB rate decision, "
+                "region: EU, channel: global_central_banks}\n"
+                "  - {date: 2027-02-05, event: RBI MPC, region: IN}\n"
+                "  - {date: not-a-date, event: broken}\n")
+    cal = n.load_events(p)
+    eq([e["date"] for e in cal["events"]],
+       ["2026-12-11", "2026-12-16", "2027-02-05"],
+       "sorted, a bad date is skipped not fatal")
+    ea = n.events_ahead(cal, _dt.date(2026, 12, 10), 10)
+    eq([e["event"] for e in ea["events"]],
+       ["ECB rate decision", "FOMC rate decision"])
+    eq(ea["stale"], False)
+    true(n.events_ahead(cal, _dt.date(2026, 12, 28), 10)["stale"],
+         "past covers_through: the file needs its yearly update")
+    eq(n.load_events(os.path.join(d, "missing.yaml"))["events"], [])
+    # the weekly message shows those dates itself
+    t = load("send_telegram")
+    lines = t.fmt_events_ahead({"events_ahead": ea})
+    true(any("FOMC rate decision" in ln and "Wed Dec 16" in ln
+             for ln in lines), lines)
+    stale = t.fmt_events_ahead({"events_ahead": {"events": [],
+                                                 "stale": True}})
+    true(any("yearly update" in ln for ln in stale), stale)
+    # and the brief carries them to the analyst
+    b = load("brief")
+    w = b.world_block({"world": [{"name": "Brent crude"}],
+                       "flows": {"available": True, "history": [1, 2]}},
+                      {"date": "2026-12-10", "events_ahead": ea,
+                       "clusters": [{"headline": "h", "sources": 3,
+                                     "india_sectors": ["banks"],
+                                     "us_sectors": ["financials"],
+                                     "links": [{"url": "u1"}, {"url": "u2"}]}]},
+                      "us")
+    eq(w["events_ahead"], ea)
+    eq(w["news"], [{"headline": "h", "sources": 3,
+                    "sectors": ["financials"], "link": "u1"}],
+       "the US run sees US sectors and one link")
+    eq(w["flows_history"], [1, 2])
+    true("history" not in w["flows"])
+    _j.dumps(w)
+
+
+@test
+def prompts_require_world_step_and_no_unsourced_numbers():
+    import json as _j
+    for name in ("analyst_prompt_daily.md", "analyst_prompt_us.md",
+                 "analyst_prompt_weekly.md"):
+        src = open(os.path.join(SCRIPTS, name), encoding="utf-8").read()
+        true("WORLD" in src, f"{name}: no WORLD step")
+        true("out/news.json" in src, f"{name}: does not read news.json")
+        true('"world": [' in src, f"{name}: no world block in the output")
+        true('"world_factor"' in src, f"{name}: no world_factor")
+        true("never state a level, change" in src and
+             "market_context.json" in src,
+             f"{name}: missing the no-unsourced-numbers rule")
+        true("1-3 world developments" in src, name)
+    for name in ("analyst_prompt_daily.md", "analyst_prompt_us.md"):
+        src = open(os.path.join(SCRIPTS, name), encoding="utf-8").read()
+        i, j = src.index("# WORLD STEP"), src.index("# YOUR PROCESS")
+        true(i < j, f"{name}: the WORLD step must come before ideas")
+        true("brief.world" in src, name)
+    # the 🌍 WORLD block renders at most 3 lines, under the regime line
+    t = load("send_telegram")
+    rep = {"world": [{"event": f"e{i}", "channel": "oil",
+                      "effect": "hurts paints"} for i in range(5)]}
+    lines = t.fmt_world_block(rep)
+    eq(len(lines), 4, "a header and at most 3 lines")
+    true("\U0001F30D" in lines[0] and "WORLD" in lines[0])
+    eq(lines[1], " • e0 → oil → hurts paints")
+    eq(t.fmt_world_block({}), [], "no world key: no block, no crash")
+    eq(t.fmt_world_block({"world": "garbage"}), [])
+    _j.dumps(lines)
+
+
+@advisory
+def global_events_calendar_covers_the_next_month():
+    """The tracked calendar needs updating every January; say so before
+    the analyst is left without central-bank dates."""
+    import datetime as _dt
+    n = load("news")
+    cal = n.load_events()
+    true(cal["events"], "calendar/global_events.yaml has no events")
+    ea = n.events_ahead(cal, _dt.date.today(), 30)
+    true(not ea["stale"], "calendar/global_events.yaml covers only through "
+         f"{cal['covers_through']}: add the next months' FOMC, ECB, BoJ, RBI "
+         "and US data dates")
+
+
+
+@test
+def tatsilv_ltcg_countdown_uses_730_days_for_non_equity_etfs():
+    """Bug: portfolio.positions hard-coded 365 days for every lot, and
+    TATSILV.NS was missing from non_equity_etfs, so a silver ETF bought 332
+    days ago showed '33d to long-term' (and was taxed as equity)."""
+    import datetime as _dt
+    pf = load("portfolio")
+    pl = pf._plan()
+    today = _dt.date(2026, 12, 10)
+    lots = [{"date": (today - _dt.timedelta(days=332)).isoformat()}]
+    eq(pl.asset_class("TATSILV.NS", "INR"), "nonequity_etf",
+       "TATSILV.NS must be in costs.non_equity_etfs")
+    eq(pf.days_to_long_term(lots, "TATSILV.NS", "INR", today), 730 - 332)
+    eq(pf.days_to_long_term(lots, "TATAGOLD.NS", "INR", today), 730 - 332)
+    eq(pf.days_to_long_term(lots, "HDFCBANK.NS", "INR", today), 365 - 332,
+       "Indian listed equity stays 365")
+    eq(pf.days_to_long_term(lots, "AAPL", "USD", today), 730 - 332,
+       "foreign shares: 730")
+    eq(pf.days_to_long_term(lots, "BTC-USD", "USD", today), None,
+       "crypto has no long-term rate (Sec 115BBH): no countdown")
+    old = [{"date": (today - _dt.timedelta(days=800)).isoformat()}]
+    eq(pf.days_to_long_term(old + lots, "TATSILV.NS", "INR", today), 730 - 332,
+       "a lot already long-term is skipped; the nearest short-term one counts")
+    eq(pf.days_to_long_term(old, "TATSILV.NS", "INR", today), None)
+    # the tax side agrees: costs.py classifies it the same way
+    c = load("costs")
+    true("TATSILV.NS" in c.NON_EQUITY_ETFS)
+
+
+@test
+def infy_own_pe_converts_usd_statements_to_inr_price():
+    """Bug: Yahoo files INFY.NS statements in USD while the price is INR.
+    Historic EPS = USD net income / shares, divided into an INR price, gave
+    an own 5-year median P/E of 1714.5 (real: ~20), so INFY read as 'cheap
+    vs own history' and the value screen published a 5,292% upside."""
+    import pandas as pd
+    lc = load("lifecycle")
+    years = ["2022-03-31", "2023-03-31", "2024-03-31", "2025-03-31"]
+    idx = pd.to_datetime(years)
+    close = pd.Series([1800.0, 1400.0, 1500.0, 1600.0], index=idx)
+    fx = pd.Series([75.0, 82.0, 83.0, 85.0], index=idx)
+    shares = 4e9
+    # USD net income such that the true INR EPS is 60 every year
+    ni = [60 * shares / r for r in fx]
+    past = {"years": years, "net_income": ni}
+    info = {"currency": "INR", "financialCurrency": "USD",
+            "sharesOutstanding": shares, "trailingPE": 25.0,
+            "trailingEps": 64.0}
+    v = lc.valuation_present(None, info, past, close, fx)
+    eq(v["pe_own_median_5y"], 25.8, "INR price / (USD EPS x year-end rate)")
+    eq(v["vs_own_history"], "in line with own history")
+    true("converted" in v["pe_history_note"], v["pe_history_note"])
+    # mismatch and no exchange-rate history: unknown, never guessed
+    v = lc.valuation_present(None, info, past, close, None)
+    eq((v["pe_own_median_5y"], v["vs_own_history"]), (None, "unknown"))
+    true("USD" in v["pe_history_note"], v["pe_history_note"])
+    eq(v["pe"], 25.0, "the trailing P/E (same currency) is still reported")
+    # the same currency on both sides is untouched
+    same = dict(info, financialCurrency="INR")
+    v = lc.valuation_present(None, same, {"years": years,
+                                          "net_income": [60 * shares] * 4},
+                             close, None)
+    eq(v["pe_own_median_5y"], 25.8)
+    eq(lc.statement_fx(same), (None, None))
+    eq(lc.statement_fx(info), ("USD", "INR"))
+    # a stale dossier that still carries the bad figure is refused
+    V = load("value")
+    r = V.screen_one(_vdoss(present__pe_own_median_5y=1714.5), 25.0)
+    true("own_pe_implausible" in r["failed"], r["failed"])
+    true("valuation_history" in r["failed"],
+         "a corrupt median cannot make a stock 'cheap vs own history'")
+    eq(r["fair_value"], None, "no 5,292% upside from bad data")
+    true("no_eps" not in r["failed"], "named for what it is")
+
+
+# ------------------------------------------------- task 14: prediction quality
+@test
+def pe_history_excludes_depressed_eps_years():
+    """Bug: LUPIN.NS FY23 EPS 9.4 (P/E 67) and FY24 41.9 (P/E 38) against
+    FY26 116.6 pulled the own 5-year median P/E to 32.9, and the value
+    screen published +125% upside. Years below 0.6x the latest full-year
+    EPS are left out; fewer than 3 left means no median, no fair value."""
+    lc = load("lifecycle")
+    lupin = [{"year": "2023-03-31", "eps": 9.40, "price": 634.2},
+             {"year": "2024-03-31", "eps": 41.86, "price": 1588.3},
+             {"year": "2025-03-31", "eps": 71.75, "price": 2000.9},
+             {"year": "2026-03-31", "eps": 116.60, "price": 2297.2}]
+    med, hist = lc.clean_pe_history(lupin, 0.6, 3)
+    eq(med, None, "only FY25 and FY26 are normal years: too few")
+    eq([h["used"] for h in hist], [False, False, True, True])
+    true("depressed" in hist[0]["why"], hist[0]["why"])
+    close(hist[0]["pe"], 67.47, 0.05, "the excluded year is still shown")
+    # the old method's answer, for the record
+    import statistics
+    close(statistics.median([h["pe"] for h in hist]), 32.9, 0.05)
+    # five years, three normal: the median is theirs alone
+    rows = [{"year": "y1", "eps": 2.0, "price": 200.0},    # P/E 100, dropped
+            {"year": "y2", "eps": 8.0, "price": 160.0},    # 20
+            {"year": "y3", "eps": -1.0, "price": 150.0},   # loss year
+            {"year": "y4", "eps": 9.0, "price": 162.0},    # 18
+            {"year": "y5", "eps": 10.0, "price": 220.0}]   # 22
+    med, hist = lc.clean_pe_history(rows, 0.6, 3)
+    close(med, 20.0, 0.01)
+    eq(hist[2]["why"], "loss year")
+    # a loss in the latest year: no own-history P/E at all
+    med, _ = lc.clean_pe_history(rows[:4], 0.6, 3)
+    eq(med, None)
+    # through valuation_present: the dossier carries the method marker and
+    # the history, and a ratio from config
+    import pandas as pd
+    years = [r["year"] for r in lupin]
+    px = pd.Series([r["price"] for r in lupin], index=pd.to_datetime(years))
+    shares = 1e8
+    v = lc.valuation_present(None, {"sharesOutstanding": shares,
+                                    "trailingPE": 18.4, "trailingEps": 113.5},
+                             {"years": years,
+                              "net_income": [r["eps"] * shares
+                                             for r in lupin]}, px)
+    eq(v["pe_own_median_5y"], None)
+    eq(v["vs_own_history"], "unknown", "never 'cheap' on a broken median")
+    eq(v["pe_method"], lc.PE_METHOD)
+    eq(len(v["pe_history"]), 4)
+    # a dossier cached under the old method gets no fair value and a named
+    # rule, and the cache treats it as expired
+    V = load("value")
+    eq(V.PE_METHOD, lc.PE_METHOD, "value.py and lifecycle.py must agree")
+    old = _vdoss(present__pe_method=None)
+    eq(V.fair_value(old, 25.0, 150.0, 13.0), None)
+    true("pe_history_stale" in V.screen_one(old, 25.0)["failed"])
+    eq(lc.current_method(old), False)
+    eq(lc.current_method(_vdoss()), True)
+
+
+@test
+def cyclical_sectors_use_normalised_eps():
+    """NALCO's earnings follow aluminium: trailing EPS near a peak times a
+    multiple overstates value. Cyclicals use the average EPS on file."""
+    V = load("value")
+    vc = {"cyclical_sectors": ["Basic Materials", "Energy"],
+          "cyclical_industry_words": ["metal", "mining", "aluminum"]}
+    steel = _vdoss(sector="Basic Materials", industry="Steel")
+    fv = V.fair_value(steel, 25.0, 150.0, 13.0, vc)
+    eq((fv["cyclical"], fv["eps_basis"], fv["eps_used"]),
+       (True, "normalised", 8.0))
+    eq((fv["low"], fv["high"]), (160.0, 200.0), "8 x 20 and 8 x 25")
+    eq(fv["eps_ttm"], 10.0, "the trailing figure is kept for the record")
+    alu = _vdoss(sector="Industrials", industry="Aluminum")
+    eq(V.is_cyclical(alu, vc), True, "matched on the industry too")
+    plain = V.fair_value(_vdoss(), 25.0, 150.0, 13.0, vc)
+    eq((plain["cyclical"], plain["eps_used"]), (False, 10.0))
+    eq(V.fair_value(_vdoss(sector="Energy", present__eps_normalised=None),
+                    25.0, 150.0, 13.0, vc), None,
+       "a cyclical with no average EPS gets no fair value")
+    # the default config marks Basic Materials cyclical
+    eq(V.is_cyclical(_vdoss(sector="Basic Materials")), True)
+    # the card says so
+    tg = load("send_telegram")
+    card = tg.fmt_value_card({"ticker": "NATIONALUM.NS", "value": {
+        "price": 300.0, "fair_low": 280.0, "fair_high": 320.0,
+        "own_median_pe": 10.3, "sector_pe": 12.0, "cyclical": True,
+        "eps_used": 19.7, "upside_pct": 0.0, "after_tax_upside_pct": 0.0}})
+    true("cyclical — normalised EPS" in card, card)
+
+
+@test
+def implausible_value_upside_goes_to_your_call():
+    """LUPIN +125% and NALCO +144% were published as value ideas. Above
+    value.max_plausible_upside_pct the idea goes to YOUR CALL with the
+    reason, not into the value book."""
+    cs = load("costs")
+    vc = {"min_durability": 65, "min_upside_pct": 20,
+          "max_plausible_upside_pct": 60}
+    d = _vdoss()
+    idea = {"ticker": "LUPIN.NS", "section": "value", "current_price": 2016.0,
+            "thesis_break": "two quarters of falling US generics revenue"}
+    why = cs.value_verdict(idea, d, {"after_tax_upside_pct": 125.4}, vc)
+    eq(why, "fair value likely distorted (+125.4%)")
+    eq(cs.gate_of(f"LUPIN.NS (value: {why})"), "value", "a named gate")
+    eq(cs.value_verdict(idea, d, {"after_tax_upside_pct": 59.0}, vc), "")
+    eq(cs.value_verdict(idea, d, {"after_tax_upside_pct": 60.0}, vc), "",
+       "the cap itself is allowed")
+    true(cs.value_verdict(idea, d, {"after_tax_upside_pct": 19.0}, vc)
+         .startswith("after-tax upside"), "the minimum still applies first")
+    old = cs._lifecycle_flag_text
+    cs._lifecycle_flag_text = lambda t: ""
+    try:
+        nm = cs._near_miss(idea, "value", why, 2016.0)
+    finally:
+        cs._lifecycle_flag_text = old
+    true(nm is not None, "a distorted fair value is the owner's call")
+    eq((nm["failed_gate"], nm["failed_rule"]), ("value", why))
+    import yaml
+    with open(os.path.join(ROOT, "config.yaml")) as f:
+        raw = f.read()
+    true("max_plausible_upside_pct: 60" in raw, "default 60 in config")
+
+
+@test
+def value_book_counts_in_scorecard_and_funnel():
+    """The weekly health line said "0 calls, too early to judge" while five
+    value names were bought. The value book is its own scorecard line and
+    is counted, labelled, in the funnel."""
+    import tempfile
+    import datetime as _d
+    sc = load("scorecard")
+    book = [{"ticker": "A.NS", "tranche": 1, "return_pct": 10.0,
+             "nifty_pct": 2.0, "vs_nifty_pts": 8.0},
+            {"ticker": "A.NS", "tranche": 2, "return_pct": 4.0,
+             "nifty_pct": 1.0, "vs_nifty_pts": 3.0},
+            {"ticker": "B.NS", "tranche": 1, "return_pct": None,
+             "nifty_pct": None, "vs_nifty_pts": None}]
+    s = sc.value_summary(book, pending=2)
+    eq((s["names"], s["tranches_filled"], s["tranches_pending"]), (2, 3, 2))
+    eq((s["avg_return_pct"], s["avg_nifty_pct"], s["avg_vs_nifty_pts"]),
+       (7.0, 1.5, 5.5), "unknown returns are left out, not zeroed")
+    eq(sc.value_summary([])["names"], 0)
+    cs = load("costs")
+    d = tempfile.mkdtemp(prefix="fn14_")
+    old = cs.OUT
+    cs.OUT = d
+    try:
+        fn = cs.build_funnel({"date": _d.date.today().isoformat()}, 2, [], 2,
+                             published_value=1)
+    finally:
+        cs.OUT = old
+    eq((fn["published"], fn["published_value"], fn["published_calls"]),
+       (2, 1, 1))
+    src = open(os.path.join(SCRIPTS, "send_telegram.py"),
+               encoding="utf-8").read()
+    true("of them value ideas" in src and "Value book:" in src,
+         "the weekly shows both")
+
+
+@test
+def nifty_at_fill_is_recorded_at_fill_time():
+    """nifty_at_fill was left empty at publication and looked up later, so
+    the benchmark a tranche is judged against could drift."""
+    import json as _j
+    import tempfile
+    t = load("tracker")
+    with tempfile.TemporaryDirectory() as tmp:
+        t.DB = os.path.join(tmp, "calls.db")
+        t.OUT = tmp
+        plan = [{"n": 1, "amount_inr": 6000, "level": 100.0, "drop_pct": 0},
+                {"n": 2, "amount_inr": 4500, "level": 95.0, "drop_pct": 5}]
+        rep = {"date": "2026-12-11", "ideas": [{
+            "section": "value", "ticker": "VAL.NS", "name": "Val",
+            "value": {"tranches": plan, "price": 100.0, "fair_mid": 130.0,
+                      "tranche_days": 30}}]}
+        with open(os.path.join(tmp, "report.json"), "w") as f:
+            _j.dump(rep, f)
+        t.nifty_now = lambda: 25772.4
+        old_argv = sys.argv
+        sys.argv = ["tracker.py", "log"]
+        try:
+            t.log_report()
+        finally:
+            sys.argv = old_argv
+        conn = t.db()
+        rows = conn.execute("SELECT tranche_no, status, nifty_at_fill FROM "
+                            "value_tranches ORDER BY tranche_no").fetchall()
+        eq([tuple(r) for r in rows],
+           [(1, "FILLED", 25772.4), (2, "PENDING", None)],
+           "filled now: NIFTY now; pending: set when it fills")
+    src = open(os.path.join(SCRIPTS, "tracker.py"), encoding="utf-8").read()
+    true("nifty_at_fill=? WHERE id=?" in src,
+         "a later fill still stores NIFTY on its fill day")
+
+
+def _realised(**kw):
+    b = {"indian_equity_st": 0.0, "indian_equity_lt": 0.0,
+         "foreign_equity_st": 0.0, "foreign_equity_lt": 0.0,
+         "nonequity_etf_st": 0.0, "nonequity_etf_lt": 0.0, "crypto": 0.0}
+    b.update(kw)
+    return b
+
+
+@test
+def loss_tax_credit_only_up_to_absorbable_gains():
+    """A loss at the stop is reduced by the tax it would actually save:
+    short-term loss against short-term gains first, then long-term, and the
+    Sec 112A allowance already applied. Never more than the gains absorb."""
+    cs = load("costs")
+    st = cs.C["tax"]["stcg_equity_pct"]
+    lt = cs.C["tax"]["ltcg_equity_pct"]
+    f = cs.loss_tax_credit_pct
+    # Rs 5,000 loss on a Rs 1 lakh ticket, Rs 10,000 short-term gains
+    close(f("trade", "X.NS", "INR", 21, 5.0, 100000,
+            _realised(indian_equity_st=10000)), 5.0 * st / 100, 0.001)
+    # only Rs 2,000 of gains: credit for Rs 2,000, not Rs 5,000
+    close(f("trade", "X.NS", "INR", 21, 5.0, 100000,
+            _realised(indian_equity_st=2000)), 2000 * st / 100 / 1000, 0.001)
+    # long-term gains above the allowance absorb it at the LT rate
+    close(f("trade", "X.NS", "INR", 21, 5.0, 100000,
+            _realised(indian_equity_lt=200000)), 5.0 * lt / 100, 0.001)
+    # long-term gains inside the Rs 1.25 lakh allowance: no tax to save
+    eq(f("trade", "X.NS", "INR", 21, 5.0, 100000,
+         _realised(indian_equity_lt=100000)), 0.0)
+    # through net_numbers: the loss shrinks and so does the risk in R:R
+    base = cs.net_numbers("trade", "INR", 100.0, 110.0, 95.0, 100000, False,
+                          "X.NS", hold_days=21)
+    cr = cs.net_numbers("trade", "INR", 100.0, 110.0, 95.0, 100000, False,
+                        "X.NS", hold_days=21,
+                        realised=_realised(indian_equity_st=50000))
+    true(cr["loss_tax_credit_pct"] > 0)
+    close(cr["net_loss_at_stop_pct"],
+          base["net_loss_at_stop_pct"] + cr["loss_tax_credit_pct"], 0.02)
+    eq(cr["net_target_pct"], base["net_target_pct"], "wins are unchanged")
+    true(cs.net_rr(cr, 5.0) > cs.net_rr(base, 5.0))
+
+
+@test
+def loss_tax_credit_zero_when_no_gains_and_for_crypto():
+    cs = load("costs")
+    f = cs.loss_tax_credit_pct
+    eq(f("trade", "X.NS", "INR", 21, 5.0, 100000, None), 0.0,
+       "book unreadable: no credit (fail closed)")
+    eq(f("trade", "X.NS", "INR", 21, 5.0, 100000, _realised()), 0.0,
+       "no gains this year: nothing to save (the owner's case today)")
+    eq(f("crypto", "BTC", "INR", 30, 5.0, 100000,
+         _realised(crypto=50000, indian_equity_st=50000)), 0.0,
+       "Sec 115BBH: a crypto loss saves nothing")
+    eq(f("trade", "X.NS", "INR", 21, 5.0, 100000, _realised(crypto=50000)),
+       0.0, "crypto gains absorb no other loss")
+    eq(f("short", "X.NS", "INR", 1, 2.0, 100000,
+         _realised(indian_equity_st=50000)), 0.0,
+       "an intraday loss is speculative: it offsets no capital gain")
+    base = cs.net_numbers("trade", "INR", 100.0, 110.0, 95.0, 50000, False,
+                          "X.NS", hold_days=21)
+    eq(base["loss_tax_credit_pct"], 0.0)
+    eq(cs.net_rr(base, 5.0), round(base["net_target_pct"] / 5.0, 2),
+       "with no credit, R:R is exactly what it was")
+
+
+@test
+def shadow_trade_long_window_never_changes_live_selection():
+    """SHADOW: max_hold_days.trade_long is reported, never applied."""
+    import json as _j
+    import tempfile
+    import datetime as _d
+    pg, cs = load("pregate"), _gate_costs()
+    cfg = {"min_ticket_inr": 3000, "max_alloc_pct_per_trade": 10,
+           "max_alloc_pct_per_invest": 15, "pre_gate": {"enabled": True},
+           "max_hold_days": {"trade": 21, "trade_long": 40}}
+    grid = [{"ticker": f"T{k}.NS", "atr_pct": round(0.2 + k * 0.1, 2)}
+            for k in range(40)]
+    live = [pg.trade_feasible(c, "INR", cs, 35000, cfg, 21) for c in grid]
+    long_ = [pg.trade_feasible(c, "INR", cs, 35000, cfg, 40) for c in grid]
+    true(all(b or not a for a, b in zip(live, long_)),
+         "anything feasible at 21 days is feasible at 40")
+    true(any(b and not a for a, b in zip(live, long_)),
+         "some calm names only work over the longer window")
+    eq(pg.trade_feasible({"ticker": "X"}, "INR", cs, 35000, cfg, 21), None)
+    d = tempfile.mkdtemp(prefix="sh_")
+    with open(os.path.join(d, "shortlist.json"), "w") as f:
+        _j.dump({"date": _d.date.today().isoformat(), "india": grid}, f)
+    a = pg.run(["india"], out=d, costs=cs, capital_inr=35000, cfg=cfg,
+               write=False)
+    cfg2 = dict(cfg, max_hold_days={"trade": 21, "trade_long": 400})
+    b = pg.run(["india"], out=d, costs=cs, capital_inr=35000, cfg=cfg2,
+               write=False)
+    for k in ("kept", "dropped", "checked"):
+        eq(a["markets"]["india"][k], b["markets"]["india"][k],
+           f"trade_long changed the live {k}")
+    sh = a["markets"]["india"]["shadow_trade_long"]
+    eq((sh["window_live"], sh["window_long"], sh["checked"]), (21, 40, 40))
+    true(sh["feasible_long"] > sh["feasible_live"])
+    # the live trade window is still 21 days everywhere costs.py looks
+    eq(cs.effective_hold_days({"section": "trade", "horizon": ""}),
+       cs.HOLD.get("trade", 21))
+    eq(cs.HOLD.get("trade"), 21)
+    true("trade_long" not in cs.STOP_CAPS, "not a section")
+
+
+@test
+def us_section_breakdown_in_weekly():
+    """US calls: 12 closed, 33% won, -4.5% per call against ~2% FX. The
+    weekly shows US closed calls by section, and after 20 closed US trade
+    calls with a negative average it recommends invest and value only."""
+    sc = load("scorecard")
+
+    def call(sec, ret, cur="USD", tier="published"):
+        return {"section": sec, "currency": cur, "tier": tier,
+                "close_date": "2026-12-01", "pct_return": ret,
+                "status": "WON" if ret > 0 else "LOST"}
+    calls = ([call("trade", 3.0)] * 6 + [call("trade", -4.0)] * 13
+             + [call("invest", 5.0)] * 2 + [call("trade", 9.0, "INR")] * 30
+             + [call("trade", 50.0, tier="near_miss")] * 5
+             + [call("crypto", -9.0)] * 3)
+    u = sc.us_by_section(calls, 20)
+    eq(u["sections"]["trade"]["closed"], 19, "India and paper calls left out")
+    true("crypto" not in u["sections"], "BTC is priced in USD, not a US call")
+    close(u["sections"]["trade"]["avg_return_pct"], -1.79, 0.01)
+    eq(u["sections"]["invest"]["hit_rate_pct"], 100.0)
+    eq(u["recommendation"], None, "19 closed: too early to recommend")
+    u = sc.us_by_section(calls + [call("trade", -4.0)], 20)
+    true("invest and value" in u["recommendation"]
+         and "20 closed US trade" in u["recommendation"]
+         and "-1.90%" in u["recommendation"], u["recommendation"])
+    pos = [call("trade", 2.0)] * 25
+    eq(sc.us_by_section(pos, 20)["recommendation"], None)
+    tg = load("send_telegram")
+    lines = tg.fmt_us_sections({"us_by_section": u})
+    true(any("trade: 20 closed" in x for x in lines), lines)
+    true(any("invest and value" in x for x in lines))
+    cs = _gate_costs()
+    eq(cs.US_SECTIONS, {"trade", "invest", "value", "short"},
+       "the default leaves every US section on")
+    eq(cs.gate_of("MU (us section: trade is not in us.sections_allowed)"),
+       "us_section")
+    true("us_section" in cs.GATE_LABELS)
+
+
+@test
+def near_misses_are_logged_with_tier():
+    """Finding (task 14): the ledger had zero near_miss rows because no run
+    since the field was added produced one (code gates dropped nothing;
+    the analyst's own rejections are not near-misses). Logging works for
+    swing near-misses; value near-misses (no stop) were silently skipped
+    and are now paper rows in value_tranches."""
+    import tempfile
+    t = load("tracker")
+    with tempfile.TemporaryDirectory() as tmp:
+        t.DB = os.path.join(tmp, "calls.db")
+        conn = t.db()
+        swing = {"ticker": "SW.NS", "failed_gate": "net_rr",
+                 "failed_rule": "net R:R 1.1 < 1.2",
+                 "idea": {"section": "trade", "ticker": "SW.NS",
+                          "entry_zone": [100.0, 101.0], "stop_loss": 95.0,
+                          "target_1": 110.0, "validity_days": 5}}
+        val = {"ticker": "LUPIN.NS", "section": "value",
+               "failed_gate": "value",
+               "failed_rule": "fair value likely distorted (+125%)",
+               "idea": {"section": "value", "ticker": "LUPIN.NS",
+                        "stop_loss": None,
+                        "value": {"price": 2016.0, "fair_mid": 4535.0}}}
+        rep = {"date": "2026-12-11", "near_misses": [swing, val]}
+        eq(t.log_near_misses(conn, rep, 25772.4), 2)
+        r = conn.execute("SELECT tier, tracked FROM calls WHERE ticker="
+                         "'SW.NS'").fetchone()
+        eq(tuple(r), ("near_miss", 0), "a paper call, never in the book")
+        v = conn.execute("SELECT setup, status, fill_price, planned_inr, "
+                         "nifty_at_fill FROM value_tranches").fetchone()
+        eq(tuple(v), ("near_miss", "FILLED", 2016.0, 0, 25772.4))
+        eq(t.log_near_misses(conn, rep, None), 0, "never stacked")
+        # a real value idea for the same name is still logged
+        plan = [{"n": 1, "amount_inr": 5000, "level": 2016.0, "drop_pct": 0}]
+        eq(t.log_value(conn, {"date": "2026-12-12", "ideas": [{
+            "section": "value", "ticker": "LUPIN.NS",
+            "value": {"tranches": plan, "price": 2016.0}}]}), 1)
+    src = open(os.path.join(SCRIPTS, "tracker.py"), encoding="utf-8").read()
+    true(src.count("COALESCE(setup,'value')='value'") >= 2,
+         "paper rows stay out of the value book and the dedupe")
+
+
+
 def main() -> int:
     global _TMP, _TMP2
     import tempfile
@@ -5060,6 +6669,9 @@ def main() -> int:
     verbose = "-v" in sys.argv
 
     critical_only = "--critical-only" in sys.argv
+    profile = "--profile" in sys.argv
+    import time as _time
+    timings = []
 
     with tempfile.TemporaryDirectory() as t1, tempfile.TemporaryDirectory() as t2:
         _TMP, _TMP2 = t1, t2
@@ -5069,6 +6681,7 @@ def main() -> int:
             selected = [(n, f) for n, f in selected if n not in ADVISORY]
         crit_failed, adv_failed = [], []
         for name, fn in selected:
+            t0 = _time.perf_counter()
             try:
                 fn()
                 if verbose:
@@ -5081,8 +6694,14 @@ def main() -> int:
                 else:
                     crit_failed.append(rec)
                     print(f"  FAIL {name}")
+            timings.append((_time.perf_counter() - t0, name))
 
         failed = crit_failed + adv_failed
+        if profile:
+            total = sum(t for t, _ in timings)
+            print(f"\nslowest tests (of {total:.1f}s in tests):")
+            for t, n in sorted(timings, reverse=True)[:15]:
+                print(f"  {t:6.2f}s  {n}")
         print(f"\n{len(selected) - len(failed)}/{len(selected)} passed"
               + (f", {len(crit_failed)} FAILED" if crit_failed else "")
               + (f", {len(adv_failed)} advisory warning(s)"

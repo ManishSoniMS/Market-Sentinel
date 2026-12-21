@@ -31,6 +31,8 @@ import sqlite3
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 OUT = os.path.join(ROOT, "out")
 DB = os.path.join(ROOT, "data", "calls.db")
 PRE_EPOCH = "pre-epoch"      # calls logged before ruleset_version existed
@@ -61,6 +63,10 @@ def load_portfolio() -> list:
 def load_calls() -> list:
     if not os.path.exists(DB):
         return []
+    try:
+        _tracker().db().close()      # apply migrations (timing columns)
+    except Exception:  # noqa: BLE001
+        pass
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     # published calls only: a near-miss was never a system recommendation, so
@@ -114,52 +120,96 @@ def follow_through(positions: list, calls: list) -> dict:
 
 
 # ----------------------------------------------------- 3. entry timing/MAE
-def entry_timing(calls: list) -> dict:
+def _tracker():
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location(
+        "tracker", os.path.join(ROOT, "scripts", "tracker.py"))
+    tr = ilu.module_from_spec(spec)
+    spec.loader.exec_module(tr)
+    return tr
+
+
+def _store_closed(call_id: int, fig: dict) -> None:
+    """Default writer for a closed call's computed timing (tracker owns the
+    calls table and its migrations)."""
+    tr = _tracker()
+    conn = tr.db()
+    try:
+        tr.store_timing(conn, call_id, fig)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def entry_timing(calls: list, frames_fn=None, store=None,
+                 timing_fn=None) -> dict:
     """How far underwater did triggered calls go before recovering?
 
-    Needs price history, so it degrades gracefully offline. MAE is computed
-    from the fill price, which is the number that matters psychologically:
-    it is exactly 'how red did this go after I bought it'.
-    """
+    MAE is computed from the fill price, which is the number that matters
+    psychologically: it is exactly 'how red did this go after I bought it'.
+
+    A CLOSED call's figures are final (window: trigger day to close day), so
+    they are read from the calls table (tracker.py stores them at close).
+    Only open calls, and closed calls never computed before (a one-time
+    backfill, which is then stored), touch price history, in ONE batched
+    read. This loop used to download every call's history separately every
+    week, so the weekly run got slower with every call ever made.
+
+    `frames_fn(symbols, start=)`, `store(call_id, figures)` and `timing_fn`
+    are injectable so a test runs it on fixtures."""
     live = [c for c in calls if c.get("entry_fill") and c.get("trigger_date")]
     if not live:
         return {"available": False, "reason": "no triggered calls with fills"}
-    try:
-        import yfinance as yf
-    except ImportError:
-        return {"available": False, "reason": "yfinance not installed"}
+    timing_fn = timing_fn or _tracker().timing_of
+    store = store or _store_closed
 
-    rows, failed = [], []
-    for c in live:
+    def sym_of(c):
         sym = c["ticker"]
         if c["section"] == "crypto" and not sym.endswith("-USD"):
             sym += "-USD"
-        try:
-            h = yf.download(sym, start=c["trigger_date"], interval="1d",
-                            progress=False, auto_adjust=True)
-            if hasattr(h.columns, "levels"):
-                h.columns = h.columns.get_level_values(0)
-            h = h.dropna()
-            if len(h) < 2:
-                failed.append(sym)
-                continue
-        except Exception:  # noqa: BLE001
-            failed.append(sym)
-            continue
+        return sym
 
-        fill = float(c["entry_fill"])
-        is_short = c["section"] == "short" or c.get("action") in ("SELL",
-                                                                  "SHORT")
-        lows, highs = h["Low"].astype(float), h["High"].astype(float)
-        closes = h["Close"].astype(float)
-        if is_short:
-            mae = float((highs.max() / fill - 1) * 100)
-            mfe = float((1 - lows.min() / fill) * 100)
-            d1 = float((1 - closes.iloc[0] / fill) * 100)
+    def is_short(c):
+        return c["section"] == "short" or c.get("action") in ("SELL", "SHORT")
+
+    done, todo = [], []
+    for c in live:
+        if c.get("close_date") and c.get("mae_pct") is not None:
+            done.append((c, {"mae_pct": c["mae_pct"], "mfe_pct": c["mfe_pct"],
+                             "day1_pct": c["day1_pct"],
+                             "days_tracked": c.get("timing_days")}))
         else:
-            mae = float((1 - lows.min() / fill) * 100)      # worst drawdown
-            mfe = float((highs.max() / fill - 1) * 100)     # best run-up
-            d1 = float((closes.iloc[0] / fill - 1) * 100)   # day 1 close
+            todo.append(c)
+
+    got = {}
+    if todo:
+        if frames_fn is None:
+            import prices
+            frames_fn = prices.frames
+        try:
+            got = frames_fn(sorted({sym_of(c) for c in todo}),
+                            start=min(c["trigger_date"] for c in todo)) or {}
+        except Exception:  # noqa: BLE001
+            got = {}
+
+    rows, failed, backfilled = [], [], 0
+    for c in todo:
+        h = got.get(sym_of(c))
+        fig = (timing_fn(h, c["trigger_date"], c["entry_fill"], is_short(c),
+                         c.get("close_date")) if h is not None else None)
+        if not fig:
+            failed.append(sym_of(c))
+            continue
+        if c.get("close_date") and c.get("id") is not None:
+            try:
+                store(c["id"], fig)
+                backfilled += 1
+            except Exception:  # noqa: BLE001
+                pass
+        done.append((c, fig))
+
+    for c, fig in done:
+        fill = float(c["entry_fill"])
         rows.append({
             "ticker": c["ticker"],
             "epoch": c.get("ruleset_version") or PRE_EPOCH,
@@ -167,14 +217,17 @@ def entry_timing(calls: list) -> dict:
             "regime_state": c.get("regime_state") or "unrecorded",
             "section": c["section"],
             "trigger_date": c["trigger_date"],
-            "mae_pct": round(-abs(mae), 2),     # always negative = pain
-            "mfe_pct": round(mfe, 2),
-            "day1_pct": round(d1, 2),
-            "days_tracked": len(h),
+            "mae_pct": fig["mae_pct"],
+            "mfe_pct": fig["mfe_pct"],
+            "day1_pct": fig["day1_pct"],
+            "days_tracked": fig.get("days_tracked"),
             "stop_distance_pct": round(
                 abs(fill - c["stop_loss"]) / fill * 100, 2)
             if c.get("stop_loss") else None,
         })
+    if backfilled:
+        print(f"[attribution] stored entry timing for {backfilled} closed "
+              f"call(s); they are not downloaded again")
 
     if not rows:
         n = len(failed)
@@ -221,9 +274,7 @@ def _timing_stats(rows: list) -> dict:
 
 def current_epoch() -> str:
     try:
-        import yaml
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            return str(yaml.safe_load(f).get("ruleset_version", "v1"))
+        return str(load_config().get("ruleset_version", "v1"))
     except Exception:  # noqa: BLE001
         return "v1"
 
@@ -303,11 +354,10 @@ def window_return(series: list, start: str, end: str | None = None):
 def yahoo_bench_return(symbol: str, start: str):
     """Benchmark % return from `start` to now (None when no data)."""
     try:
-        import yfinance as yf
-        h = yf.download(symbol, start=start, interval="1d", progress=False,
-                        auto_adjust=True)
-        if hasattr(h.columns, "levels"):
-            h.columns = h.columns.get_level_values(0)
+        import prices                    # the shared price store (task 12)
+        h = prices.frames([symbol], start=start).get(symbol)
+        if h is None:
+            return None
         c = h["Close"].dropna()
         return window_return([(i.date().isoformat(), float(v))
                               for i, v in c.items()], start)
@@ -520,9 +570,8 @@ def diagnose(print_out: bool = True) -> dict:
         pm = ilu.module_from_spec(spec)
         spec.loader.exec_module(pm)
         fx = {"USD": pm.rate_for("USD")}
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            non_eq = {t.upper() for t in
-                      yaml.safe_load(f)["costs"].get("non_equity_etfs", [])}
+        non_eq = {t.upper() for t in
+                  load_config()["costs"].get("non_equity_etfs", [])}
     except Exception:  # noqa: BLE001
         pass
     cache: dict = {}

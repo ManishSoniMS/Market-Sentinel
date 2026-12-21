@@ -105,6 +105,34 @@ most when a book is concentrated.
 
 ---
 
+### The world block
+
+Directly under the regime line (and under "US tape" in the US report):
+
+```
+🌍 WORLD
+ • Fed signals a January hike → Fed / US rates → foreign selling pressure on banks; your HDFCBANK.NS
+ • Brent jumps on Gulf strikes → oil → input costs up for paints; hurts ASIANPAINT.NS
+ • India-EU trade deal set for Dec 16 → tariffs → helps textile and chemical exporters
+```
+
+At most three lines, each *event → channel → effect on your book*. The
+analyst picks them from `out/news.json`, the day's news already grouped into
+stories by Python and tagged with the channel each works through (rates,
+dollar, oil, tariffs, China, geopolitics, rupee and foreign flows, RBI, other
+central banks, the tech cycle, Indian policy) and the holdings it names. Any
+level, change or flow quoted comes from `market_context.json` or
+`news.json`, never from the analyst. A quiet day shows fewer lines, or no
+block at all. Each idea and holding verdict also carries a `world_factor`
+(helps, hurts or none) in the report file. See
+[How it works](how-it-works.md#world-news-flows-and-official-data).
+
+When a result in **Results just out** differs from the figure the company
+filed with the exchange by more than 2%, the line gets a `⚠️ Reported
+revenue … differs from the filed figure` note, and the filed number is the
+one to trust. Exchange filings are fetched only from domains the owner has
+allowed (none, as shipped).
+
 ## YOUR CALL: ideas the system would not take
 
 ```
@@ -146,6 +174,14 @@ analyst moved the fair-value range, the card shows the system's own range
 beside it with the reason. A flag appears when the value book would pass the
 total cap (your choice, shown anyway). The index alternative is on every
 value card.
+
+A cyclical company (metals, mining, energy and the other
+`value.cyclical_sectors`) carries one more line, `cyclical — normalised EPS
+(19.7, the average of the years on file)`: its fair value uses average
+earnings, not a peak year. A value idea whose after-tax upside is above
+`value.max_plausible_upside_pct` (60%) is not shown as a value card at all;
+it appears in YOUR CALL as `fair value likely distorted (+X%)`, and is
+followed as a paper row, never added to the value book.
 
 ```
 ⚖️ REBALANCE
@@ -313,7 +349,13 @@ so screened → pre-gate → considered adds up), `post-earnings setup rules not
 `label didn't match holding period`, `target
 unreachable / stop inside noise`, `entry not patient enough (chasing
 strength)` (v3.8), `ETF premium unverified or above cap` (v3.9), `stop too far away`, `reward too small vs risk after costs`,
-`profit too small after costs & tax`, `book already full`.
+`profit too small after costs & tax`, `book already full`,
+`US section switched off` (`us_section`, only when the owner narrows
+`us.sections_allowed`).
+
+The published count names value ideas separately: `2 published (1 of them
+value ideas)`. Value ideas are a separate book, so a published count is
+never read as a swing call.
 
 The weekly 🔬 block also shows day-one redness per ruleset epoch, e.g.
 `v2.5: 69.3% red day one (88 calls)` against `v2.6: ... — sample still
@@ -522,7 +564,27 @@ how the 0.25 ATR patient-entry gap used in rising markets is judged.
 
 **Value book** — each filled value tranche against NIFTY 50 since its fill
 (3, 6 and 12-month figures are kept once those dates have passed). Judged on
-return versus the index, never on a hit rate.
+return versus the index, never on a hit rate. The NIFTY level is stored at
+the moment each tranche fills. In the two weeks after the fair-value method
+was corrected (2026-12-11), a name already in the book that no longer passes
+gets a line here: `Fair-value method corrected on 2026-12-11: LUPIN.NS no
+longer meets the value test (was +109%, now no fair value). Review before
+adding tranches.` Its tranches stay tracked; nothing is deleted.
+
+**Health and the value book** — under the health verdict:
+`💎 Value book: 5 name(s), 5 tranche(s) filled, average +2.1% since fill vs
+NIFTY +0.8%`. The swing verdict ("too early to judge") no longer reads as if
+nothing was bought.
+
+**US closed calls by section** — after the per-market block: each section's
+closed US calls, share won and average return. Once 20 US trade calls have
+closed with a negative average, a line recommends restricting the US to
+invest and value (`us.sections_allowed: [invest, value]`), with the numbers.
+The code never changes that list itself.
+
+**Idea funnel, shadow line** — `Shadow, not switched on: a trade could work
+for 27 of 29 candidate-days at 21 days, 27 at 40 days`. It measures whether
+a longer trade window would open ideas; switching it on is your decision.
 
 **Why the portfolio is where it is** — from `attribution.py diagnose`: how
 much of your P&L came from the market and how much from the picks, the biggest
@@ -553,8 +615,13 @@ Future: … order book, capex, dated guidance, competitive threats
 
 A deep dive that always ends in HOLD is one that is not being done.
 
-**5. The week ahead** — a calendar by segment, with events that hit *your*
-holdings marked 💼, plus key technical levels.
+**5. The week ahead** — first the 🌍 WORLD block (the week's 1-3 world
+developments, same shape as the daily one), then **🗓 Central banks and
+data**: FOMC, ECB, BoJ, RBI, US CPI and jobs dates for the next ten days,
+shown by Python straight from `calendar/global_events.yaml`, with a warning
+when that file needs its yearly update. Then the analyst's calendar by
+segment, with events that hit *your* holdings marked 💼, plus key technical
+levels.
 
 **6. Lessons** — `data/lessons.md` is rewritten each Sunday: at most 10
 active lessons, each with an evidence count and date, merged when reinforced
@@ -576,6 +643,30 @@ Advisory self-test failures. They never block a report, because withholding
 the briefing to report a side issue is a worse failure than the side issue.
 But a warning that only lands in a log file is a warning nobody reads, so
 they travel to your phone with the actual fix.
+
+The same block carries the self-update's warnings and the backup check
+(India, US and weekly reports; the backup line is in the daily report only):
+
+```
+🔄 Updated to 1a2b3c4 "Fix the fee cap"
+🔧 SYSTEM HEALTH — needs your attention
+• Your holdings are not backed up: set STATE_PASSPHRASE in .env and run:
+  echo writer > data/device_role
+• ⚠️ New code failed its self-tests — running the previous version 9f8e7d6.
+  Failing tests: plan_fee_lines_sum_to_total
+• Self-update skipped: code was edited on this device and is not committed
+  (scripts/costs.py). Commit it from the Mac instead; nothing was stashed or
+  discarded.
+```
+
+- **🔄 Updated to** appears only on a run whose code changed; it names the
+  commit pulled from GitHub.
+- **Not backed up** stays until both `data/device_role` (writer) and
+  `STATE_PASSPHRASE` exist. A `reader` device never shows it.
+- **New code failed its self-tests** also arrives at once as its own
+  message. The line repeats on each report (`New code … failed its
+  self-tests; still running …`) until a fixed push arrives. See
+  [Operations → Self-update](operations.md#self-update).
 
 Critical failures behave in the opposite way: nothing is published at all,
 because the arithmetic is wrong and a plausible report would be worse than

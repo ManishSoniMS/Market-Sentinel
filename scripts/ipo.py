@@ -39,13 +39,13 @@ import os
 import sys
 
 import requests
-import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+CFG = load_config()
 C = CFG["costs"]
 IPO_CFG = CFG.get("ipo", {})
 

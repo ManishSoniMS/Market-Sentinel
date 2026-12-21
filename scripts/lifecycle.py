@@ -30,11 +30,14 @@ import math
 import os
 import statistics
 import sys
+import time
 import warnings
 
 warnings.filterwarnings("ignore")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 OUT = os.path.join(ROOT, "out")
 os.makedirs(OUT, exist_ok=True)
 
@@ -45,9 +48,7 @@ CACHE_HOURS = 20          # fundamentals move on quarters, not minutes
 # --------------------------------------------------------------- helpers
 def _cfg_all() -> dict:
     try:
-        import yaml
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            return yaml.safe_load(f) or {}
+        return load_config()
     except Exception:  # noqa: BLE001
         return {}
 
@@ -233,11 +234,105 @@ def fundamentals_past(tk) -> dict:
 
 
 # --------------------------------------------------------------- PRESENT
-def valuation_present(tk, info: dict, past: dict, close) -> dict:
+def statement_fx(info: dict) -> tuple:
+    """(statement currency, quote currency) when they differ, else (None,
+    None). Yahoo files some companies' statements in another currency than
+    the share price: Infosys (INFY.NS) reports in USD and trades in INR."""
+    fin = str(info.get("financialCurrency") or "").upper()
+    cur = str(info.get("currency") or "").upper()
+    if fin and cur and fin != cur:
+        return fin, cur
+    return None, None
+
+
+def fx_history(frm: str, to: str):
+    """Daily close of `to` per one `frm` (Yahoo "USDINR=X"), ten years, or
+    None, through the shared price store. Only fetched for a company whose
+    statements and price differ."""
+    try:
+        import prices
+        sym = f"{frm}{to}=X"
+        start = (dt.date.today() - dt.timedelta(days=3660)).isoformat()
+        df = prices.frames([sym], start=start).get(sym)
+        c = df["Close"].dropna() if df is not None else None
+        return c if c is not None and len(c) else None
+    except Exception:
+        return None
+
+
+def fx_at(fx, date: str) -> float | None:
+    """The rate on or just before `date` (ISO), or None."""
+    try:
+        s = fx[:date]
+        return float(s.iloc[-1]) if len(s) else None
+    except Exception:
+        return None
+
+
+# Version of the own-history P/E method. Dossiers cached before it carry no
+# marker, and value.fair_value() refuses them rather than trust a median
+# that still contains depressed years.
+PE_METHOD = "clean-v1"
+
+
+def current_method(d: dict) -> bool:
+    """False for a cached dossier whose own-history P/E predates
+    PE_METHOD: it is rebuilt, never reused (a cached median could still
+    contain depressed years). A dossier with no earnings history at all has
+    nothing to rebuild."""
+    p = (d or {}).get("present") or {}
+    return p.get("pe_method") == PE_METHOD or not (d or {}).get(
+        "past", {}).get("net_income")
+
+
+def clean_pe_history(rows: list, min_ratio: float = 0.6,
+                     min_years: int = 3) -> tuple:
+    """(median P/E or None, annotated rows) from [{year, eps, price}],
+    oldest first.
+
+    A year whose EPS collapsed has a huge P/E, and the median of those years
+    times today's recovered EPS overstates value. LUPIN.NS: FY23 EPS 9.4
+    (P/E 67) and FY24 41.9 (P/E 38) against FY26 116.6 pulled the median to
+    32.9, and the value screen published +125% upside. Years with EPS below
+    `min_ratio` of the latest full-year EPS are left out, and fewer than
+    `min_years` remaining means no median at all, never a guess."""
+    hist = []
+    latest = next((r["eps"] for r in reversed(rows)
+                   if r.get("eps") is not None), None)
+    for r in rows:
+        eps, px = r.get("eps"), r.get("price")
+        row = {"year": r.get("year"), "eps": _r(eps), "price": _r(px),
+               "pe": _r(px / eps) if eps and eps > 0 and px else None,
+               "used": False, "why": ""}
+        if eps is None or px is None:
+            row["why"] = "no data"
+        elif eps <= 0:
+            row["why"] = "loss year"
+        elif not latest or latest <= 0:
+            row["why"] = "latest year not profitable"
+        elif eps < min_ratio * latest:
+            row["why"] = (f"depressed: EPS below {min_ratio:g}x the latest "
+                          f"full year")
+        else:
+            row["used"] = True
+        hist.append(row)
+    pes = [h["pe"] for h in hist if h["used"] and h["pe"]]
+    med = statistics.median(pes) if len(pes) >= min_years else None
+    return med, hist
+
+
+def valuation_present(tk, info: dict, past: dict, close, fx=None) -> dict:
     """Where valuation sits versus the asset's OWN history, not just the sector.
 
     'PE 28' means nothing on its own. 'PE 28 against its own 5-year median of
     17' is a decision.
+
+    `fx` is the statement-to-quote exchange-rate series, needed when the two
+    currencies differ (statement_fx). Without it the historic EPS was in
+    dollars and the price in rupees: INFY's own median P/E came out at 1714.5
+    against a real ~20, it read as "cheap vs own history", and the value
+    screen published a 5,292% upside. A mismatch with no rate now leaves the
+    own-history P/E unknown, never guessed.
     """
     out = {"pe": _r(info.get("trailingPE")),
            "eps_ttm": _r(info.get("trailingEps")),
@@ -248,6 +343,7 @@ def valuation_present(tk, info: dict, past: dict, close) -> dict:
            if info.get("returnOnEquity") is not None else None,
            "dividend_yield_pct": None,
            "pe_own_median_5y": None,
+           "pe_method": PE_METHOD,
            "vs_own_history": "unknown",
            "pe_percentile_own": None,
            "peg": None,
@@ -260,25 +356,43 @@ def valuation_present(tk, info: dict, past: dict, close) -> dict:
     # PE against its own history, built from annual EPS and the price on the
     # day each fiscal year closed. Share count drift makes this approximate,
     # so it is labelled as such and only used as a band, never as a target.
+    fin, cur = statement_fx(info)
+    if fin and fx is None:
+        out["pe_history_note"] = (
+            f"statements in {fin}, price in {cur}, and no exchange-rate "
+            "history: own-history P/E not computed")
+        return _finish_valuation(out, past)
     try:
         shares = _num(info.get("sharesOutstanding"))
-        pes = []
+        rows = []
         if shares and close is not None:
             for y, ni in zip(past["years"], past["net_income"]):
-                if not ni or ni <= 0:
-                    continue
-                eps = ni / shares
+                rate = 1.0
+                if fin:
+                    rate = fx_at(fx, y)
+                    if not rate:
+                        continue          # no rate that year: skip, not guess
+                eps = ni * rate / shares if ni is not None else None
                 stamp = close[:y]
-                if len(stamp) == 0:
-                    continue
-                px = float(stamp.iloc[-1])
-                if eps > 0:
-                    pes.append(px / eps)
-        if len(pes) >= 3:
-            med = statistics.median(pes)
+                px = float(stamp.iloc[-1]) if len(stamp) else None
+                rows.append({"year": y, "eps": eps, "price": px})
+        vcfg = _cfg_all().get("value") or {}
+        med, hist = clean_pe_history(
+            rows, float(vcfg.get("min_eps_ratio_for_pe", 0.6)),
+            int(vcfg.get("min_pe_years", 3)))
+        out["pe_history"] = hist
+        eps_all = [r["eps"] for r in rows if r["eps"] is not None]
+        # Cyclicals are valued on average earnings, not the latest (task 14)
+        out["eps_normalised"] = (round(sum(eps_all) / len(eps_all), 2)
+                                 if eps_all else None)
+        if med is not None:
             out["pe_own_median_5y"] = round(med, 1)
             out["pe_history_note"] = ("approximate: current share count "
-                                      "applied to historic earnings")
+                                      "applied to historic earnings; years "
+                                      "with depressed EPS left out"
+                                      + (f"; {fin} earnings converted to "
+                                         f"{cur} at each year-end rate"
+                                         if fin else ""))
             now = out["pe"]
             if now and med > 0:
                 ratio = now / med
@@ -287,9 +401,15 @@ def valuation_present(tk, info: dict, past: dict, close) -> dict:
                     "expensive vs own history" if ratio > 1.2 else
                     "cheap vs own history" if ratio < 0.8 else
                     "in line with own history")
+        elif rows:
+            out["pe_history_note"] = (
+                "too few years with normal earnings for an own-history P/E")
     except Exception:
         pass
+    return _finish_valuation(out, past)
 
+
+def _finish_valuation(out: dict, past: dict) -> dict:
     g = past.get("profit_cagr_pct") or past.get("revenue_cagr_pct")
     if out["pe"] and g and g > 0:
         out["peg"] = round(out["pe"] / g, 2)
@@ -490,8 +610,14 @@ def dossier(ticker: str) -> dict:
         close = None
 
     past_f = fundamentals_past(tk)
+    fin, cur = statement_fx(info)
+    # revenue and profit figures stay in the statement currency: say which
+    past_f["statement_currency"] = (
+        str(info.get("financialCurrency") or info.get("currency") or "")
+        .upper() or None)
     dd = drawdown_profile(close)
-    val = valuation_present(tk, info, past_f, close)
+    val = valuation_present(tk, info, past_f, close,
+                            fx_history(fin, cur) if fin else None)
     bs = balance_sheet_present(tk, info)
     fut = future_inputs(tk, info)
 
@@ -522,6 +648,80 @@ def dossier(ticker: str) -> dict:
         "has_valuation": val.get("pe") is not None,
     }
     return d
+
+
+# --------------------------------------------------- parallel fetching
+# Each dossier costs about five Yahoo requests (info, 10y history, three
+# statements), and they used to run one company at a time: the Sunday
+# whole-universe build took most of an hour on the phone. A small pool with
+# a polite pause per worker cuts that; a 429 or a block drops back to ONE
+# worker after a pause, because being banned for the day is far worse than
+# being slow. Results are assembled in input order, so the output files are
+# identical to a sequential build.
+RATE_LIMIT_HINTS = ("429", "too many requests", "rate limit", "ratelimit",
+                    "yfratelimit", "blocked")
+
+
+def _is_rate_limit(e: Exception) -> bool:
+    txt = f"{type(e).__name__} {e}".lower()
+    return any(h in txt for h in RATE_LIMIT_HINTS)
+
+
+def fetch_dossiers(tickers: list, fetcher=None, workers: int | None = None,
+                   pause: float | None = None, backoff_s: float = 30.0,
+                   sleep=time.sleep) -> tuple:
+    """({ticker: dossier}, ["TICKER: ErrorName", ...]) in input order.
+    `fetcher` is injectable so a test can compare parallel and sequential
+    builds on fixtures."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    fetcher = fetcher or dossier
+    lc = _cfg_all().get("lifecycle") or {}
+    workers = max(1, int(lc.get("workers", 4) if workers is None else workers))
+    if pause is None:
+        # politeness is for Yahoo: a fixture fetcher (tests) needs no pause
+        pause = (float(lc.get("request_pause_s", 0.3))
+                 if fetcher is _NETWORK_DOSSIER else 0.0)
+    limited = threading.Event()
+
+    def one(tk):
+        if limited.is_set():
+            return tk, None, "deferred"
+        try:
+            return tk, fetcher(tk), None
+        except Exception as e:  # noqa: BLE001  one bad ticker never kills it
+            if _is_rate_limit(e):
+                limited.set()
+                return tk, None, "deferred"
+            return tk, None, type(e).__name__
+        finally:
+            if pause:
+                sleep(pause)
+
+    if workers == 1:
+        res = [one(tk) for tk in tickers]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            res = list(ex.map(one, tickers))
+    got = {tk: d for tk, d, err in res if err is None}
+    errs = {tk: err for tk, d, err in res if err not in (None, "deferred")}
+    deferred = [tk for tk, d, err in res if err == "deferred"]
+    if deferred:
+        print(f"[lifecycle] Yahoo rate-limited us: pausing {backoff_s:.0f}s, "
+              f"then {len(deferred)} name(s) one at a time")
+        sleep(backoff_s)
+        for tk in deferred:
+            try:
+                got[tk] = fetcher(tk)
+            except Exception as e:  # noqa: BLE001
+                errs[tk] = type(e).__name__
+            if pause:
+                sleep(pause * 2)
+    return ({tk: got[tk] for tk in tickers if tk in got},
+            [f"{tk}: {errs[tk]}" for tk in tickers if tk in errs])
+
+
+_NETWORK_DOSSIER = dossier          # the real fetcher, before any test mock
 
 
 def _load(path):
@@ -664,6 +864,20 @@ def _load_cache() -> tuple:
     return out, built
 
 
+def _with_official_safe(assets: dict) -> dict:
+    """with_official, or the plain dossiers when official data is absent or
+    broken: a missing exchange file degrades one block, never the build."""
+    try:
+        import official
+        doc = official.load()
+        if not (doc.get("results") or doc.get("shareholding")):
+            return assets
+        return with_official(assets, doc, _cfg_all())
+    except Exception as e:  # noqa: BLE001
+        print(f"[lifecycle] official data not attached: {e}")
+        return assets
+
+
 def build(limit: int = 60) -> dict:
     tickers = select(limit)
     cache, built_at = _load_cache()
@@ -675,22 +889,25 @@ def build(limit: int = 60) -> dict:
     assets, fresh, cached, failed = {}, 0, 0, []
     stale = fresh_reporters()
     stamps = {}
+    use_cache = set()
     for tk in tickers:
         age_h = ((now - built_at[tk]).total_seconds() / 3600
                  if tk in built_at else 1e9)
-        if (tk in cache and tk not in stale
+        if (tk in cache and tk not in stale and current_method(cache[tk])
                 and age_h < cache_ttl_hours(tk, musts, cand_days)):
+            use_cache.add(tk)
+    # the names that need a fetch go through the pool; assets are then laid
+    # out in the original order, cached or fresh
+    got, failed = fetch_dossiers([tk for tk in tickers if tk not in use_cache])
+    for tk in tickers:
+        if tk in use_cache:
             assets[tk] = cache[tk]
             stamps[tk] = built_at[tk]
             cached += 1
-            continue
-        try:
-            assets[tk] = dossier(tk)
+        elif tk in got:
+            assets[tk] = got[tk]
             stamps[tk] = now
             fresh += 1
-        except Exception as e:                      # one bad ticker never
-            failed.append(f"{tk}: {type(e).__name__}")   # kills the run
-            continue
 
     # sector PE medians across whatever we could price — context the analyst
     # would otherwise have to guess at
@@ -741,7 +958,7 @@ def build(limit: int = 60) -> dict:
         "uncovered_holdings": uncovered,
         "fresh": fresh, "from_cache": cached, "failed": failed,
         "sector_pe_median": sector_pe,
-        "assets": assets,
+        "assets": _with_official_safe(assets),
         "how_to_read": (
             "PAST = what the business and the price actually did. "
             "PRESENT = valuation vs its own history and the sector, plus "
@@ -772,16 +989,64 @@ def build(limit: int = 60) -> dict:
     return doc
 
 
+def yahoo_quarter(ticker: str, tk=None) -> dict | None:
+    """Yahoo's newest quarter, in rupees, for the cross-check against the
+    exchange filing: {period_end, revenue, op_profit, pat}. Called only for
+    a ticker that HAS a filed quarter, so it costs nothing on most days."""
+    try:
+        if tk is None:
+            import yfinance as yf
+            tk = yf.Ticker(ticker)
+        # the filed figures are in rupees; a company whose Yahoo statements
+        # are in dollars (Infosys) is converted at the quarter-end rate, or
+        # not compared at all
+        info = tk.info or {}
+        fin = str(info.get("financialCurrency") or "INR").upper()
+        q = tk.quarterly_income_stmt
+        if q is None or getattr(q, "empty", True):
+            return None
+        col = sorted(q.columns)[-1]
+
+        rate = 1.0
+        if fin != "INR":
+            rate = fx_at(fx_history(fin, "INR"), str(col)[:10])
+            if not rate:
+                return None
+
+        def val(*names):
+            r = _row(q, *names)
+            v = _num(r.get(col)) if r is not None else None
+            return v * rate if v is not None else None
+        return {"period_end": str(col)[:10],
+                "revenue": val("Total Revenue", "Operating Revenue"),
+                "op_profit": val("Operating Income", "EBIT"),
+                "pat": val("Net Income", "Net Income Common Stockholders")}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def with_official(assets: dict, official_doc: dict, cfg: dict,
+                  yahoo_quarter_fn=None) -> dict:
+    """A COPY of the dossiers with filed results, shareholding and their
+    flags attached (official.py). A copy, because the dossiers are also the
+    20-hour cache: attaching in place would add the same flag again every
+    day the cache is reused."""
+    import copy
+    import official
+    out = copy.deepcopy(assets)
+    official.attach_to_dossiers(out, official_doc, cfg,
+                                yahoo_quarter_fn or yahoo_quarter)
+    return out
+
+
 # ------------------------------------------------- whole-universe dossiers
 UNIVERSE_CACHE = os.path.join(OUT, "lifecycle_universe.json")
 
 
 def universe_tickers(csv_path: str | None = None) -> list[str]:
     import csv
-    import yaml
     if csv_path is None:
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            csv_path = yaml.safe_load(f)["universe_india"]
+        csv_path = load_config()["universe_india"]
     with open(os.path.join(ROOT, csv_path)) as f:
         return [r["ticker"] for r in csv.DictReader(f) if r.get("ticker")]
 
@@ -794,18 +1059,17 @@ def universe(limit: int | None = None) -> dict:
     (7). Daily runs never call this; they refresh only holdings, the
     shortlist and fresh reporters through build(). Resumable: entries still
     inside the cache window are skipped, and progress is saved as it goes."""
-    import yaml
-    with open(os.path.join(ROOT, "config.yaml")) as f:
-        vcfg = (yaml.safe_load(f).get("value") or {})
+    vcfg = load_config().get("value") or {}
     ttl_h = 24 * float(vcfg.get("universe_cache_days", 7))
     store = _load("lifecycle_universe.json") or {}
     now = dt.datetime.now()
     tickers = universe_tickers()[:limit] if limit else universe_tickers()
     built = skipped = 0
     failed = []
-    for n, tk in enumerate(tickers, 1):
+    todo = []
+    for tk in tickers:
         old = store.get(tk)
-        if old and old.get("_built"):
+        if old and old.get("_built") and current_method(old):
             try:
                 age = (now - dt.datetime.fromisoformat(old["_built"])
                        ).total_seconds() / 3600
@@ -814,18 +1078,22 @@ def universe(limit: int | None = None) -> dict:
                     continue
             except ValueError:
                 pass
-        try:
-            d = dossier(tk)
-            d["_built"] = now.isoformat(timespec="seconds")
-            store[tk] = d
-            built += 1
-        except Exception as e:                       # one bad ticker never
-            failed.append(f"{tk}: {type(e).__name__}")   # stops the sweep
-        if n % 25 == 0:
-            with open(UNIVERSE_CACHE, "w") as f:
-                json.dump(store, f, default=str)
-            print(f"[lifecycle] universe {n}/{len(tickers)} "
-                  f"({built} built, {skipped} cached, {len(failed)} failed)")
+        todo.append(tk)
+    # batches of 25 through the pool, saved after each: still resumable
+    for i in range(0, len(todo), 25):
+        part = todo[i:i + 25]
+        got, bad = fetch_dossiers(part)
+        for tk in part:
+            if tk in got:
+                d = got[tk]
+                d["_built"] = now.isoformat(timespec="seconds")
+                store[tk] = d
+                built += 1
+        failed += bad
+        with open(UNIVERSE_CACHE, "w") as f:
+            json.dump(store, f, default=str)
+        print(f"[lifecycle] universe {skipped + i + len(part)}/{len(tickers)} "
+              f"({built} built, {skipped} cached, {len(failed)} failed)")
     with open(UNIVERSE_CACHE, "w") as f:
         json.dump(store, f, default=str)
     print(f"[lifecycle] universe done: {built} built, {skipped} cached, "

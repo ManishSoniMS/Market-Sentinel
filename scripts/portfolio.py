@@ -38,20 +38,20 @@ import sqlite3
 import sys
 
 import requests
-import yaml
 from dotenv import load_dotenv
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 DB = os.path.join(ROOT, "data", "portfolio.db")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 load_dotenv(os.path.join(ROOT, ".env"))
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT = str(os.environ.get("TELEGRAM_CHAT_ID", ""))
 API = f"https://api.telegram.org/bot{TOKEN}"
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+CFG = load_config()
 
 CRYPTO = {"BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "DOGE"}
 
@@ -190,6 +190,23 @@ def yahoo_sym(ticker: str) -> str:
     if row and row["yahoo"]:
         return row["yahoo"]
     return t + "-USD" if t in CRYPTO else t
+
+
+def held_prices(tickers: list, getter=None) -> dict:
+    """{yahoo symbol: last close} for holdings: the primary symbols in one
+    batched read, then the alternatives of the ones that did not resolve.
+    `getter(symbols) -> {symbol: close}` is injectable for tests."""
+    if getter is None:
+        import prices
+
+        def getter(syms):
+            return prices.last_close(syms)
+    last = dict(getter([yahoo_sym(t) for t in tickers]) or {})
+    alt = [c for t in tickers if yahoo_sym(t) not in last
+           for c in symbol_candidates(t)[1:]]
+    if alt:
+        last.update(getter(alt) or {})
+    return last
 
 
 def symbol_candidates(ticker: str) -> list[str]:
@@ -1387,6 +1404,29 @@ def realized_summary() -> dict:
 
 
 # ------------------------------------------------------------- positions
+def days_to_long_term(lots: list, ticker: str, currency: str,
+                      today: dt.date) -> int | None:
+    """Days until the nearest still-short-term lot turns long-term, or None.
+
+    The holding period comes from plan.py (asset_class / long_term_days), the
+    same source the tax maths uses: 365 days for Indian listed equity, 730
+    for foreign shares and non-equity (gold/silver) ETFs. This used to be a
+    hard-coded 365 for everything, so TATSILV showed "33d to long-term" with
+    almost 400 days actually left, and the analyst was told waiting would cut
+    the tax. Crypto has no long-term rate (Sec 115BBH): no countdown."""
+    plan = _plan()
+    klass = plan.asset_class(ticker, currency)
+    if klass == "crypto":
+        return None
+    lt = plan.long_term_days(klass)
+    to_ltcg = None
+    for l in lots:
+        d = lt - (today - dt.date.fromisoformat(l["date"])).days
+        if d > 0:
+            to_ltcg = d if to_ltcg is None else min(to_ltcg, d)
+    return to_ltcg
+
+
 def positions(with_prices: bool = True) -> list[dict]:
     conn = db()
     tickers = [r["ticker"] for r in
@@ -1403,12 +1443,7 @@ def positions(with_prices: bool = True) -> list[dict]:
         oldest = min(l["date"] for l in lots)
         today = dt.date.today()
         held = (today - dt.date.fromisoformat(oldest)).days
-        # nearest lot that will turn long-term
-        to_ltcg = None
-        for l in sorted(lots, key=lambda x: x["date"]):
-            d = 365 - (today - dt.date.fromisoformat(l["date"])).days
-            if d > 0:
-                to_ltcg = d if to_ltcg is None else min(to_ltcg, d)
+        to_ltcg = days_to_long_term(lots, t, lots[0]["currency"], today)
         out.append({
             "ticker": t, "qty": round(qty, 6), "avg_cost": round(avg, 4),
             "invested": round(cost, 2), "purpose": lots[-1]["purpose"],
@@ -1420,38 +1455,18 @@ def positions(with_prices: bool = True) -> list[dict]:
 
     if with_prices and out:
         try:
-            import yfinance as yf
-            syms = [yahoo_sym(p["ticker"]) for p in out]
-            data = yf.download(syms, period="5d", interval="1d",
-                               group_by="ticker", progress=False,
-                               auto_adjust=True)
+            # the shared price store (task 12): one batched read for every
+            # holding, then one for the .NS/.BO alternatives of the names
+            # that did not resolve. It used to be a download per symbol.
+            last = held_prices([p["ticker"] for p in out])
             for p in out:
                 px, source = None, None
+                base = yahoo_sym(p["ticker"])
                 for cand in symbol_candidates(p["ticker"]):
-                    try:
-                        if cand in getattr(data, "columns", []) or True:
-                            c = (data[cand]["Close"] if len(syms) > 1
-                                 else data["Close"]).dropna()
-                            if len(c):
-                                px = float(c.iloc[-1])
-                                source = ("live" if cand == yahoo_sym(p["ticker"])
-                                          else f"live:{cand}")
-                                break
-                    except Exception:  # noqa: BLE001
-                        continue
-                if px is None:                       # single-symbol retry
-                    for cand in symbol_candidates(p["ticker"]):
-                        try:
-                            h = yf.download(cand, period="5d", interval="1d",
-                                            progress=False, auto_adjust=True)
-                            if hasattr(h.columns, "levels"):
-                                h.columns = h.columns.get_level_values(0)
-                            c = h["Close"].dropna()
-                            if len(c):
-                                px, source = float(c.iloc[-1]), f"live:{cand}"
-                                break
-                        except Exception:  # noqa: BLE001
-                            continue
+                    if cand in last:
+                        px = last[cand]
+                        source = "live" if cand == base else f"live:{cand}"
+                        break
                 if px is None:                       # manual override
                     mp = manual_price(p["ticker"])
                     if mp:
@@ -1726,8 +1741,12 @@ def poll() -> None:
         row = conn.execute("SELECT v FROM pmeta WHERE k='offset'").fetchone()
         offset = int(row["v"]) if row else 0
         try:
+            # timeout 0 = a short poll: return what is already queued. A
+            # long-poll here (it was 10 s) waited the full 10 s on every
+            # run with no new messages, about 11 s of every morning run in
+            # out/usage.jsonl. Live replies are the listener's job.
             r = requests.get(f"{API}/getUpdates",
-                             params={"offset": offset + 1, "timeout": 10},
+                             params={"offset": offset + 1, "timeout": 0},
                              timeout=30)
             updates = r.json().get("result", [])
         except Exception as e:  # noqa: BLE001
@@ -1869,20 +1888,12 @@ def check() -> None:
     pos = positions(with_prices=False)
     ok_px, bad_px = [], []
     try:
-        import yfinance as yf
+        import prices                    # one batched read (task 12)
+        last = prices.last_close([yahoo_sym(p["ticker"]) for p in pos])
         for p in pos:
-            sym = yahoo_sym(p["ticker"])
-            try:
-                h = yf.download(sym, period="5d", interval="1d",
-                                progress=False, auto_adjust=True)
-                if hasattr(h.columns, "levels"):
-                    h.columns = h.columns.get_level_values(0)
-                px = float(h["Close"].dropna().iloc[-1])
-                p["_px"] = px
-                ok_px.append(p["ticker"])
-            except Exception:  # noqa: BLE001
-                p["_px"] = None
-                bad_px.append(p["ticker"])
+            px = last.get(yahoo_sym(p["ticker"]))
+            p["_px"] = px
+            (ok_px if px is not None else bad_px).append(p["ticker"])
     except Exception as e:  # noqa: BLE001
         print(f"  (price check skipped: {e})")
 

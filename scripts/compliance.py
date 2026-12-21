@@ -31,14 +31,14 @@ import os
 import sqlite3
 import sys
 
-import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 DB = os.path.join(ROOT, "data", "compliance.db")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 
-with open(os.path.join(ROOT, "config.yaml")) as f:
-    CFG = yaml.safe_load(f)
+CFG = load_config()
 ICFG = CFG.get("intl", {})
 COMP = ICFG.get("compliance", {})
 
@@ -69,14 +69,10 @@ def usdinr_rate() -> float:
     """Market rate. Official Schedule FA filing uses the SBI TT buying rate
     for each date; this is an approximation and is labelled as such."""
     try:
-        import yfinance as yf
-        h = yf.download("INR=X", period="5d", interval="1d",
-                        progress=False, auto_adjust=True)
-        if hasattr(h.columns, "levels"):
-            h.columns = h.columns.get_level_values(0)
-        c = h["Close"].dropna()
-        if len(c):
-            return float(c.iloc[-1])
+        import prices                    # the shared price store (task 12)
+        px = prices.last_close(["INR=X"])
+        if "INR=X" in px:
+            return px["INR=X"]
     except Exception:  # noqa: BLE001
         pass
     return 89.0

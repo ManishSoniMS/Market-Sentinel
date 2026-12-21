@@ -94,8 +94,10 @@ echo "── Data files ──────────────────�
 echo "── News feeds (sentiment layer) ────────────────────────"
 python3 - <<'PY' 2>/dev/null && ok "news feeds reachable" || bad "news feeds returned ZERO headlines" \
 "Sentiment layer is blind. Check internet/DNS; feeds are listed in config.yaml under news_feeds."
-import sys, yaml, requests, feedparser
-cfg = yaml.safe_load(open("config.yaml"))
+import sys, requests, feedparser
+sys.path.insert(0, "scripts")
+from config_loader import load
+cfg = load()
 H = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"}
 total = 0
 for f in cfg["news_feeds"]:
@@ -150,6 +152,37 @@ else
   echo "  ℹ️  No git repo — state is not backed up. See README 'State sync'."
 fi
 grep -q "^STATE_PASSPHRASE=..*" .env 2>/dev/null && ok "STATE_PASSPHRASE set" || bad "STATE_PASSPHRASE missing" "Add it to .env — the portfolio dump cannot be encrypted without it."
+
+echo "── Personal config (config.local.yaml) ─────────────────"
+# keys only, never values: this output gets pasted into chats and issues
+if [ -f config.local.yaml ]; then
+  if KEYS="$(python3 scripts/config_loader.py local-keys 2>&1)"; then
+    if [ -n "$KEYS" ]; then
+      ok "config.local.yaml overrides $(echo "$KEYS" | wc -l | tr -d ' ') key(s):"
+      echo "$KEYS" | sed 's/^/       /'
+    else
+      ok "config.local.yaml present, overrides nothing"
+    fi
+  else
+    bad "config.local.yaml cannot be read" "$(echo "$KEYS" | tail -1)"
+  fi
+  git ls-files --error-unmatch config.local.yaml >/dev/null 2>&1 \
+    && bad "config.local.yaml is TRACKED by git — your personal values are on GitHub" \
+           "git rm --cached config.local.yaml && commit" \
+    || ok "config.local.yaml is not tracked by git"
+else
+  echo "  ℹ️  No config.local.yaml — every value comes from config.yaml."
+  echo "     Personal values (capital, tax slab, broker) belong there:"
+  echo "     cp config.local.example.yaml config.local.yaml"
+fi
+
+echo "── Self-update ─────────────────────────────────────────"
+SU="$(bash scripts/self_update.sh --dry-run 2>&1)"
+echo "$SU" | sed 's/^/    /'
+[ -f data/.last_good_commit ] && ok "last verified code: $(cut -c1-7 data/.last_good_commit)" \
+  || echo "  ℹ️  No verified update yet (data/.last_good_commit appears after the first one)."
+[ -f data/.bad_commit ] && bad "remote code $(cut -c1-7 data/.bad_commit) failed its self-tests here" \
+  "Push a fix from the Mac; the phone keeps running the last good code until then."
 
 echo "── Scheduler (check from TERMUX side, not Ubuntu) ─────"
 echo "  ℹ️  cron runs in Termux, not in here. In Termux run: crontab -l"

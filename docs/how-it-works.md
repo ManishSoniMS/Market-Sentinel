@@ -86,6 +86,13 @@ and checks whether even that passes. A name that cannot is not researched,
 and the funnel shows the count as `pre_gate`. Holdings, open calls, value
 candidates and fresh reporters are never pre-gated.
 
+The pre-gate also runs a **shadow** check that changes nothing: for each
+candidate, could a trade work over the live 21-day window, and over
+`max_hold_days.trade_long` (40 days)? The counts go into `out/pre_gate.json`
+and each day's funnel line, and the weekly sums them. Switching a longer
+trade window on would change which ideas get published, so it is the
+owner's decision and a ruleset bump, never the code's.
+
 **Station 3 — The background check.** For each survivor, it pulls several
 years of financial statements and computes what the business has actually
 done: were revenues and profits growing, are margins improving or shrinking,
@@ -219,6 +226,93 @@ review, the news sources, or the model that does the main analysis. See
 
 # Part 2 — Technical detail
 
+## World news, flows and official data
+
+Most of what moves Indian prices starts outside India, and reaches it
+through a handful of channels:
+
+| World event                            | How it reaches India                                     | Who feels it                                             |
+|----------------------------------------|----------------------------------------------------------|----------------------------------------------------------|
+| Fed rates, US yields, strong dollar    | Foreign investors pull money out of India; rupee weakens | Whole market, banks, rate-sensitives                     |
+| Oil supply (Middle East, OPEC, Russia) | India imports most of its crude                          | Oil marketers, paints, airlines, tyres, inflation, rupee |
+| US tariffs and trade policy            | Export demand                                            | IT services, pharma, textiles, auto parts, chemicals     |
+| China growth, stimulus, dumping        | Metal prices; supply-chain shifts                        | Metals, chemicals, solar, electronics                    |
+| Geopolitical shocks                    | Risk-off, gold up                                        | Market-wide; defence; gold                               |
+| US tech and AI cycle                   | Outsourcing demand, valuations                           | IT services                                              |
+
+It runs the other way too: Indian policy and RBI moves barely move US prices,
+but they move the rupee, which changes the rupee value of every US holding.
+
+**The news pipeline (`news.py`, no model).** More feeds would mean more
+tokens if the analyst read them raw, so Python sorts first:
+
+1. *Collect* every feed in `news_feeds` (Indian markets, crypto) and
+   `news_feeds_world` (Google News searches such as "Federal Reserve" or
+   "US tariffs India" in the Indian and US editions, plus public publisher
+   feeds), one request at a time per host, dropping entries older than 36
+   hours. Every feed's result is logged.
+2. *Deduplicate*: the same story runs in many feeds. Headlines are grouped
+   by word overlap; each story keeps its distinct outlets. More outlets
+   means a bigger story.
+3. *Tag* each story with the channels in `news_channels` (keyword groups ->
+   channel -> Indian and US sectors), and with any holding, open call, value
+   candidate or shortlist name it mentions. A company name matches only as
+   a proper noun, and only by words a headline would use ("Bank of
+   Maharashtra", never "Bank of"); a ticker of fewer than three letters
+   never matches.
+4. *Score* (outlets x recency x channel/holding weights) and write the top
+   `news_max_clusters` to `out/news.json`, each with up to three links.
+
+`out/news.json` also carries GDELT news volume and tone for a few saved
+geopolitical queries, and the central-bank and US data dates for the days
+ahead from `calendar/global_events.yaml` (tracked; it needs updating each
+January, and says so when it no longer covers the window). The analyst brief
+carries the stories, trimmed to the run's own market's sectors.
+
+**Prices that carry world news.** `market_context.json` gains `world`: the US
+10-year yield, dollar index, Brent, gold, India VIX, US VIX and USD/INR, each
+with level and 1-day and 5-day change (a yield also in basis points), read
+through the price store. And `flows`: foreign (FII/FPI) and domestic (DII)
+net buying in Indian cash markets, kept as a 20-day history in
+`data/flows.json` with totals and streaks computed by Python. When the flows
+source is not allowed (see below), `flows.available` is false and `note`
+says why; the analyst then says "flows unavailable" and never estimates.
+
+**What the analyst does with it.** All three prompts have a WORLD step
+before any idea: name the 1-3 developments that matter today, each with its
+channel and the sectors and holdings it affects; every idea and holding
+verdict says whether a world factor helps or hurts it (`world_factor`, "none"
+is valid); and no world number may appear that is not in
+`market_context.json` or `news.json`. The report shows it as the 🌍 WORLD
+block ([reports.md](reports.md#the-world-block)).
+
+**The fetch policy (`fetch.py`).** Every automated request to a data
+website goes through one door, which refuses unless the domain is on
+`scrape.allowed_domains` with a one-line reason; obeys that host's
+robots.txt (unreadable means refuse); makes one request at a time per host,
+at least `min_gap_s` apart; caches everything for the day; and on a 403 or
+429 stops that host for the rest of the day instead of retrying. Redirects
+are followed by hand so every hop is checked. There is no browser, no
+stealth mode, no challenge solving and no proxy: a site that walls off
+scripts has said no, and a self-test fails if any of that appears in the
+code.
+
+**Official exchange data (`official.py`).** The better data for Indian
+companies is what the exchanges publish: results as filed (XBRL), FII/DII
+flows, quarterly shareholding, bulk and block deals, and the daily price
+file. `official.py` has the parsers and the checks: a filed quarter that
+differs from Yahoo's (in the dossier) or from the analyst's reported figure
+(in the results block) by more than `results_diff_pct` is flagged, with the
+filed number preferred; a promoter pledge rising or a promoter holding
+falling by a point or more becomes a dossier flag; deals in a watched name
+are tagged; an exchange close more than `close_diff_pct` from Yahoo's is
+listed. As shipped, none of these sources is fetched: NSE's terms of use
+prohibit systematic or automated collection, BSE answers scripts with 403,
+and NSDL's FPI pages have no terms covering automated access. Each is listed
+under `scrape.not_allowed` with its reason, and `python3 scripts/official.py
+status` prints them. Allowing one is the owner's decision, after reading the
+site's terms; the code then works without further change.
+
 ## Architecture
 
 Three processes, no server, no database server, no web framework.
@@ -237,11 +331,16 @@ Three processes, no server, no database server, no web framework.
                               ▼
 ┌─ Ubuntu (proot container) ─────────────────────────────────────┐
 │                                                                │
+│  self_update.sh ──────── pull verified code from GitHub, or    │
+│         │                keep the last good (writer only)      │
 │  tests/run_tests.py ──── fail closed on critical failures      │
 │         │                                                      │
 │  screener.py ─────────▶ out/market_context.json                │
 │         │               out/shortlist.json                     │
+│  official.py ─────────▶ out/official.json (fetch.py policy)    │
 │  lifecycle.py ────────▶ out/lifecycle.json                     │
+│  news.py ─────────────▶ out/news.json (+ market_context heads) │
+│  brief.py ────────────▶ out/analyst_brief.json                 │
 │  portfolio.py export ─▶ out/portfolio.json                     │
 │  risk.py analyse ─────▶ out/risk.json                          │
 │  intl.py analyse ─────▶ out/intl.json                          │
@@ -274,6 +373,8 @@ irrelevant at this scale.
 |-------------------------------------|------------------------------|-----------------------------------------------|
 | Which stocks are interesting        | `screener.py`                | Mechanical, reproducible, no judgement needed |
 | Multi-year fundamentals             | `lifecycle.py`               | API data; the model would hallucinate figures |
+| Collecting, deduplicating, tagging news | `news.py`                | Mechanical; keeps raw feeds out of the prompt |
+| Which world events matter today     | Claude                       | Needs judgement                               |
 | News, sentiment, rumour credibility | Claude                       | Needs language understanding                  |
 | Thesis, entry/stop/target levels    | Claude                       | Needs judgement                               |
 | Whether those levels are sane       | `costs.py`                   | Must be unarguable                            |
@@ -300,7 +401,10 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 
 | Script                | Role                                                                                                                                                                                                                                                                                                     |
 |-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `screener.py`         | Downloads 1y OHLCV for the universe, computes RSI/ATR/SMA/volume metrics, scores a TRADE and an INVEST score per name, writes the shortlist. Also builds market context: indices, commodities, crypto, RSS headlines, and a **per-market regime** (India from NIFTY, US from S&P 500).                   |
+| `screener.py`         | Downloads 1y OHLCV for the universe, computes RSI/ATR/SMA/volume metrics, scores a TRADE and an INVEST score per name, writes the shortlist. Also builds market context: indices, world levels (yields, dollar, oil, gold, VIX, USD/INR), FII/DII flows, commodities, crypto, and a **per-market regime** (India from NIFTY, US from S&P 500). |
+| `news.py`             | Collects every news feed, deduplicates headlines into stories, tags each with its transmission channel, sectors and the holdings it names, scores them, adds GDELT tone and the global events ahead: `out/news.json`. |
+| `fetch.py`            | The one door for automated data collection: domain allowlist with reasons, robots.txt, one polite request at a time per host, daily cache, stop on 403/429. |
+| `official.py`         | Official exchange data through `fetch.py`: FII/DII flows, filed results (XBRL), shareholding and pledge flags, bulk and block deals, exchange-close cross-check. |
 | `value.py`            | Value screen over the whole India universe: durability, ROE, debt/equity (not for banks), cash flow, valuation against the name's own history; fair-value range, after-tax upside, staged-buying plan; target-weight rebalance lines for gold and silver. Writes `out/value.json`. |
 | `lessons.py`          | Reads `data/lessons.md` (never edits it): each lesson's date, evidence count and regime state(s); flags unscoped and stale (older than 8 weeks) lessons. |
 | `lifecycle.py`        | Per-asset dossier: revenue/profit trajectory, margin direction, loss years, one-off-profit detection, max drawdown and recovery months, valuation vs the asset's own 5y median, sector PE median, debt direction, interest coverage, consensus spread, and an 8-component durability score. Cached ~20h. |
@@ -320,6 +424,9 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 | `ipo_doc.py`          | Downloads each live issue's RHP, locates its standard sections, checks every analyst fact against the page it cites, converts units to ₹ crore, computes P/E and pre-IPO markup, and caps an unverified `APPLY` at `NEUTRAL`.                                                                           |
 | `market_calendar.py`  | NSE/NYSE open/closed, the US session in IST, and the DST-aware slot gate. NYSE holidays are **computed from rules**, not read from a list.                                                                                                                                                               |
 | `send_telegram.py`    | Renders each report type; chunks on line boundaries so HTML tags never split; non-zero exit on delivery failure.                                                                                                                                                                                         |
+| `self_update.py`      | First step of every run on the writer: run lock, clean-tree and branch checks, fetch, fast-forward or a rebase of the phone's state-only commits, `pip install` on a changed `requirements.txt`, the critical self-tests on the new code, rollback to the last good commit with a Telegram alert. |
+| `config_loader.py`    | The one config reader: `config.yaml` with the gitignored `config.local.yaml` (your capital, slab, broker) deep-merged over it. |
+| `prices.py`           | `data/prices.db`, the one price store. The screener backfills a year once and then fetches only new days; every other script reads through `frames()` / `last_close()`, batched, and a name refreshed within `fresh_minutes` costs no request. |
 | `state.py`, `sync.sh` | Text dumps of the databases, AES-256 encryption of the holdings dump, push/pull against a private git repo.                                                                                                                                                                                              |
 | `doctor.sh`           | Environment, packages, network, secrets, delivery, data, self-test, git and scheduler checks, each with its exact fix.                                                                                                                                                                                   |
 
@@ -368,7 +475,31 @@ and upside above their minimums, cheap against its own history, and a
 thesis-break sentence. The market regime does not block it. Buying is staged
 (40/30/30 at 0, 5 and 10% below the publication price, or after 30 days),
 sized from planning capital with a per-name cap; the total-book cap only flags.
-Each tranche is tracked on its own against NIFTY 50.
+Each tranche is tracked on its own against NIFTY 50, with the NIFTY close
+stored the moment the tranche fills.
+
+**How the fair value is built.** The own-history median P/E leaves out
+any year whose EPS was below `value.min_eps_ratio_for_pe` (0.6) of the
+latest full year, and needs `value.min_pe_years` (3) years left, or there is
+no median and no fair value. A collapsed-profit year has a huge P/E, and its
+median times today's recovered EPS overstates value: Lupin's 5-year median
+came out at 32.9 because of FY23 (P/E 67) and FY24 (P/E 38), and the screen
+showed +125%. Each dossier keeps the yearly EPS, price and P/E with the reason
+a year was left out (`present.pe_history`). Cyclicals (sectors in
+`value.cyclical_sectors`, or an industry matching
+`value.cyclical_industry_words`: metals, mining, aluminium, steel, copper,
+coal) are valued on the **average EPS of the years on file**, not the
+latest, and the card says `cyclical — normalised EPS`. Finally, an after-tax
+upside above `value.max_plausible_upside_pct` (60%) is more often a
+distorted fair value than a bargain: the idea goes to YOUR CALL with the
+reason `fair value likely distorted (+X%)` instead of the value book. A
+dossier cached before this method carries no `pe_method` marker; it gets no
+fair value (rule `pe_history_stale`) and the next build refetches it.
+
+The rule is strict on fast growers. Earlier years below 0.6x of today's
+EPS are left out, so a business that grew quickly (Kalpataru: EPS 25.8 to
+60.9 in four years) has too few years left and gets no fair value. That is
+the price of never paying for a median inflated by small early earnings.
 
 ### Two kinds of gates
 
@@ -389,6 +520,15 @@ Ticket size follows capital: `plan.effective_capital()` × the idea's own
 ticket. This changed which ideas pass the net-profit gate, so
 `ruleset_version` became `v2.7`; the v2.6 sample stays in the all-time and
 by-epoch scorecard lines.
+
+`v2.8` changed the value screen. A company whose statements are filed in
+another currency than its share price (Infosys: USD statements, INR price)
+now has its historic earnings converted at each year-end rate before its
+own-history P/E is computed; before, INFY's came out at 1714.5 and it read as
+"cheap vs own history". And an own-history median P/E above
+`value.max_own_median_pe` (200) fails the new `own_pe_implausible` rule:
+such a figure is bad data, or a company whose early earnings were too small
+for its own history to mean anything (Nykaa, Eternal).
 
 ### The post-earnings setup
 
@@ -424,6 +564,16 @@ rather than the idea being dropped.
 **Net-edge gate** — costs and tax are subtracted first; what remains must
 clear `min_net_target_pct` (3% India, effectively 5% for US where FX adds ~2%
 round-trip) and a minimum net reward-to-risk of 1.2.
+
+**The loss side gets its real tax credit.** A win is taxed, so a loss should
+be credited with the tax it would actually save, and only that. The credit is
+the year's tax with and without the loss at the stop (`plan.tax_on()` over
+`plan.realised_this_fy()`), so a short-term loss offsets short-term gains
+first and then long-term, after the Sec 112A allowance. With no realised gains
+this year the credit is zero, and the reward-to-risk is exactly what it was.
+Crypto losses and intraday short losses get no credit (Sec 115BBH; speculative
+losses offset only speculative income). If the portfolio book cannot be read,
+there is no credit.
 
 **Regime gate, per market** — if a market's own index is below a falling
 50DMA, no new swing longs *in that market*. India is judged on NIFTY, the US
@@ -499,7 +649,8 @@ of damage; each produced plausible, wrong output.
 So robustness here means making wrong answers loud:
 
 - **The self-test suite** runs before anything expensive, in both run scripts and in
-  the doctor. No network, no dependencies, and they never touch real data.
+  the doctor. Its critical tier also gates every code update the phone pulls:
+  new code that fails it is rolled back before the run uses it. No network, no dependencies, and they never touch real data.
 - **Two severity tiers.** *Critical* failures (wrong arithmetic, broken
   delivery) stop the run and publish nothing. *Advisory* failures (setup,
   hygiene) never block a report — they ride along into the Telegram message
@@ -523,6 +674,7 @@ So robustness here means making wrong answers loud:
 | `data/lessons.md`     | Post-mortem lessons, max 10 active          | Yes                                            |
 | `data/universe_*.csv` | Screening universes                         | No — regenerable                               |
 | `data/prices.db`      | Daily price history, one year per ticker    | No — regenerable, delete freely                |
+| `data/flows.json`     | FII/DII history, last 20 days               | No — rebuilds by waiting                       |
 | `out/*`               | Reports, logs, JSON handoffs                | No — regenerable                               |
 | `.env`                | Bot token, passphrase                       | **Never** — gitignored by design               |
 
@@ -537,6 +689,14 @@ entered.
   historical reconstruction leaks future information. An encouraging but
   meaningless number is worse than no number.
 - **More data sources.** The constraint is judgement quality, not data volume.
+  World news was added in v3.19 only because Python filters it to a
+  capped list of stories before the analyst sees any of it.
+- **Scrapling (v3.19).** Its base package is only an HTML parser; even its
+  plain HTTP fetcher sits in the `fetchers` extra, which installs
+  Playwright, a patched stealth browser and browser fingerprinting. That is
+  heavy for the phone and the stealth part is exactly what this project will
+  not use, and every source here is CSV, JSON, XML or RSS, which needs no
+  HTML parser. `requests` stays, behind `fetch.py`, so it can be swapped.
 - **Automatic execution.** At a 41% hit rate, nothing here has earned the
   right to place an order.
 - **Enforcing the portfolio cap by censoring ideas.** Tried, reverted. The

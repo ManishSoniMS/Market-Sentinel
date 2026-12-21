@@ -3,7 +3,9 @@
 # A/B check: the OLD pipeline (a previous commit, in its own git worktree and
 # its own out/ and data/) against the NEW one (this working tree, copied),
 # on the same day, with --force. Compares the DETERMINISTIC parts only:
-# screener scores and shortlist, regimes, and what the pre-gate removes. LLM
+# screener scores and shortlist, regimes, then (task 12) the earnings scan's
+# reporters, lifecycle dossier values on a cold cache (which also times the
+# sequential build against the pooled one) and the value screen. LLM
 # output differs between any two runs, so it is tracked over a week instead
 # (see docs/operations.md, "Resource use").
 #
@@ -18,6 +20,9 @@ cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 [ -f .venv/bin/activate ] && source .venv/bin/activate
 OLD_REF="${1:-HEAD}"
+# measure real fetches: the freshness window would serve the second screener
+# run entirely from the store and hide what an incremental fetch costs
+export MS_PRICE_FRESH_S=0
 TMP="$(mktemp -d)"
 trap 'git worktree remove --force "$TMP/old" >/dev/null 2>&1; rm -rf "$TMP"' EXIT
 
@@ -25,10 +30,14 @@ echo "[ab] old = $OLD_REF (worktree), new = working tree (copy)"
 git worktree add --detach "$TMP/old" "$OLD_REF" >/dev/null 2>&1 \
   || { echo "[ab] cannot create a worktree for $OLD_REF"; exit 1; }
 mkdir -p "$TMP/new"
-cp -R scripts config.yaml "$TMP/new/"
+cp -R scripts config.yaml calendar "$TMP/new/"
 for t in old new; do
   mkdir -p "$TMP/$t/data" "$TMP/$t/out"
   cp data/universe_*.csv data/*holidays*.csv "$TMP/$t/data/" 2>/dev/null
+  # an old ref from before calendar/ existed reads the NSE list from data/
+  cp calendar/*.csv "$TMP/$t/data/" 2>/dev/null
+  # personal overrides apply to both sides equally (gitignored, may be absent)
+  [ -f config.local.yaml ] && cp config.local.yaml "$TMP/$t/"
 done
 
 secs() { local t0; t0=$(date +%s); "$@" >"$TMP/last.log" 2>&1; echo $(( $(date +%s) - t0 )); }
@@ -102,7 +111,67 @@ cmp("backfill   ", old_sl, new1)
 regimes("backfill   ", old_cx, new1cx)
 cmp("incremental", old_sl, new2)
 regimes("incremental", old_cx, new2cx)
-print("RESULT:", "no unexplained difference" if not bad else
+print("RESULT (screener):", "no unexplained difference" if not bad else
       f"{bad} difference(s) - read the lines above before keeping the cache")
 sys.exit(1 if bad else 0)
 PY
+RC_SCREEN=$?
+
+# ---- downstream deterministic outputs (task 12): earnings scan, lifecycle
+#      dossiers (cold cache: this also times the sequential build against the
+#      pooled one) and the value screen, each tree on its own shortlist.
+echo
+# production behaviour from here on: stages share the screener's fresh rows
+unset MS_PRICE_FRESH_S
+for t in old new; do
+  (cd "$TMP/$t" && rm -f out/lifecycle_cache.json out/lifecycle.json)
+done
+E_OLD=$(cd "$TMP/old" && secs python3 scripts/earnings.py scan)
+E_NEW=$(cd "$TMP/new" && secs python3 scripts/earnings.py scan)
+L_OLD=$(cd "$TMP/old" && secs python3 scripts/lifecycle.py build)
+L_NEW=$(cd "$TMP/new" && secs python3 scripts/lifecycle.py build)
+V_OLD=$(cd "$TMP/old" && secs python3 scripts/value.py)
+V_NEW=$(cd "$TMP/new" && secs python3 scripts/value.py)
+echo "wall time (s): earnings old=$E_OLD new=$E_NEW | lifecycle build old=$L_OLD new=$L_NEW | value old=$V_OLD new=$V_NEW"
+OLD="$TMP/old/out" NEW="$TMP/new/out" python3 - <<'PY'
+import json, os, sys
+def j(side, name):
+    try:
+        return json.load(open(os.path.join(os.environ[side], name)))
+    except Exception:
+        return None
+bad = 0
+def say(ok, text):
+    global bad
+    bad += 0 if ok else 1
+    print(f"  {text}  {'OK' if ok else 'DIFFERS'}")
+
+eo, en = j("OLD", "earnings.json") or {}, j("NEW", "earnings.json") or {}
+ro = sorted(r.get("ticker") for r in eo.get("reporters") or [])
+rn = sorted(r.get("ticker") for r in en.get("reporters") or [])
+say(ro == rn, f"earnings reporters: old={ro[:6]} new={rn[:6]}")
+
+lo = (j("OLD", "lifecycle.json") or {}).get("assets") or {}
+ln = (j("NEW", "lifecycle.json") or {}).get("assets") or {}
+say(list(lo) == list(ln), f"lifecycle assets: {len(lo)} vs {len(ln)}, same order")
+diff = []
+for t in set(lo) & set(ln):
+    a, b = lo[t], ln[t]
+    if (a.get("durability") or {}).get("score") != (b.get("durability") or {}).get("score"):
+        diff.append(f"{t}.durability")
+    if len(a.get("flags") or []) != len(b.get("flags") or []):
+        diff.append(f"{t}.flags")
+    pa, pb = (a.get("present") or {}).get("pe"), (b.get("present") or {}).get("pe")
+    if (pa is None) != (pb is None) or (pa and abs(pa - pb) > abs(pa) * 0.01):
+        diff.append(f"{t}.pe")
+say(not diff, f"lifecycle values (durability, flags, PE within 1%): {diff[:6]}")
+
+vo = [c.get("ticker") for c in (j("OLD", "value.json") or {}).get("candidates") or []]
+vn = [c.get("ticker") for c in (j("NEW", "value.json") or {}).get("candidates") or []]
+say(vo == vn, f"value candidates: old={vo[:6]} new={vn[:6]}")
+print("RESULT (downstream):", "no unexplained difference" if not bad else
+      f"{bad} difference(s) - read the lines above")
+sys.exit(1 if bad else 0)
+PY
+RC_DOWN=$?
+[ "$RC_SCREEN" -eq 0 ] && [ "$RC_DOWN" -eq 0 ]

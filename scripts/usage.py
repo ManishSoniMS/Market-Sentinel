@@ -44,6 +44,8 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402  (config.yaml + config.local.yaml)
 OUT = os.path.join(ROOT, "out")
 LOG = "usage.jsonl"
 RUN = "usage_run.json"
@@ -291,9 +293,7 @@ def max_turns(kind: str, out: str | None = None) -> int:
     """The --max-turns for a run kind: config ceiling (usage.max_turns),
     tightened by turns_for() when usage.auto_turns is on."""
     try:
-        import yaml
-        with open(os.path.join(ROOT, "config.yaml")) as f:
-            cfg = yaml.safe_load(f) or {}
+        cfg = load_config()
     except Exception:  # noqa: BLE001
         cfg = {}
     u = cfg.get("usage") or {}
@@ -302,6 +302,24 @@ def max_turns(kind: str, out: str | None = None) -> int:
     if not u.get("auto_turns", False):
         return ceiling
     return turns_for(kind, ceiling, int(u.get("auto_turns_min_runs", 5)), out)
+
+
+def slowest_stages(n: int = 5, last: int = 10,
+                   out: str | None = None) -> dict:
+    """{kind: [(stage, avg_s, max_s, runs)]}: the `n` slowest stages per run
+    kind, averaged over that kind's last `last` runs (task 12: measure
+    before optimising, and fix what this table names, slowest first)."""
+    res = {}
+    for kind in sorted({r.get("kind") for r in runs(out) if r.get("kind")}):
+        agg = {}
+        for r in runs(out, kind)[-last:]:
+            for st in r.get("stages") or []:
+                if isinstance(st.get("s"), (int, float)):
+                    agg.setdefault(st["name"], []).append(float(st["s"]))
+        rows = [(name, sum(v) / len(v), max(v), len(v))
+                for name, v in agg.items()]
+        res[kind] = sorted(rows, key=lambda x: -x[1])[:n]
+    return res
 
 
 def show(out: str | None = None) -> str:
@@ -330,6 +348,14 @@ def show(out: str | None = None) -> str:
                 f" turns, "
                 f"{fmt_tokens(_avg([(r.get('claude') or {}).get('tokens') for r in ks]))}"
                 f" tokens")
+    for kind, rows_ in slowest_stages(out=out).items():
+        if not rows_:
+            continue
+        lines.append(f"slowest stages, {kind} (avg of last "
+                     f"{min(10, len(runs(out, kind)))} runs):")
+        for name, avg, mx, nruns in rows_:
+            lines.append(f"  {name:<24} avg {avg:6.1f}s  max {mx:6.1f}s  "
+                         f"({nruns} runs)")
     return "\n".join(lines)
 
 
