@@ -515,7 +515,7 @@ in `data/calls.db` is `post_earnings` or `general` (old rows are `general`);
 ### Measurement
 
 ```yaml
-ruleset_version: "v2.8"      # bump ONLY when rules change what gets published
+ruleset_version: "v2.9"      # bump ONLY when rules change what gets published
 ```
 
 ### Sizing

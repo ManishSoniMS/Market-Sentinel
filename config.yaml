@@ -32,7 +32,10 @@ max_hold_days:
 
 # Ruleset epoch. Bump this whenever rules change materially — the scorecard
 # then reports THIS epoch separately, while all-time history is preserved.
-ruleset_version: "v2.8"   # v2.8: value screen: statement-currency fix for
+ruleset_version: "v2.9"   # v2.9: forbidden instruments (invariant 9) are now
+                          #   dropped from published ideas, not only from
+                          #   near-misses (selection changed).
+                          # v2.8: value screen: statement-currency fix for
                           #   own-history P/E (INFY) and the own_pe_implausible
                           #   rule (selection changed).
                           # v2.7: ticket size follows real capital, so the

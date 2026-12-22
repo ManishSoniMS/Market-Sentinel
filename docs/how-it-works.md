@@ -542,9 +542,14 @@ calls so the scorecard can tell whether a gate is too strict.
 
 **Owner's-choice limits** are about how much money and how many positions:
 the portfolio governor, `max_alloc_pct_per_*`, the IPO budget, concentration.
-They never hide an idea; they attach a flag. Hard invariants (F&O, leverage,
-penny stocks, leveraged or inverse ETFs, pending fraud or regulatory action)
-belong to neither kind and are never shown.
+They never hide an idea; they attach a flag.
+
+**The invariant gate** (`invariant`, v3.23) belongs to neither kind. F&O,
+MCX, leveraged or inverse products, penny stocks (under Rs 50 or $5) and
+multi-day equity shorts are dropped from every section before any other gate,
+published or not, and never reach YOUR CALL. A pending fraud or regulatory
+action additionally keeps an idea out of YOUR CALL; that check matches
+keywords in free text, so it does not drop published ideas.
 
 Ticket size follows capital: `plan.effective_capital()` × the idea's own
 `alloc_pct`, within the floor and cap, and the cost model is evaluated at that
@@ -560,6 +565,10 @@ own-history P/E is computed; before, INFY's came out at 1714.5 and it read as
 `value.max_own_median_pe` (200) fails the new `own_pe_implausible` rule:
 such a figure is bad data, or a company whose early earnings were too small
 for its own history to mean anything (Nykaa, Eternal).
+
+`v2.9` made the invariant gate apply to published ideas. Before, it ran only
+on near-misses, so a penny stock or a leveraged ETF that cleared the quality
+gates would have been published.
 
 ### The post-earnings setup
 

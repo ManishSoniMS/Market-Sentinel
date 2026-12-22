@@ -163,7 +163,8 @@ ENDORSED. They are tracked as paper calls (`tier near_miss`) and reported
 separately; the weekly review says when 20+ closed near-misses beat the
 published ideas, which would mean a gate is too strict. Anything breaking a
 hard invariant (F&O, leverage, penny stocks, leveraged or inverse ETFs,
-pending fraud or regulatory action) never appears here. Owner's-choice limits
+multi-day equity shorts, pending fraud or regulatory action) never appears
+here. Owner's-choice limits
 (book full, allocation cap, IPO budget, concentration) never hide an idea;
 they attach a flag to its card.
 
@@ -356,7 +357,8 @@ Then the per-candidate stages: `regime`, `lesson` (a rule in
 `data/lessons.md`, cited by number), `theme_cap`, `catalyst`, `valuation`,
 `geometry`, `news`, `fx_cost`.
 
-Gate labels you may see: `no setup could pass at this volatility` (`pre_gate`,
+Gate labels you may see: `forbidden instrument or trade type` (`invariant`,
+v3.23), `no setup could pass at this volatility` (`pre_gate`,
 v3.18: removed by Python before Claude researched it, and counted in the funnel
 so screened → pre-gate → considered adds up), `post-earnings setup rules not met` (v3.14),
 `label didn't match holding period`, `target

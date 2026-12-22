@@ -3191,6 +3191,36 @@ def quality_failure_goes_to_your_call_section():
 
 
 @test
+def published_ideas_never_include_forbidden_instruments():
+    """The invariant check ran on near-misses only, so a Rs 30 stock or a 3x
+    ETF that cleared every quality gate was published."""
+    import tempfile
+    c = load("costs")
+
+    def clean(**kw):   # levels that clear every quality gate
+        base = dict(entry_zone=[99.0, 100.0], stop_loss=94.5,
+                    target_1=111.0, current_price=104.0, atr_pct=3.0)
+        base.update(kw)
+        return _good(**base)
+
+    penny = clean(ticker="PENNY.NS", entry_zone=[29.0, 30.0],
+                  stop_loss=28.35, target_1=33.4, current_price=31.0)
+    etf = clean(ticker="TQQQ", currency="USD", section="invest",
+                horizon="6-12 months", validity_days=15,
+                entry_zone=[78.0, 79.0], stop_loss=74.2, target_1=95.0,
+                current_price=81.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = _run_enrich(tmp, [clean(ticker="OK.NS"), penny, etf])
+        eq([i["ticker"] for i in rep["ideas"]], ["OK.NS"],
+           str(rep.get("cost_filtered_out")))
+        eq(rep["near_misses"], [], "never offered as your call either")
+        dropped = rep["cost_filtered_out"]
+        eq(len(dropped), 2, str(dropped))
+        true(all(c.gate_of(d) == "invariant" for d in dropped), str(dropped))
+    true("invariant" in c.GATE_LABELS)
+
+
+@test
 def near_miss_never_includes_hard_invariant_breaks():
     import tempfile
     c = load("costs")
