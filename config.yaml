@@ -32,7 +32,10 @@ max_hold_days:
 
 # Ruleset epoch. Bump this whenever rules change materially — the scorecard
 # then reports THIS epoch separately, while all-time history is preserved.
-ruleset_version: "v2.8"   # v2.8: value screen: statement-currency fix for
+ruleset_version: "v2.9"   # v2.9: forbidden instruments (invariant 9) are now
+                          #   dropped from published ideas, not only from
+                          #   near-misses (selection changed).
+                          # v2.8: value screen: statement-currency fix for
                           #   own-history P/E (INFY) and the own_pe_implausible
                           #   rule (selection changed).
                           # v2.7: ticket size follows real capital, so the
@@ -490,12 +493,14 @@ world_levels:
 # and obeyed; one request at a time per domain, min_gap_s apart; everything
 # is cached for the day; a 403 or 429 stops that domain for the day.
 scrape:
-  user_agent: "MarketSentinel/3.19 (personal research; one request at a time)"
+  user_agent: "MarketSentinel/3.21 (personal research; one request at a time)"
   min_gap_s: 2
   timeout_s: 30
   allowed_domains:
     - {domain: "api.gdeltproject.org", gap_s: 6,
        why: "public API offered for programmatic queries; asks for one request per 5 s"}
+    - {domain: "mcp.nseindia.in", gap_s: 1,
+       why: "NSE's own MCP servers, published for third-party applications and AI systems to read exchange data for informational, non-commercial use (nseindia.in/nse-mcp, checked Dec 2026; clauses quoted in docs/sources.md)"}
   # Checked and NOT allowed. Listed so nobody re-adds them without reading why.
   # Adding one to allowed_domains (here or in config.local.yaml) is the
   # owner's decision, after reading the site's terms.
@@ -503,6 +508,7 @@ scrape:
     - {domain: "www.nseindia.com", why: "NSE terms of use (checked Dec 2026) prohibit systematic or automated data collection, including scraping and data extraction"}
     - {domain: "www.nseindia.in", why: "NSE redirects www.nseindia.com here; same terms"}
     - {domain: "nsearchives.nseindia.com", why: "NSE archive files are published for download, but NSE's terms prohibit automated collection in relation to its website; owner to decide"}
+    - {domain: "www.scmp.com", why: "task 15 Step 0 (Dec 2026): SCMP terms 3.2.1 prohibit any automated system (crawlers, scrapers) from accessing its content for any purpose, and forbid RAG and AI use; its RSS page carries no separate permission. robots.txt does not disallow /rss, but the terms still apply"}
     - {domain: "api.bseindia.com", why: "answers scripts with 403 Access Denied (an anti-bot wall)"}
     - {domain: "www.fpi.nsdl.co.in", why: "daily FPI flows (SEBI-mandated public disclosure), but its terms limit use to the named user and say nothing on automated access, and robots.txt redirects to a contact page (the fetch policy fails closed); owner to decide"}
 
@@ -520,6 +526,39 @@ official:
     bhavcopy: "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
     results: "https://www.nseindia.com/api/corporates-financial-results?index=equities&period=Quarterly"
     shareholding: "https://www.nseindia.com/api/corporate-share-holdings-master?index=equities&symbol={symbol}"
+
+# NSE's own MCP servers (task 15): end-of-day exchange data over HTTPS for
+# informational use. Python calls them; the analyst never gets MCP tools.
+nse_mcp:
+  enabled: true
+  servers:
+    bhavcopy: "https://mcp.nseindia.in/bhavcopy/cm/mcp"
+    cmmkt:    "https://mcp.nseindia.in/cmmkt/mcp"
+  max_calls_per_run: 25
+  # our need -> their tool (from out/nse_mcp_tools.json, checked Dec 2026).
+  # A missing key switches that feature off and the brief says so. Neither
+  # server has a FII/DII or delivery tool, so there is no fii_dii key.
+  tools:
+    breadth:           {server: bhavcopy, tool: get_market_breadth}
+    index_snapshot:    {server: bhavcopy, tool: get_index_snapshot}
+    index_valuation:   {server: bhavcopy, tool: get_index_valuation}
+    market_mood:       {server: bhavcopy, tool: get_market_mood}
+    bulk_quote:        {server: bhavcopy, tool: get_bulk_quote}
+    corporate_actions: {server: bhavcopy, tool: get_corporate_actions}
+    stock_history:     {server: bhavcopy, tool: get_stock_history}
+    volume_analysis:   {server: bhavcopy, tool: get_volume_analysis}
+  history_file: "data/nse_history.jsonl"   # own daily log, for percentiles
+
+# Chart analysis (scripts/chart.py, task 15). Shadow checks only: nothing
+# here blocks, sizes or ranks a live call.
+chart:
+  min_history: 200          # fewer sessions -> "insufficient history"
+  pivot_window: 5           # fractal swing high/low: bars each side
+  level_merge_atr: 0.5      # pivots this close (in ATR) form one level
+  extended_atr: 2.5         # (close - 20DMA) / ATR above this = extended
+  breakout_lookback: 55     # highest close of the prior N sessions
+  breakout_volume_x: 1.5    # breakout volume vs its 50-day average
+  images_max: 3             # PNGs sent to Telegram after a report
 
 # Universe files (built by fetch_universe.py)
 universe_india: "data/universe_india.csv"

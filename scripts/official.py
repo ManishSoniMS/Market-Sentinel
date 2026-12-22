@@ -435,6 +435,21 @@ def attach_to_dossiers(assets: dict, official_doc: dict, cfg: dict,
             if yq and yq.get("period_end") == filed.get("period_end"):
                 for fl in compare_results(filed, yq, tol):
                     d.setdefault("flags", []).append(fl)
+        for fl in ((official_doc or {}).get("action_flags") or {}).get(tk, []):
+            d.setdefault("flags", []).append(fl)
+            touched = True
+        acts = ((official_doc or {}).get("corporate_actions") or {}).get(tk)
+        if acts:
+            d["corporate_actions"] = [
+                {k: a.get(k) for k in ("ex_date", "type", "purpose", "factor")}
+                for a in acts]
+            touched = True
+        hc = ((official_doc or {}).get("history_check") or {}).get(tk)
+        if hc:
+            d.setdefault("flags", []).append(
+                f"data quality: our closes differ from NSE's on "
+                f"{len(hc)} day(s), e.g. {hc[0]['date']} {hc[0]['diff_pct']}%")
+            touched = True
         sh = holdings.get(tk)
         if sh and sh.get("available"):
             d["shareholding"] = {k: v for k, v in sh.items() if k != "flags"}
@@ -460,6 +475,17 @@ def _yahoo_closes(tickers: list) -> dict:
         import prices
         return {t: float(c) for t, c in prices.last_close(tickers).items()
                 if c}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _our_closes(ticker: str) -> dict:
+    """{ISO date: close} from the price store, for the MCP history check."""
+    try:
+        import prices
+        df = prices.frames([ticker]).get(ticker)
+        return {i.strftime("%Y-%m-%d"): float(c)
+                for i, c in df["Close"].dropna().items()}
     except Exception:  # noqa: BLE001
         return {}
 
@@ -551,6 +577,21 @@ def run(cfg: dict | None = None, fetcher=None, today: dt.date | None = None,
             q = parse_nse_shareholding(json.loads(f.get(url)))
             doc["shareholding"][tk] = shareholding_flags(q, cfg)
     status("shareholding", src.get("shareholding"), shareholding)
+
+    # NSE's own MCP servers (task 15): official closes, corporate actions,
+    # breadth and valuation. Never stops the run.
+    if not (os.environ.get("MS_NO_MCP") or
+            (cfg.get("nse_mcp") or {}).get("enabled") is False):
+        try:
+            import nse_context
+            res = nse_context.run(cfg, doc, watch, today, _yahoo_closes,
+                                  ours_fn=_our_closes)
+            doc["sources"]["nse_mcp"] = {"status": "ok", "notes": res["notes"]}
+            nse_context.merge_into_context(res.get("block"), res["notes"],
+                                           out_dir or OUT)
+        except Exception as e:  # noqa: BLE001
+            doc["sources"]["nse_mcp"] = {"status": "failed",
+                                         "why": str(e)[:120]}
 
     # flows are fetched by the screener into market_context.json; listed
     # here so `status` shows every official source in one place

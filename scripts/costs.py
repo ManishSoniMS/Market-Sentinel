@@ -574,11 +574,11 @@ def _lifecycle_flag_text(ticker: str) -> str:
         return ""
 
 
-def hard_invariant_break(idea: dict, entry: float | None = None,
-                         flag_text: str | None = None) -> str:
-    """'' if the idea may appear in YOUR CALL, else which invariant it
-    breaks. Anything returned here is dropped silently-by-design: it is
-    not the owner's call."""
+def instrument_break(idea: dict, entry: float | None = None) -> str:
+    """'' unless the instrument or trade type is one the project forbids
+    outright (CLAUDE.md invariant 9). Applies to EVERY idea, published or
+    near-miss. It used to run on near-misses only, so a penny stock or a 3x
+    ETF that cleared the quality gates was published."""
     tk = str(idea.get("ticker", "")).upper()
     base = tk.split(".")[0]
     name = str(idea.get("name", ""))
@@ -598,6 +598,18 @@ def hard_invariant_break(idea: dict, entry: float | None = None,
             return f"penny stock ({'$' if usd else 'Rs '}{entry:g})"
     if is_short and section != "crypto" and section != "short":
         return "multi-day equity short"
+    return ""
+
+
+def hard_invariant_break(idea: dict, entry: float | None = None,
+                         flag_text: str | None = None) -> str:
+    """'' if the idea may appear in YOUR CALL, else why not. Adds a fraud
+    keyword match to instrument_break(). The match reads free text, where
+    "no fraud concerns" also hits, so it only hides near-misses and never
+    drops a published idea."""
+    why = instrument_break(idea, entry)
+    if why:
+        return why
     text = " ".join(str(idea.get(k, "")) for k in ("risks", "sentiment"))
     text += " " + (flag_text if flag_text is not None
                    else _lifecycle_flag_text(idea.get("ticker", "")))
@@ -856,6 +868,11 @@ def enrich() -> None:
         is_short = i["section"] == "short" or i.get("action") in ("SELL", "SHORT")
         # conservative fill: worst end of the zone for the direction
         entry = i["entry_zone"][0] if is_short else i["entry_zone"][1]
+        # forbidden instruments go first: never published, never YOUR CALL
+        ib = instrument_break(i, entry)
+        if ib:
+            dropped.append(f"{i['ticker']} (invariant: {ib})")
+            continue
         stated_days = horizon_days(i.get("horizon", ""))
         # the regime this idea was published into: recorded on the call so
         # day-one-red can be reported BY STATE (was 0.25 ATR right?)
@@ -993,6 +1010,10 @@ def enrich() -> None:
             i["setup"] = "value"
             i["regime_state"] = regime_state(market_of(i))
             ventry = i.get("current_price") or 0
+            ib = instrument_break(i, ventry)
+            if ib:
+                dropped.append(f"{i.get('ticker')} (invariant: {ib})")
+                continue
             why = value_verdict(i, d, fv)
             if not why and len(value_kept) >= max_v:
                 why = f"daily cap of {max_v} value idea(s) reached"
@@ -1069,6 +1090,7 @@ GATE_LABELS = {
     "value": "value rules not met (durable, cheap vs own history, upside, "
              "thesis-break)",
     "us_section": "US section not in us.sections_allowed",
+    "invariant": "forbidden instrument or trade type",
     "other": "other",
 }
 
@@ -1077,6 +1099,8 @@ def gate_of(reason: str) -> str:
     r = reason.lower()
     if "pre-gate:" in r:
         return "pre_gate"
+    if "(invariant:" in r:
+        return "invariant"
     if "classification:" in r:
         return "classification"
     if "geometry:" in r:
@@ -1159,6 +1183,9 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int,
     return {
         "date": rep.get("date"),
         "regime": regime,
+        # SHADOW (task 15): breadth-based regime beside the live one; it
+        # never feeds a gate. None for the US run and when NSE data is off.
+        "breadth_regime_shadow": _breadth_shadow(mkt),
         "screened": screened,
         "considered": proposed + len(rejected),
         "rejected_by_analyst": len(rejected),
@@ -1177,6 +1204,17 @@ def build_funnel(rep: dict, proposed: int, dropped: list, published: int,
             "window_live", "window_long", "checked", "feasible_live",
             "feasible_long")} if isinstance(shadow, dict) else None),
     }
+
+
+def _breadth_shadow(mkt: str):
+    if mkt != "india":
+        return None
+    try:
+        with open(os.path.join(OUT, "market_context.json")) as f:
+            return (json.load(f).get("nse") or {}).get(
+                "breadth_regime_shadow")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def save_funnel(f: dict) -> None:

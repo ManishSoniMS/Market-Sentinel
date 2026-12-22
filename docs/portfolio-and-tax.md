@@ -75,7 +75,7 @@ start of each run. Only messages from your own chat id are accepted.
 | `/buy TICKER QTY PRICE [purpose] [date]` | Register a purchase                                  |
 | `/sell TICKER QTY PRICE [date]`          | Register a sale, FIFO matched                        |
 | `/holdings`                              | Positions, P&L, days to long-term                    |
-| `/list [n\|trades\|cash\|ipo\|voided]`    | Recent entries across all ledgers, with IDs          |
+| `/list [n\|trades\|cash\|ipo\|voided]`   | Recent entries across all ledgers, with IDs          |
 | `/delete ID`                             | Preview what a delete would void                     |
 | `/delete ID confirm`                     | Void it (and a trade's linked cash row)              |
 | `/restore ID`                            | Un-void an entry                                     |
@@ -153,11 +153,11 @@ rule it failed.
 
 Every entry has a prefixed ID, so one command reaches any ledger:
 
-| ID   | Entry                          | Lives in                        |
-|------|--------------------------------|---------------------------------|
-| `T12`| trade (`/buy`, `/sell`, `/ipo allotted`) | `txns` in `data/portfolio.db` |
-| `C5` | cash (`/deposit`, `/withdraw`, trade mirrors) | `cash_txns` in `data/portfolio.db` |
-| `I3` | IPO application                | `data/ipo_applications.json`    |
+| ID    | Entry                                         | Lives in                           |
+|-------|-----------------------------------------------|------------------------------------|
+| `T12` | trade (`/buy`, `/sell`, `/ipo allotted`)      | `txns` in `data/portfolio.db`      |
+| `C5`  | cash (`/deposit`, `/withdraw`, trade mirrors) | `cash_txns` in `data/portfolio.db` |
+| `I3`  | IPO application                               | `data/ipo_applications.json`       |
 
 A bare number means a trade, so `/delete 12` is `/delete T12`.
 

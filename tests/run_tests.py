@@ -3191,6 +3191,36 @@ def quality_failure_goes_to_your_call_section():
 
 
 @test
+def published_ideas_never_include_forbidden_instruments():
+    """The invariant check ran on near-misses only, so a Rs 30 stock or a 3x
+    ETF that cleared every quality gate was published."""
+    import tempfile
+    c = load("costs")
+
+    def clean(**kw):   # levels that clear every quality gate
+        base = dict(entry_zone=[99.0, 100.0], stop_loss=94.5,
+                    target_1=111.0, current_price=104.0, atr_pct=3.0)
+        base.update(kw)
+        return _good(**base)
+
+    penny = clean(ticker="PENNY.NS", entry_zone=[29.0, 30.0],
+                  stop_loss=28.35, target_1=33.4, current_price=31.0)
+    etf = clean(ticker="TQQQ", currency="USD", section="invest",
+                horizon="6-12 months", validity_days=15,
+                entry_zone=[78.0, 79.0], stop_loss=74.2, target_1=95.0,
+                current_price=81.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = _run_enrich(tmp, [clean(ticker="OK.NS"), penny, etf])
+        eq([i["ticker"] for i in rep["ideas"]], ["OK.NS"],
+           str(rep.get("cost_filtered_out")))
+        eq(rep["near_misses"], [], "never offered as your call either")
+        dropped = rep["cost_filtered_out"]
+        eq(len(dropped), 2, str(dropped))
+        true(all(c.gate_of(d) == "invariant" for d in dropped), str(dropped))
+    true("invariant" in c.GATE_LABELS)
+
+
+@test
 def near_miss_never_includes_hard_invariant_breaks():
     import tempfile
     c = load("costs")
@@ -6659,6 +6689,497 @@ def near_misses_are_logged_with_tier():
     src = open(os.path.join(SCRIPTS, "tracker.py"), encoding="utf-8").read()
     true(src.count("COALESCE(setup,'value')='value'") >= 2,
          "paper rows stay out of the value book and the dedupe")
+
+
+
+# =====================================================================
+# Task 15: NSE MCP client, NSE context, corporate actions, chart analysis
+# =====================================================================
+FIX = os.path.join(ROOT, "tests", "fixtures", "nse_mcp")
+
+
+def _nfx(name):
+    import json
+    with open(os.path.join(FIX, name + ".json")) as f:
+        return json.load(f)
+
+
+class _McpSession:
+    """Fake MCP server: records every POST; replies per JSON-RPC method."""
+
+    def __init__(self, tool_reply=None, status=200, sse=False, init_status=200):
+        self.posts, self.tool_reply = [], tool_reply
+        self.status, self.sse, self.init_status = status, sse, init_status
+
+    def post(self, url, data=None, headers=None, timeout=None,
+             allow_redirects=False):
+        import json
+        fetch = sys.modules["fetch"]
+        m = json.loads(data)
+        self.posts.append((m, dict(headers or {})))
+        meth = m.get("method")
+        if meth == "initialize":
+            body = {"jsonrpc": "2.0", "id": m["id"], "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {}}}
+            return fetch._Resp(self.init_status, json.dumps(body).encode(),
+                               {"Content-Type": "application/json",
+                                "Mcp-Session-Id": "sess-1"})
+        if meth == "notifications/initialized":
+            return fetch._Resp(202, b"", {})
+        if self.status != 200:
+            return fetch._Resp(self.status, b"", {})
+        body = {"jsonrpc": "2.0", "id": m["id"], "result": self.tool_reply}
+        if self.sse:
+            sse = (b'event: message\ndata: {"jsonrpc":"2.0","method":'
+                   b'"notifications/progress","params":{}}\n\n'
+                   b"event: message\ndata: " + json.dumps(body).encode()
+                   + b"\n\n")
+            return fetch._Resp(200, sse, {"Content-Type": "text/event-stream"})
+        return fetch._Resp(200, json.dumps(body).encode(),
+                           {"Content-Type": "application/json"})
+
+
+def _mcp(sess, max_calls=25, tools=None):
+    import tempfile
+    load("fetch")
+    m = load("nse_mcp")
+    cfg = {"scrape": {"user_agent": "MarketSentinel-test", "min_gap_s": 0,
+                      "allowed_domains": [{"domain": "mcp.nseindia.in",
+                                           "gap_s": 1, "why": "fixture"}]},
+           "nse_mcp": {"enabled": True, "max_calls_per_run": max_calls,
+                       "servers": {"bhavcopy":
+                                   "https://mcp.nseindia.in/bhavcopy/cm/mcp"},
+                       "tools": tools or {}}}
+    t = [1000.0]
+    return m, m.Client(cfg, session=sess, cache_root=tempfile.mkdtemp(
+        prefix="mcp_"), today="2026-12-21", clock=lambda: t[0],
+        sleep=lambda s: t.__setitem__(0, t[0] + s), log=lambda *a: None), cfg
+
+
+@test
+def mcp_initialize_keeps_session_id_and_sends_initialized():
+    sess = _McpSession(tool_reply={"structuredContent": {"ok": 1}})
+    m, c, _ = _mcp(sess)
+    eq(c.call("bhavcopy", "get_market_breadth", {"date": "today"}), {"ok": 1})
+    meths = [p[0].get("method") for p in sess.posts]
+    eq(meths, ["initialize", "notifications/initialized", "tools/call"])
+    init = sess.posts[0][0]
+    eq(init["params"]["clientInfo"]["name"], "MarketSentinel")
+    eq(init["params"]["protocolVersion"], "2025-06-18")
+    true("id" not in sess.posts[1][0], "a notification has no id")
+    for _, h in sess.posts[1:]:
+        eq(h.get("Mcp-Session-Id"), "sess-1", "session id on every later call")
+    true("text/event-stream" in sess.posts[0][1]["Accept"])
+
+
+@test
+def mcp_parses_json_and_sse_responses():
+    m = load("nse_mcp")
+    j = b'{"jsonrpc":"2.0","id":7,"result":{"a":1}}'
+    eq(m.parse_body("application/json", j, 7)["result"], {"a": 1})
+    eq(m.parse_body("application/json", j, 8), None, "other id ignored")
+    sse = (b'data: {"jsonrpc":"2.0","method":"notifications/x"}\n\n'
+           b'data: {"jsonrpc":"2.0","id":3,"result":{"b":2}}\n\n')
+    eq(m.parse_body("text/event-stream", sse, 3)["result"], {"b": 2})
+    # text content that is JSON is decoded; structuredContent wins
+    eq(m.tool_result({"content": [{"type": "text", "text": '{"x": 5}'}]}),
+       {"x": 5})
+    eq(m.tool_result({"structuredContent": {"y": 1},
+                      "content": [{"type": "text", "text": "{}"}]}), {"y": 1})
+    sess = _McpSession(tool_reply={"content": [
+        {"type": "text", "text": '{"z": 9}'}]}, sse=True)
+    _, c, _ = _mcp(sess)
+    eq(c.call("bhavcopy", "t", {}), {"z": 9})
+
+
+@test
+def mcp_tool_error_raises_and_403_stops_all_calls():
+    sess = _McpSession(tool_reply={"isError": True, "content": [
+        {"type": "text", "text": "bad symbol"}]})
+    m, c, _ = _mcp(sess)
+    try:
+        c.call("bhavcopy", "t", {"a": 1})
+        raise AssertionError("an isError result must raise")
+    except m.McpError as e:
+        true("bad symbol" in str(e))
+    sess = _McpSession(status=403)
+    m, c, _ = _mcp(sess)
+    for args in ({"a": 1}, {"a": 2}):
+        try:
+            c.call("bhavcopy", "t", args)
+            raise AssertionError("403 must stop")
+        except m.McpStopped:
+            pass
+    n_tools = [p for p in sess.posts if p[0].get("method") == "tools/call"]
+    eq(len(n_tools), 1, "after a 403 no further tools/call is made")
+
+
+@test
+def mcp_daily_cache_reused_and_call_cap_enforced():
+    sess = _McpSession(tool_reply={"structuredContent": {"v": 1}})
+    m, c, _ = _mcp(sess, max_calls=2)
+    c.call("bhavcopy", "t", {"a": 1})
+    c.call("bhavcopy", "t", {"a": 1})
+    eq(c.calls, 1, "same args the same day: served from the cache")
+    eq(c.cache_hits, 1)
+    c.call("bhavcopy", "t", {"a": 2})
+    try:
+        c.call("bhavcopy", "t", {"a": 3})
+        raise AssertionError("the cap must stop a third network call")
+    except m.McpStopped:
+        pass
+    c.fresh = True
+    try:
+        c.call("bhavcopy", "t", {"a": 1})
+        raise AssertionError("--fresh skips the cache but not the cap")
+    except m.McpStopped:
+        pass
+
+
+@test
+def nse_mcp_host_allowed_and_nseindia_website_still_blocked():
+    f = load("fetch")
+    from config_loader import load as lc
+    cfg = lc()
+    ok, _ = f.policy("https://mcp.nseindia.in/bhavcopy/cm/mcp", cfg)
+    true(ok, "the MCP host is on the allowlist")
+    for u in ("https://www.nseindia.com/api/fiidiiTradeReact",
+              "https://nsearchives.nseindia.com/content/equities/bulk.csv",
+              "https://www.nseindia.in/anything"):
+        ok, _ = f.policy(u, cfg)
+        true(not ok, f"{u} must stay blocked")
+
+
+@test
+def missing_tool_mapping_disables_feature_with_brief_note():
+    sess = _McpSession(tool_reply={"structuredContent": {}})
+    m, c, cfg = _mcp(sess, tools={})
+    res, note = m.need(c, cfg, "breadth", {"date": "today"})
+    eq(res, None)
+    true("no tool mapped" in note and "breadth" in note, note)
+    eq(sess.posts, [], "no mapping means no request at all")
+    nc = load("nse_context")
+    doc = {"sources": {}}
+    out = nc.run(cfg, doc, {"TCS.NS": {"roles": ["holding"]}},
+                 dt_date("2026-12-21"), lambda t: {}, client=c,
+                 history_path=os.path.join(__import__("tempfile").mkdtemp(),
+                                           "h.jsonl"))
+    true(any("breadth" in n for n in out["notes"]), out["notes"])
+    true("NSE: unavailable" in nc.brief_line(None, out["notes"][:1]))
+
+
+@test
+def bulk_quote_feeds_close_mismatches():
+    nc, off = load("nse_context"), load("official")
+    ex = nc.parse_quotes(_nfx("get_bulk_quote"))
+    eq(ex["TCS"], 2513.7)
+    out = off.close_mismatches(ex, {"TCS.NS": 2540.0, "INFY.NS": 1115.2},
+                               0.5)
+    eq([m["ticker"] for m in out], ["TCS.NS"], "only the >0.5% gap")
+    eq(out[0]["exchange_close"], 2513.7)
+
+
+def _call_db(tmp, pub="2025-08-01", status="TRIGGERED"):
+    t = load("tracker")
+    t.DB = os.path.join(tmp, "calls.db")
+    conn = t.db()
+    conn.execute(
+        "INSERT INTO calls (pub_date, section, ticker, name, action, "
+        "currency, entry_lo, entry_hi, stop_loss, target_1, target_2, "
+        "status, entry_fill) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (pub, "invest", "HDFCBANK.NS", "HDFC", "BUY", "INR", 1900.0, 1920.0,
+         1800.0, 2100.0, 2200.0, status, 1910.0))
+    conn.commit()
+    return t, conn
+
+
+@test
+def split_ex_date_scales_open_call_once():
+    import tempfile
+    nc = load("nse_context")
+    acts = {"HDFCBANK.NS": nc.parse_actions(_nfx("get_corporate_actions_split"))}
+    with tempfile.TemporaryDirectory() as tmp:
+        t, conn = _call_db(tmp)
+        eq(t.apply_corporate_actions(conn, acts, "2025-08-25"), [],
+           "before the ex-date nothing moves")
+        log = t.apply_corporate_actions(conn, acts, "2025-08-27")
+        eq(len(log), 1)
+        r = conn.execute("SELECT entry_lo, entry_hi, stop_loss, target_1, "
+                         "target_2, entry_fill FROM calls").fetchone()
+        eq(tuple(r), (950.0, 960.0, 900.0, 1050.0, 1100.0, 955.0))
+        eq(t.apply_corporate_actions(conn, acts, "2025-08-28"), [],
+           "never scaled twice")
+        eq(conn.execute("SELECT stop_loss FROM calls").fetchone()[0], 900.0)
+        a = conn.execute("SELECT old_stop, factor FROM call_adjustments"
+                         ).fetchone()
+        eq(tuple(a), (1800.0, 0.5), "the original levels are kept")
+    with tempfile.TemporaryDirectory() as tmp:     # published after the ex-date
+        t, conn = _call_db(tmp, pub="2025-09-01")
+        eq(t.apply_corporate_actions(conn, acts, "2025-09-02"), [])
+        eq(conn.execute("SELECT stop_loss FROM calls").fetchone()[0], 1800.0)
+
+
+@test
+def dividend_not_scaled_but_flagged():
+    import tempfile
+    nc = load("nse_context")
+    acts = nc.parse_actions(_nfx("get_corporate_actions"))
+    divs = [a for a in acts if a["type"] == "DIVIDEND"]
+    eq(divs[-1]["amount"], 26.0)
+    div_only = [{**divs[-1], "ex_date": "2026-12-30"}]
+    fl = nc.action_flags(div_only, 1115.0, "2026-12-21")
+    true(len(fl) == 1 and "dividend" in fl[0], fl)
+    eq(nc.action_flags(div_only, 5000.0, "2026-12-21"), [],
+       "0.5% of price is below the 1% line")
+    with tempfile.TemporaryDirectory() as tmp:
+        t, conn = _call_db(tmp, pub="2026-12-01")
+        t.apply_corporate_actions(conn, {"HDFCBANK.NS": div_only},
+                                  "2026-12-31")
+        eq(conn.execute("SELECT stop_loss FROM calls").fetchone()[0], 1800.0,
+           "a dividend never rescales a call")
+
+
+@test
+def history_check_ignores_old_dividend_adjusted_days():
+    """Found on the first live run: bars three months back differ from
+    NSE's raw close by the dividends Yahoo adjusts for. Only the newest
+    sessions are compared."""
+    nc = load("nse_context")
+    rows = [{"date": f"2026-12-{d:02d}", "close": 100.0} for d in range(1, 11)]
+    ours = {r["date"]: 99.2 for r in rows}          # 0.8% adjusted gap
+    bad = nc.history_check(rows, ours, 0.5)
+    eq(len(bad), 5, "only the newest five sessions are checked")
+    eq(nc.history_check(rows, {r["date"]: 100.1 for r in rows}, 0.5), [])
+    eq(nc.history_check(rows[:5], {"2026-12-01": 100.0}, 0.5), [])
+
+
+@test
+def breadth_percentile_waits_for_60_days():
+    nc = load("nse_context")
+    br = {"date": "2026-12-21", "advances": 1100, "declines": 2500,
+          "ad_ratio": 0.44}
+    va = {"pe": {"current": 20.8}, "pb": {"current": 3.1}}
+
+    def hist(n):
+        return [{"date": f"d{i:03d}", "advances": 1000 + i, "declines": 1500,
+                 "ad_ratio": 0.5 + i / 1000, "pe": 20 + i / 100}
+                for i in range(n)]
+    b59 = nc.nse_block(br, None, va, hist(59))
+    eq((b59["pe_percentile"], b59["ad_percentile"]), (None, None))
+    true("pct n/a, 59/60 d" in nc.brief_line(b59), nc.brief_line(b59))
+    b60 = nc.nse_block(br, None, va, hist(60))
+    true(b60["pe_percentile"] is not None, "60 days is enough")
+    import tempfile
+    p = os.path.join(tempfile.mkdtemp(), "h.jsonl")
+    nc.append_history(p, {"date": "2026-12-21", "ad_ratio": 1})
+    rows = nc.append_history(p, {"date": "2026-12-21", "ad_ratio": 2})
+    eq(len(rows), 1, "a re-run replaces the day, never invents history")
+
+
+@test
+def breadth_shadow_never_changes_live_regime():
+    import json, tempfile
+    nc = load("nse_context")
+    rows = lambda shares: [{"advances": int(s * 1000),  # noqa: E731
+                            "declines": int((1 - s) * 1000)} for s in shares]
+    eq(nc.breadth_regime(rows([0.3] * 10 + [0.7] * 10)), "thrust")
+    eq(nc.breadth_regime(rows([0.6] * 12)), "firm")
+    eq(nc.breadth_regime(rows([0.4] * 12)), "weak")
+    eq(nc.breadth_regime(rows([0.5] * 12)), "neutral")
+    eq(nc.breadth_regime(rows([0.5] * 5)), "n/a")
+    with tempfile.TemporaryDirectory() as d:
+        ctx = {"regimes": {"india": {"state": "BEARISH"}},
+               "regime_mechanical": {"india": "BEARISH"}}
+        with open(os.path.join(d, "market_context.json"), "w") as f:
+            json.dump(ctx, f)
+        nc.merge_into_context({"breadth_regime_shadow": "thrust"}, [], d)
+        got = json.load(open(os.path.join(d, "market_context.json")))
+        eq(got["regimes"], ctx["regimes"])
+        eq(got["regime_mechanical"], ctx["regime_mechanical"])
+        eq(got["nse"]["breadth_regime_shadow"], "thrust")
+    for fn in ("costs.py", "plan.py", "pregate.py", "screener.py"):
+        src = open(os.path.join(SCRIPTS, fn), encoding="utf-8").read()
+        true("breadth_regime_shadow" not in src.replace(
+            '"breadth_regime_shadow": _breadth_shadow(mkt)', "").replace(
+            '(json.load(f).get("nse") or {}).get(\n                "breadth_regime_shadow")', ""),
+            f"{fn} must not read the shadow regime")
+
+
+def _series(n, fn):
+    c = [fn(i) for i in range(n)]
+    return {"close": c, "high": [x + 1 for x in c], "low": [x - 1 for x in c],
+            "volume": [1000.0] * n}
+
+
+@test
+def chart_atr_trend_levels_from_fixture():
+    ch = load("chart")
+    flat = _series(30, lambda i: 100.0)
+    close(ch.atr14(flat["high"], flat["low"], flat["close"]), 2.0, 1e-9)
+    up = _series(260, lambda i: 100 + i * 0.5)
+    eq(ch.trend(up["close"]), "up")
+    eq(ch.trend(up["close"][::-1]), "down")
+    eq(ch.trend([100.0] * 260), "sideways")
+    # two swing highs at 110 (3 touches with a third at 110.2) and one at 120
+    c = [100.0] * 60
+    for i, v in ((10, 110), (30, 110.2), (50, 110.1)):
+        c[i] = v
+    hi = list(c)
+    lo = [x - 1 for x in c]
+    hs, _ = ch.swing_pivots(hi, lo, 5)
+    eq([i for i, _ in hs], [10, 30, 50])
+    lv = ch.cluster_levels([p for _, p in hs], 1.0, 0.5)
+    eq([l["touches"] for l in lv], [3])
+    close(lv[0]["price"], 110.1, 0.01)
+    eq(ch.cluster_levels([100, 120], 1.0, 0.5)[1]["touches"], 1)
+    sup, res = ch.levels_around(105.0, [dict(l) for l in lv] + [
+        {"price": 100.0, "touches": 2}], 1.0)
+    eq(sup[0]["price"], 100.0)
+    eq(res[0]["touches"], 3)
+    close(ch.room_to_resistance(105.0, res, 1.0), 5.1, 0.01)
+
+
+@test
+def chart_breakout_squeeze_divergence_from_fixture():
+    ch = load("chart")
+    close_ = [100.0] * 60 + [105.0]
+    vol = [1000.0] * 60
+    true(ch.breakout(close_, vol + [3000.0]), "new high on 3x volume")
+    true(not ch.breakout(close_, vol + [1000.0]), "no volume, no breakout")
+    true(not ch.breakout([100.0] * 60 + [99.0], vol + [3000.0]))
+    import math
+    wide = [100 + 10 * math.sin(i / 3) for i in range(220)]
+    true(ch.squeeze(wide + [100.0] * 40), "quiet after a loud year")
+    true(not ch.squeeze(wide), "not squeezed while still loud")
+    # higher price high on a weaker RSI: sharp first rally, slow second
+    c = [100.0] * 15
+    c += [100 + 4 * k for k in range(1, 7)]          # sharp to 124
+    c += [124 - 3 * k for k in range(1, 6)]          # pullback to 109
+    c += [109 + 1.6 * k for k in range(1, 11)]       # slow to 125
+    c += [125 - 2 * k for k in range(1, 8)]
+    hi, lo = list(c), list(c)
+    eq(ch.divergence(hi, lo, c, 3), "bearish")
+    eq(ch.divergence(hi, lo, [x * -1 + 300 for x in c], 3) in
+       ("bullish", None), True)
+    r = ch.rsi14([100 + i for i in range(40)])
+    true(r[-1] == 100.0, "only gains means RSI 100")
+    eq(ch.volume_balance([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2,
+                          1, 2, 1, 2, 1], [10] * 21), 1.0)
+
+
+@test
+def chart_setup_label_order():
+    ch = load("chart")
+    sup = [{"price": 100.0, "touches": 3}]
+    f = ch.setup_label
+    eq(f("down", 3.0, True, 100.5, sup, 1.0), "downtrend")
+    eq(f("up", 3.0, True, 100.5, sup, 1.0), "extended")
+    eq(f("up", 1.0, True, 100.5, sup, 1.0), "breakout")
+    eq(f("up", 1.0, False, 100.5, sup, 1.0), "pullback")
+    eq(f("up", 1.0, False, 105.0, sup, 1.0), "none", "too far above support")
+    eq(f("sideways", 0.0, False, 105.0, sup, 1.0), "range")
+    eq(f("up", 1.0, False, 100.5, [{"price": 100.0, "touches": 1}], 1.0),
+       "none", "one touch is not support")
+
+
+@test
+def target_beyond_3_touch_level_is_blocked_in_shadow_only():
+    import tempfile
+    ch = load("chart")
+    lv = [{"price": 110.0, "touches": 3}, {"price": 104.0, "touches": 2}]
+    eq(ch.target_vs_resistance(100, 115, lv), "blocked")
+    eq(ch.target_vs_resistance(100, 108, lv), "clear")
+    eq(ch.target_vs_resistance(100, 105, [lv[1]]), "clear", "2 touches only")
+    eq(ch.target_vs_resistance(None, 115, lv), None, "no plan, no verdict")
+    doc = {"setup": "pullback", "trend": "down", "extension_atr": 3.0,
+           "all_levels": lv}
+    sh = ch.shadow_checks(doc, 99, 101, 115)
+    eq(sh["checks"], {"target_blocked": True, "extended_entry": True,
+                      "against_trend": True})
+    eq(sh["would_block"], 1)
+    with tempfile.TemporaryDirectory() as tmp:
+        t, conn = _call_db(tmp, pub="2026-12-21", status="PENDING")
+        conn.execute("UPDATE calls SET ticker='AAA.NS', entry_lo=99, "
+                     "entry_hi=101, target_1=115, stop_loss=95")
+        conn.commit()
+        n = t.log_chart_shadow(conn, "2026-12-21",
+                               {"charts": {"AAA.NS": doc}})
+        eq(n, 1)
+        r = conn.execute("SELECT status, stop_loss, target_1, chart_setup "
+                         "FROM calls").fetchone()
+        eq(tuple(r), ("PENDING", 95.0, 115.0, "pullback"),
+           "the call itself is untouched")
+        eq(conn.execute("SELECT would_block FROM chart_shadow").fetchone()[0], 1)
+        eq(t.log_chart_shadow(conn, "2026-12-21", {"charts": {"AAA.NS": doc}}),
+           0, "recorded once")
+    for fn in ("costs.py", "plan.py", "pregate.py", "screener.py", "risk.py"):
+        src = open(os.path.join(SCRIPTS, fn), encoding="utf-8").read()
+        true("import chart" not in src and "would_block" not in src,
+             f"{fn}: no gate may read a chart shadow check")
+
+
+@test
+def chart_short_history_is_insufficient_not_guessed():
+    ch = load("chart")
+    out = ch.analyse(_series(150, lambda i: 100 + i), None)
+    eq(out["setup"], "insufficient history")
+    true("trend" not in out and "support" not in out, "nothing is guessed")
+    eq(ch.line("X", out), "CHART X: insufficient history")
+    eq(ch.shadow_checks(out, 1, 2, 3), {})
+    full = ch.analyse(_series(260, lambda i: 100 + i * 0.5 + (i % 7)), None)
+    true(full["setup"] != "insufficient history")
+    true(ch.line("X.NS", full).startswith("CHART X.NS: up"), ch.line("X.NS", full))
+
+
+@test
+def chart_image_skipped_without_matplotlib():
+    ch, term = load("chart"), load("terminal")
+    orig = term._matplotlib
+    term._matplotlib = lambda: None
+    try:
+        eq(ch.render_plan_chart("TCS.NS", None, 1, 2, 0.5, 3), None)
+    finally:
+        term._matplotlib = orig
+    eq(ch.send_images("/nonexistent/report.json"), 0,
+       "a missing report never raises")
+
+
+@test
+def scmp_not_added_because_terms_forbid_automated_access():
+    """Task 15 Part C was stopped at Step 0: SCMP's terms (3.2.1) prohibit
+    any automated system accessing its content for any purpose, and RAG/AI
+    use. No SCMP feed may sit in the world-news list until that changes."""
+    from config_loader import load as lc
+    import json
+    cfg = lc()
+    txt = json.dumps(cfg.get("news_feeds_world") or {}).lower()
+    true("scmp.com" not in txt, "no SCMP feed in news_feeds_world")
+    ok, _ = load("fetch").policy("https://www.scmp.com/rss/5/feed", cfg)
+    true(not ok, "scmp.com is not on scrape.allowed_domains")
+
+
+@test
+def fii_dii_stays_unavailable_because_nse_mcp_has_no_such_tool():
+    """Checked Dec 2026: neither NSE MCP server lists a FII/DII tool, so
+    there is no mapping and flows stay unavailable with their reason."""
+    from config_loader import load as lc
+    tools = (lc().get("nse_mcp") or {}).get("tools") or {}
+    true("fii_dii" not in tools, "do not map a tool that does not exist")
+    for need in ("breadth", "bulk_quote", "corporate_actions",
+                 "index_valuation", "stock_history"):
+        true(need in tools, f"{need} is mapped")
+
+
+@advisory
+def nse_mcp_live_tools_list():
+    if os.environ.get("MS_LIVE") != "1":
+        return
+    m = load("nse_mcp")
+    c = m.Client()
+    names = {t["name"] for s in c.servers for t in c.list_tools(s)}
+    from config_loader import load as lc
+    for need, spec in ((lc().get("nse_mcp") or {}).get("tools") or {}).items():
+        true(spec["tool"] in names, f"{need}: {spec['tool']} missing at NSE")
 
 
 

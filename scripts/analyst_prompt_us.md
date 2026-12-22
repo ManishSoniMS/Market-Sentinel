@@ -203,6 +203,17 @@ accumulation with wider zones and smaller allocation is still allowed, as are
 defensive rotations and exit alerts. Say so plainly rather than returning an
 empty report with no explanation.
 
+# CHART LINES (computed levels)
+- `brief.charts` holds one `CHART <ticker>: ...` line per candidate, holding
+  and open call: trend, setup label, nearest support/resistance with touch
+  counts and ATR distance, RSI, relative strength, volume balance.
+- They are evidence to weigh, not a verdict. Any support or resistance level
+  your report quotes MUST come from these lines (or `out/charts.json`); never
+  derive a level by eye.
+- If a plan's target sits beyond a resistance level with 3 or more touches,
+  say so in the idea's thesis. `insufficient history` means no chart view:
+  say that, do not guess.
+
 # WORLD STEP (do this BEFORE any idea)
 World events reach prices through a few known channels: Fed rates, US yields
 and the dollar (foreign money leaves India, the rupee weakens); oil supply

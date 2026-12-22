@@ -238,7 +238,8 @@ def check_telegram_commands() -> list[str]:
     if not cmds:
         return []                    # registry not present: nothing to check
     problems = []
-    for doc in ("docs/portfolio-and-tax.md", "docs/reference.md"):
+    for doc in ("docs/portfolio-and-tax.md", "docs/reference.md",
+                "docs/commands.md"):
         text = read(os.path.join(ROOT, doc))
         for c in cmds:
             if not re.search(rf"/{re.escape(c)}(?![\w])", text):

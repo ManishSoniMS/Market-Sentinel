@@ -10,22 +10,22 @@ Fixes 4 and 5 are shadow reports. `ruleset_version` is not bumped.
 From `data/funnel.jsonl` (India runs; this machine has no US run logs after
 3 November, see "Could not verify"):
 
-| Date | Market | Regime | Screened | Pre-gate drops | Considered | Proposed | Published | Analyst rejections by stage | Code-gate drops |
-|---|---|---|---|---|---|---|---|---|---|
-| 2026-11-19 | India | BULLISH | 48 | 0 | 7 | 2 | 1 | theme_cap 2, news 1, lesson 1, other 1 | post_earnings 1 |
-| 2026-11-23 | India | BULLISH | 49 | 0 | 5 | 0 | 0 | lesson 2, news 2, catalyst 1 | none |
-| 2026-11-24 | India | BULLISH | 49 | 0 | 3 | 0 | 0 | other 3 | none |
-| 2026-11-25 | India | BULLISH | 50 | 0 | 5 | 0 | 0 | lesson 2, valuation 2, news 1 | none |
-| 2026-11-26 | India | BULLISH | 50 | 0 | 6 | 1 | 1 (value) | lesson 2, geometry 1, valuation 1, other 1 | none |
-| 2026-11-27 | India | BULLISH | 29 | 0 | 5 | 0 | 0 | lesson 2, valuation 2, news 1 | none |
-| 2026-11-30 | India | BULLISH | 50 | 0 | 7 | 2 | 2 (value) | lesson 3, news 1, other 1 | none |
-| 2026-12-01 | India | BULLISH | 30 | 0 | 5 | 0 | 0 | lesson 2, news 1, valuation 1, other 1 | none |
-| 2026-12-02 | India | BULLISH | 29 | 0 | 5 | 0 | 0 | lesson 2, valuation 2, news 1 | none |
-| 2026-12-03 | India | BULLISH | 29 | 0 | 6 | 1 | 1 (value) | lesson 1, geometry 1, catalyst 1, theme_cap 1, other 1 | none |
-| 2026-12-07 | India | BULLISH | 49 | 0 | 6 | 1 | 1 (value) | valuation 2, geometry 1, lesson 1, other 1 | none |
-| 2026-12-08 | India | BULLISH | 28 | 0 | 6 | 1 | 1 (value) | valuation 2, lesson 2, other 1 | none |
-| 2026-12-09 | India | BULLISH | 29 | 0 | 6 | 1 | 1 (value) | valuation 2, other 1, catalyst 1, lesson 1 | none |
-| 2026-12-10 | India | BULLISH | 29 | 0 | 5 | 0 | 0 | valuation 2, other 1, catalyst 1, lesson 1 | none |
+| Date       | Market | Regime  | Screened | Pre-gate drops | Considered | Proposed | Published | Analyst rejections by stage                            | Code-gate drops |
+|------------|--------|---------|----------|----------------|------------|----------|-----------|--------------------------------------------------------|-----------------|
+| 2026-11-19 | India  | BULLISH | 48       | 0              | 7          | 2        | 1         | theme_cap 2, news 1, lesson 1, other 1                 | post_earnings 1 |
+| 2026-11-23 | India  | BULLISH | 49       | 0              | 5          | 0        | 0         | lesson 2, news 2, catalyst 1                           | none            |
+| 2026-11-24 | India  | BULLISH | 49       | 0              | 3          | 0        | 0         | other 3                                                | none            |
+| 2026-11-25 | India  | BULLISH | 50       | 0              | 5          | 0        | 0         | lesson 2, valuation 2, news 1                          | none            |
+| 2026-11-26 | India  | BULLISH | 50       | 0              | 6          | 1        | 1 (value) | lesson 2, geometry 1, valuation 1, other 1             | none            |
+| 2026-11-27 | India  | BULLISH | 29       | 0              | 5          | 0        | 0         | lesson 2, valuation 2, news 1                          | none            |
+| 2026-11-30 | India  | BULLISH | 50       | 0              | 7          | 2        | 2 (value) | lesson 3, news 1, other 1                              | none            |
+| 2026-12-01 | India  | BULLISH | 30       | 0              | 5          | 0        | 0         | lesson 2, news 1, valuation 1, other 1                 | none            |
+| 2026-12-02 | India  | BULLISH | 29       | 0              | 5          | 0        | 0         | lesson 2, valuation 2, news 1                          | none            |
+| 2026-12-03 | India  | BULLISH | 29       | 0              | 6          | 1        | 1 (value) | lesson 1, geometry 1, catalyst 1, theme_cap 1, other 1 | none            |
+| 2026-12-07 | India  | BULLISH | 49       | 0              | 6          | 1        | 1 (value) | valuation 2, geometry 1, lesson 1, other 1             | none            |
+| 2026-12-08 | India  | BULLISH | 28       | 0              | 6          | 1        | 1 (value) | valuation 2, lesson 2, other 1                         | none            |
+| 2026-12-09 | India  | BULLISH | 29       | 0              | 6          | 1        | 1 (value) | valuation 2, other 1, catalyst 1, lesson 1             | none            |
+| 2026-12-10 | India  | BULLISH | 29       | 0              | 5          | 0        | 0         | valuation 2, other 1, catalyst 1, lesson 1             | none            |
 
 Totals for the 13 runs after 19 November: analyst rejections `lesson` 21,
 `valuation` 16, `other` 11, `news` 7, `catalyst` 4, `geometry` 3,
@@ -56,18 +56,18 @@ idea for a name already in the book is published again and not logged
 Confirmed from fresh dossiers before changing anything (EPS = net income /
 current shares; price = close on the fiscal year end):
 
-| Name | FY | EPS | Price | P/E |
-|---|---|---|---|---|
-| LUPIN.NS | FY23 | 9.40 | 634 | 67.4 |
-| | FY24 | 41.86 | 1,588 | 37.9 |
-| | FY25 | 71.75 | 2,001 | 27.9 |
-| | FY26 | 116.60 | 2,297 | 19.7 |
-| | | | median | **32.9** (× trailing EPS 113.5 = Rs 3,733 low end) |
-| NATIONALUM.NS | FY23 | 7.81 | 68 | 8.7 |
-| | FY24 | 10.83 | 137 | 12.6 |
-| | FY25 | 28.68 | 165 | 5.8 |
-| | FY26 | 31.56 | 378 | 12.0 |
-| | | | median | 10.3 |
+| Name          | FY   | EPS    | Price  | P/E                                                |
+|---------------|------|--------|--------|----------------------------------------------------|
+| LUPIN.NS      | FY23 | 9.40   | 634    | 67.4                                               |
+|               | FY24 | 41.86  | 1,588  | 37.9                                               |
+|               | FY25 | 71.75  | 2,001  | 27.9                                               |
+|               | FY26 | 116.60 | 2,297  | 19.7                                               |
+|               |      |        | median | **32.9** (× trailing EPS 113.5 = Rs 3,733 low end) |
+| NATIONALUM.NS | FY23 | 7.81   | 68     | 8.7                                                |
+|               | FY24 | 10.83  | 137    | 12.6                                               |
+|               | FY25 | 28.68  | 165    | 5.8                                                |
+|               | FY26 | 31.56  | 378    | 12.0                                               |
+|               |      |        | median | 10.3                                               |
 
 Lupin is the depressed-year case: two collapsed-profit years pull the
 median to 32.9 against a normal ~20 to 28. NALCO's own median (10.3) is not
@@ -91,13 +91,13 @@ the range, the Basic Materials sector median P/E of about 28.
 
 Old against new, from freshly built dossiers on 2026-12-11:
 
-| Name | Published | Old fair mid | Old after-tax upside | New |
-|---|---|---|---|---|
-| APLAPOLLO.NS | 2026-11-26 at 1,472 | 2,044 | +34% | cyclical, normalised EPS 30.0: fair 850 to 1,666, mid 1,258, **−22%**: fails the upside rule |
-| LUPIN.NS | 2026-11-30 at 2,016 | 4,535 | +109% | FY23 and FY24 left out, 2 years remain: **no fair value** |
-| KPIL.NS | 2026-11-30 at 1,324 | 2,203 | +58% | FY23 to FY25 below 0.6x FY26: **no fair value** |
-| NATIONALUM.NS | 2026-12-03 at 305 | 742 | +125% | FY23 and FY24 left out: **no fair value** |
-| BLS.NS | 2026-12-09 at 230 | 627 | +150% | FY23 and FY24 left out: **no fair value** |
+| Name          | Published           | Old fair mid | Old after-tax upside | New                                                                                          |
+|---------------|---------------------|--------------|----------------------|----------------------------------------------------------------------------------------------|
+| APLAPOLLO.NS  | 2026-11-26 at 1,472 | 2,044        | +34%                 | cyclical, normalised EPS 30.0: fair 850 to 1,666, mid 1,258, **−22%**: fails the upside rule |
+| LUPIN.NS      | 2026-11-30 at 2,016 | 4,535        | +109%                | FY23 and FY24 left out, 2 years remain: **no fair value**                                    |
+| KPIL.NS       | 2026-11-30 at 1,324 | 2,203        | +58%                 | FY23 to FY25 below 0.6x FY26: **no fair value**                                              |
+| NATIONALUM.NS | 2026-12-03 at 305   | 742          | +125%                | FY23 and FY24 left out: **no fair value**                                                    |
+| BLS.NS        | 2026-12-09 at 230   | 627          | +150%                | FY23 and FY24 left out: **no fair value**                                                    |
 
 **None of the five value names passes the corrected test.** Their tranches
 stay tracked; nothing is deleted. The weekly review in the 14 days after

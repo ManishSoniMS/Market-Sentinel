@@ -1,0 +1,47 @@
+{
+ "symbol": "TCS",
+ "days_analysed": 30,
+ "avg_volume": 3679459,
+ "max_volume": 7386320,
+ "min_volume": 1374716,
+ "last_volume": 3171974,
+ "last_vs_avg_pct": -13.79,
+ "volume_spike_days": 1,
+ "recent_5_days": [
+  {
+   "date": "2026-12-15",
+   "volume": 3070319,
+   "vs_avg_pct": -16.56,
+   "close": 2630.0,
+   "pct_change": 0.59
+  },
+  {
+   "date": "2026-12-16",
+   "volume": 4094362,
+   "vs_avg_pct": 11.28,
+   "close": 2562.1,
+   "pct_change": -2.58
+  },
+  {
+   "date": "2026-12-17",
+   "volume": 3840133,
+   "vs_avg_pct": 4.37,
+   "close": 2495.0,
+   "pct_change": -2.62
+  },
+  {
+   "date": "2026-12-18",
+   "volume": 4418554,
+   "vs_avg_pct": 20.09,
+   "close": 2540.0,
+   "pct_change": 1.8
+  },
+  {
+   "date": "2026-12-21",
+   "volume": 3171974,
+   "vs_avg_pct": -13.79,
+   "close": 2513.7,
+   "pct_change": -1.04
+  }
+ ]
+}

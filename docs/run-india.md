@@ -155,34 +155,36 @@ Anything else — including silence — means the message did not arrive. See
 
 Everything in the pipeline except the US-specific prompt. Specifically:
 
-| Stage               | Script                                  | Output                                          |
-|---------------------|-----------------------------------------|-------------------------------------------------|
-| Self-update         | `self_update.sh` (via `lib_update.sh`)  | pulls verified code or keeps the last good; `out/self_update.json` |
-| Self-test           | `tests/run_tests.py`                    | blocks on critical failure                      |
-| Calendar gate       | `market_calendar.py gate`               | exits 3 if NSE is closed                        |
-| Command intake      | `portfolio.py poll`                     | reads your `/buy`, `/sell`, `/wallet` messages  |
-| Holdings export     | `portfolio.py export`                   | `out/portfolio.json`                            |
-| Risk X-ray          | `risk.py analyse`                       | `out/risk.json`                                 |
-| FA snapshot         | `compliance.py snapshot`                | daily peak-value record                         |
-| IPO calendar        | `ipo.py calendar`                       | `out/ipo_raw.json`                              |
-| IPO offer documents | `ipo.py docs`                           | `out/ipo_docs/<slug>/` (RHP, pages, sections)   |
-| Route costs         | `intl.py analyse`                       | `out/intl.json`                                 |
-| Call evaluation     | `tracker.py evaluate`                   | grades yesterday's calls                        |
-| Quant screen        | `screener.py --markets india`           | `out/shortlist.json`, `out/market_context.json` with world levels and FII/DII flows; prices from `data/prices.db` (US is screened by the evening run) |
-| Official data       | `official.py run`                       | `out/official.json`; only domains on `scrape.allowed_domains` are fetched |
-| Fresh results       | `earnings.py scan`                      | `out/earnings.json`                             |
-| Fundamentals        | `lifecycle.py build`                    | `out/lifecycle.json`                            |
-| Value screen        | `value.py`                              | `out/value.json`                                |
-| News                | `news.py india`                         | `out/news.json` (stories, channels, holdings, GDELT, events ahead); headlines into `out/market_context.json` |
-| Pre-gate            | `pregate.py india`                      | `out/pre_gate.json`: candidates no setup could pass |
-| Brief + lite check  | `brief.py lite india`                   | `out/analyst_brief.json`; on a quiet day `out/lite_run.json` and a 12-turn holdings-only run |
-| Results block       | `earnings.py enrich`                    | the 📊 block and stances in `out/report.json`   |
-| Research            | `claude -p --output-format json` + `analyst_prompt_daily.md` | `out/report.json`; the JSON result goes to `out/claude_last.json` for the usage log |
-| Gates + net figures | `costs.py enrich`                       | drops unsound ideas                             |
-| Deployment maths    | `plan.py enrich`                        | the 💸 block                                    |
-| Record              | `tracker.py log`                        | so it can be graded later                       |
-| Send                | `send_telegram.py daily`                | your phone                                      |
-| Backup              | `sync.sh push`                          | only if everything above succeeded              |
+| Stage               | Script                                                       | Output                                                                                                                                                                                        |
+|---------------------|--------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Self-update         | `self_update.sh` (via `lib_update.sh`)                       | pulls verified code or keeps the last good; `out/self_update.json`                                                                                                                            |
+| Self-test           | `tests/run_tests.py`                                         | blocks on critical failure                                                                                                                                                                    |
+| Calendar gate       | `market_calendar.py gate`                                    | exits 3 if NSE is closed                                                                                                                                                                      |
+| Command intake      | `portfolio.py poll`                                          | reads your `/buy`, `/sell`, `/wallet` messages                                                                                                                                                |
+| Holdings export     | `portfolio.py export`                                        | `out/portfolio.json`                                                                                                                                                                          |
+| Risk X-ray          | `risk.py analyse`                                            | `out/risk.json`                                                                                                                                                                               |
+| FA snapshot         | `compliance.py snapshot`                                     | daily peak-value record                                                                                                                                                                       |
+| IPO calendar        | `ipo.py calendar`                                            | `out/ipo_raw.json`                                                                                                                                                                            |
+| IPO offer documents | `ipo.py docs`                                                | `out/ipo_docs/<slug>/` (RHP, pages, sections)                                                                                                                                                 |
+| Route costs         | `intl.py analyse`                                            | `out/intl.json`                                                                                                                                                                               |
+| Call evaluation     | `tracker.py evaluate`                                        | grades yesterday's calls                                                                                                                                                                      |
+| Quant screen        | `screener.py --markets india`                                | `out/shortlist.json`, `out/market_context.json` with world levels and FII/DII flows; prices from `data/prices.db` (US is screened by the evening run)                                         |
+| Official data       | `official.py run`                                            | `out/official.json`; only domains on `scrape.allowed_domains` are fetched. Includes the NSE MCP stage (closes, corporate actions, breadth and valuation into `out/market_context.json` `nse`) |
+| Fresh results       | `earnings.py scan`                                           | `out/earnings.json`                                                                                                                                                                           |
+| Fundamentals        | `lifecycle.py build`                                         | `out/lifecycle.json`                                                                                                                                                                          |
+| Value screen        | `value.py`                                                   | `out/value.json`                                                                                                                                                                              |
+| News                | `news.py india`                                              | `out/news.json` (stories, channels, holdings, GDELT, events ahead); headlines into `out/market_context.json`                                                                                  |
+| Chart analysis      | `chart.py run`                                               | `out/charts.json` (the brief's CHART lines)                                                                                                                                                   |
+| Pre-gate            | `pregate.py india`                                           | `out/pre_gate.json`: candidates no setup could pass                                                                                                                                           |
+| Brief + lite check  | `brief.py lite india`                                        | `out/analyst_brief.json`; on a quiet day `out/lite_run.json` and a 12-turn holdings-only run                                                                                                  |
+| Results block       | `earnings.py enrich`                                         | the 📊 block and stances in `out/report.json`                                                                                                                                                 |
+| Research            | `claude -p --output-format json` + `analyst_prompt_daily.md` | `out/report.json`; the JSON result goes to `out/claude_last.json` for the usage log                                                                                                           |
+| Gates + net figures | `costs.py enrich`                                            | drops unsound ideas                                                                                                                                                                           |
+| Deployment maths    | `plan.py enrich`                                             | the 💸 block                                                                                                                                                                                  |
+| Record              | `tracker.py log`                                             | so it can be graded later                                                                                                                                                                     |
+| Send                | `send_telegram.py daily`                                     | your phone                                                                                                                                                                                    |
+| Chart images        | `chart.py` (`send_images`)                                   | up to three PNGs after the report; skipped without matplotlib                                                                                                                                 |
+| Backup              | `sync.sh push`                                               | only if everything above succeeded                                                                                                                                                            |
 
 ---
 
@@ -275,15 +277,15 @@ attribution analysis, and one rotating **deep dive** on a single holding.
 
 ## Troubleshooting this run
 
-| Symptom                                | Cause and fix                                                                                                                       |
-|----------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
-| Stops at the self-test                 | A critical test failed. Run `python3 tests/run_tests.py` and read it. The arithmetic is wrong; do not trust any report until green. |
-| `claude CLI cannot run at all`         | Not logged in on this machine. Run `claude`, choose "Log in with Claude account".                                                   |
+| Symptom                                | Cause and fix                                                                                                                                     |
+|----------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
+| Stops at the self-test                 | A critical test failed. Run `python3 tests/run_tests.py` and read it. The arithmetic is wrong; do not trust any report until green.               |
+| `claude CLI cannot run at all`         | Not logged in on this machine. Run `claude`, choose "Log in with Claude account".                                                                 |
 | `[news] 0 entries`                     | Feeds blocked or offline. Report will say `news_blind`. Check connectivity; feeds are listed in `config.yaml` (`news_feeds`, `news_feeds_world`). |
-| `STOPPED for today: HTTP 429`          | A data site (GDELT, say) rate-limited us. The fetch policy leaves it alone until tomorrow by design; nothing to fix unless it repeats daily. |
-| `claude analysis failed on all models` | Usage limit, or the model wrote invalid JSON. Check `out/run_<date>.log` for the raw output.                                        |
-| Run says done, no message              | `python3 scripts/send_telegram.py test`, then `resend`. See [Operations](operations.md#the-run-says-done-but-no-message-arrived).   |
-| Works on Mac, fails on phone           | Almost always raw Termux instead of Ubuntu. `proot-distro login ubuntu` first.                                                      |
+| `STOPPED for today: HTTP 429`          | A data site (GDELT, say) rate-limited us. The fetch policy leaves it alone until tomorrow by design; nothing to fix unless it repeats daily.      |
+| `claude analysis failed on all models` | Usage limit, or the model wrote invalid JSON. Check `out/run_<date>.log` for the raw output.                                                      |
+| Run says done, no message              | `python3 scripts/send_telegram.py test`, then `resend`. See [Operations](operations.md#the-run-says-done-but-no-message-arrived).                 |
+| Works on Mac, fails on phone           | Almost always raw Termux instead of Ubuntu. `proot-distro login ubuntu` first.                                                                    |
 
 Everything else: **[Operations and troubleshooting](operations.md)**.
 

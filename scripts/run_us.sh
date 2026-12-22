@@ -101,6 +101,9 @@ stage news python3 scripts/news.py us >>"$LOG" 2>&1 || \
 # 3.5) pre-gate, analyst brief, research-cache housekeeping, lite decision.
 #      Best-effort and failing toward the FULL run (see run_daily.sh).
 python3 scripts/research.py prune >>"$LOG" 2>&1 || true
+# chart analysis from the price store -> out/charts.json (CHART lines in the brief)
+stage chart python3 scripts/chart.py run >>"$LOG" 2>&1 || \
+  echo "[warn] chart analysis failed — no CHART lines today" | tee -a "$LOG"
 stage pregate python3 scripts/pregate.py us >>"$LOG" 2>&1 || \
   echo "[warn] pre-gate failed — analyst sees every candidate" | tee -a "$LOG"
 rm -f out/analyst_brief.json out/lite_run.json
@@ -149,6 +152,7 @@ stage plan_enrich python3 scripts/plan.py enrich --report report_us.json >>"$LOG
 stage tracker_log python3 scripts/tracker.py log --report report_us.json >>"$LOG" 2>&1 \
   || fail "tracker log failed"
 stage send_telegram_us python3 scripts/send_telegram.py us >>"$LOG" 2>&1 || fail "telegram send failed"
+stage chart_images python3 -c "import sys; sys.path.insert(0,'scripts'); import chart; chart.send_images('out/report_us.json')" >>"$LOG" 2>&1 || true
 
 stage sync bash scripts/sync.sh push >>"$LOG" 2>&1 || echo "[warn] state sync failed" | tee -a "$LOG"
 usage_end us ok

@@ -1,0 +1,67 @@
+{
+ "date": "2026-12-21",
+ "benchmarks": {
+  "Nifty 50": {
+   "close": 25562.55,
+   "change_pct": -0.65
+  },
+  "Nifty Next 50": {
+   "close": 72284.4,
+   "change_pct": -1.04
+  },
+  "Nifty 500": {
+   "close": 23916.5,
+   "change_pct": -0.85
+  },
+  "NIFTY Midcap 100": {
+   "close": 61653.45,
+   "change_pct": -1.29
+  },
+  "NIFTY Smallcap 100": {
+   "close": 19822.5,
+   "change_pct": -0.91
+  }
+ },
+ "index_breadth": {
+  "up": 8,
+  "down": 137,
+  "unchanged": 1,
+  "up_pct": 5.5,
+  "reading": "broad decline",
+  "equity_indices": 146
+ },
+ "stock_breadth": {
+  "up": 826,
+  "down": 2166,
+  "unchanged": 33,
+  "up_pct": 27.3,
+  "reading": "broad decline",
+  "stocks": 3025
+ },
+ "india_vix": {
+  "level": 13.62,
+  "change_1d_pct": 1.66,
+  "vs_1w_ago": {
+   "change_pct": -9.02,
+   "base_level": 14.97,
+   "base_date": "2026-12-14",
+   "direction": "falling"
+  },
+  "vs_1m_ago": {
+   "change_pct": -21.36,
+   "base_level": 17.32,
+   "base_date": "2026-11-20",
+   "direction": "falling"
+  },
+  "range": {
+   "min": 9.15,
+   "max": 27.89,
+   "mean": 14.88,
+   "percentile": 44.9,
+   "window_from": "2025-12-22",
+   "window_to": "2026-12-21",
+   "trading_days": 245
+  }
+ },
+ "method": "index_breadth counts NSE equity indices by sign of NSE's published daily change. stock_breadth counts mainboard stocks (series EQ, BE, BZ) by close vs previous close. breadth reading: 'broad advance' when 60% or more rose, 'broad decline' when 40% or fewer rose, otherwise 'mixed'. india_vix changes compare the closing level with the last trading day on or before 1 week / 1 month earlier; percentile is the share of days in the window shown on which VIX closed lower. These are descriptive statistics, not a forecast."
+}

@@ -132,6 +132,22 @@ the holdings review and nothing else:
                             VALUE): fair-value range, after-tax upside and
                             the staged-buying plan are already computed
 
+# CHART LINES (computed levels)
+- `brief.charts` holds one `CHART <ticker>: ...` line per candidate, holding
+  and open call: trend, setup label, nearest support/resistance with touch
+  counts and ATR distance, RSI, relative strength, volume balance.
+- They are evidence to weigh, not a verdict. Any support or resistance level
+  your report quotes MUST come from these lines (or `out/charts.json`); never
+  derive a level by eye.
+- If a plan's target sits beyond a resistance level with 3 or more touches,
+  say so in the idea's thesis. `insufficient history` means no chart view:
+  say that, do not guess.
+- `brief.nse` is one line of NSE's own breadth and NIFTY valuation. A
+  percentile shows only once our own history holds 60 days ("n/60 d" until
+  then). The "shadow breadth regime" is recorded only: never use it to gate
+  or relabel the live regime. FII/DII flows are not offered by NSE's MCP, so
+  flows stay unavailable.
+
 # WORLD STEP (do this BEFORE any idea)
 World events reach prices through a few known channels: Fed rates, US yields
 and the dollar (foreign money leaves India, the rupee weakens); oil supply

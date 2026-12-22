@@ -129,8 +129,9 @@ Docs are updated in the SAME change as the code, never "later". Impact map:
 | If you change… | Update… |
 |---|---|
 | any `config.yaml` key | `docs/reference.md` config section; the guide that explains the feature |
-| a Telegram command | the command registry (help), `docs/portfolio-and-tax.md`, `docs/reference.md` |
-| a CLI subcommand or a new script | `docs/reference.md` command index and file map |
+| a Telegram command | the command registry (help), `docs/portfolio-and-tax.md`, `docs/reference.md`, `docs/commands.md` |
+| a CLI subcommand or a new script | `docs/reference.md` command index and file map, `docs/commands.md` |
+| a data source or fetch rule | `docs/sources.md` (terms check, allowed or not, and why) |
 | a gate in `costs.py` | `docs/how-it-works.md` gate list, `docs/reports.md` funnel labels |
 | tax, fees or FX | `docs/portfolio-and-tax.md`, `docs/how-it-works.md` tax table |
 | a report block or its wording | `docs/reports.md` |
@@ -141,6 +142,10 @@ Docs are updated in the SAME change as the code, never "later". Impact map:
 - No hard-coded counts in docs (tests, lines, scripts); say "the self-test
   suite".
 - Every change gets a `CHANGELOG-vX.Y.md`.
+- `docs/commands.md` is the one-page index of every command, each linked to
+  its guide. Keep it in step with `docs/reference.md`; it never replaces it.
+- Update this file (`CLAUDE.md`) in the same change when a rule, invariant,
+  convention or workflow changes, not only when code does.
 - `docs/prompts/` holds historic task prompts, not documentation; the checks
   skip it.
 - Finish every session by running `python3 scripts/docs_check.py` and showing
@@ -148,3 +153,11 @@ Docs are updated in the SAME change as the code, never "later". Impact map:
   back if docs drifted. `scripts/install_hooks.sh` adds a pre-commit hook.
 - Deliver: full implementation (no TODOs), tests, test output, changelog,
   updated docs, and a plain list of what you could not verify.
+
+### Code graph (graphify)
+- `graphify-out/` is a knowledge graph of this repo. For any question about
+  the code, query it first (`graphify query "..."`, `graphify def NAME`,
+  `callers`, `outline FILE`, or `graphify-out/GRAPH_REPORT.md`), then open raw
+  files only for the lines it points to.
+- After code or doc changes run `/graphify . --update` so the graph does not
+  go stale. `graphify-out/` is generated and untracked; do not hand-edit it.
