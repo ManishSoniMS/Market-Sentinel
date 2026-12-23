@@ -18,14 +18,19 @@ and a capped card, never an exception.
 from __future__ import annotations
 
 import datetime as dt
+import html
 import json
 import os
 import re
 import shutil
 import sys
 import time
+from urllib.parse import urljoin, urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_loader import load as load_config  # noqa: E402
+
 OUT = os.path.join(ROOT, "out")
 DOCS_DIR = os.path.join(OUT, "ipo_docs")
 URLS_PATH = os.path.join(ROOT, "data", "ipo_doc_urls.json")
@@ -38,14 +43,28 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-NSE_UPCOMING = "https://www.nseindia.com/api/all-upcoming-issues?category=ipo"
-NSE_CURRENT = "https://www.nseindia.com/api/ipo-current-issue"
-SEBI_LISTING = ("https://www.sebi.gov.in/sebiweb/home/HomeAction.do"
-                "?doListing=yes&sid=3&ssid=15&smid=11")
+CACHE_ROOT = os.path.join(OUT, "fetch_cache")
 
-# every reason a document can be missing; each yields a capped card
-FAIL_REASONS = ("not_found", "download_failed", "not_a_pdf",
-                "text_extraction_failed")
+# Discovery reads SEBI's own listings. It used to read NSE's website API,
+# which scrape.not_allowed forbids, and found nothing on every logged run
+# from 3 Nov 2026 on, so cards said "could not be found" with no lookup made.
+SEBI_HOST = "www.sebi.gov.in"
+SEBI_LISTING = ("https://www.sebi.gov.in/sebiweb/home/HomeAction.do"
+                "?doListing=yes&sid=3&ssid=15&smid={smid}")
+SEBI_PAGING = "https://www.sebi.gov.in/sebiweb/ajax/home/getnewslistinfo.jsp"
+SMID_RHP, SMID_DRAFT = 11, 10
+PAGE_GAP_S = 2.0
+CHUNK_BYTES = 1 << 20
+FETCH_LOG_LINES = 500
+ANALYST_SOURCE = "analyst search"
+HINT_RE = re.compile(r"https://www\.sebi\.gov\.in/filings/public-issues/"
+                     r"[a-z]{3}-\d{4}/[a-z0-9-]+_\d+\.html")
+
+# every reason a document can be missing; each yields a capped card.
+# "not_found" is no longer written; old log rows still carry it.
+FAIL_REASONS = ("not_found", "not_looked_up", "not_in_listing",
+                "listing_unreachable", "ambiguous_match", "sme_issue",
+                "download_failed", "not_a_pdf", "text_extraction_failed")
 
 # a PDF under this many extracted characters is a scan or an empty shell
 MIN_TEXT_CHARS = 5000
@@ -67,36 +86,77 @@ def slugify(name: str) -> str:
     return s or "unknown"
 
 
+def name_tokens(name: str) -> list:
+    """A company name or a SEBI slug reduced to the words that identify it."""
+    s = html.unescape(name or "").lower().strip()
+    if s.endswith(".html"):
+        s = re.sub(r"_\d+$", "", s[:-5])
+    # "(OYO / PRISM)" and "(formerly ...)" are notes, not part of the name
+    s = re.sub(r"\([^)]*(?:/|,|formerly)[^)]*\)", " ", s)
+    s = s.replace("&", " and ").replace("'", "").replace("\u2019", "")
+    s = " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+    # everything from the first document word on describes the filing
+    s = re.sub(r"\b(addendum|corrigendum|abridged|rhp|drhp|udrhp|red herring|"
+               r"prospectus)\b.*$", "", s)
+    s = re.sub(r"\bto the\b", " ", s)
+    out, run = [], ""
+    for t in s.split():
+        if len(t) == 1 and t.isalpha():
+            run += t                  # "K.P.R." and "k-p-r" both become "kpr"
+            continue
+        if run:
+            out.append(run)
+            run = ""
+        if t not in ("limited", "ltd", "private", "pvt", "ipo", "sme"):
+            out.append(t)
+    if run:
+        out.append(run)
+    if len(out) > 1 and out[-1] == "india":
+        out.pop()
+    return out
+
+
 def match_key(name: str) -> str:
-    """Identity of a company across sources that spell it differently:
-    'BLS Polymers Ltd' / 'BLS Polymers Limited', 'M.K. Sons' / 'M. K. Sons',
-    '&' / 'and'. The analyst's spelling is not NSE's, and a miss here silently
-    turns a read document into 'not found'."""
-    s = (name or "").lower().replace("&", " and ").replace(".", "")
-    s = re.sub(r"\b(limited|ltd|private|pvt)\b", " ", s)
-    return re.sub(r"[^a-z0-9]+", "", s)
+    """Identity of a company across sources that spell it differently."""
+    return "".join(name_tokens(name))
+
+
+def match_type(a: str, b: str) -> str | None:
+    """'exact', 'prefix' or None. The one rule every lookup here uses. A
+    prefix is a leading run of whole words, at least 2 words or 6 letters."""
+    x, y = name_tokens(a), name_tokens(b)
+    if not x or not y:
+        return None
+    if "".join(x) == "".join(y):
+        return "exact"
+    short, long = sorted((x, y), key=len)
+    if long[:len(short)] == short and (len(short) >= 2
+                                       or len(short[0]) >= 6):
+        return "prefix"
+    return None
+
+
+def same_company(a: str, b: str) -> bool:
+    return match_type(a, b) is not None
 
 
 def find_slug(name: str, root: str | None = None) -> str:
-    """Folder of an already-fetched issue whose name matches, else the
-    default slug."""
+    """Folder of an already-looked-up issue whose name matches (exactly, or
+    by the only prefix match), else the default slug."""
     base = root or DOCS_DIR
-    want = match_key(name)
+    prefix = []
     try:
         for d in sorted(os.listdir(base)):
-            st = load_status(d, base)
-            if match_key(st.get("name") or d) == want:
+            if not os.path.isdir(os.path.join(base, d)):
+                continue
+            kind = match_type(name, load_status(d, base).get("name") or d)
+            if kind == "exact":
                 return d
+            if kind:
+                prefix.append(d)
     except OSError:
         pass
-    return slugify(name)
-
-
-def _core_name(name: str) -> str:
-    """Company name without the legal suffix, for matching across sources
-    that disagree on 'Limited' vs 'Ltd.'."""
-    s = re.sub(r"\b(limited|ltd|private|pvt)\b\.?", " ", (name or "").lower())
-    return slugify(s)
+    return prefix[0] if len(prefix) == 1 else slugify(name)
 
 
 # ============================================================ fact checks
@@ -378,7 +438,7 @@ def load_status(slug: str, root: str | None = None) -> dict:
         with open(os.path.join(base, slug, "status.json"), encoding="utf-8") as f:
             return json.load(f)
     except Exception:  # noqa: BLE001
-        return {"status": "not_found"}
+        return {"status": "not_looked_up"}       # no folder: never looked up
 
 
 def load_pages(slug: str, root: str | None = None) -> dict:
@@ -398,14 +458,18 @@ def check_ipo(ipo: dict, status: dict, pages: dict,
     the Python-computed P/E. Returns the doc_check record the card renders and
     the log stores. Never raises: a malformed analyst block degrades to an
     unverified one."""
-    st = status.get("status", "not_found")
-    if st == "ok" and status.get("doc_type") == "DRHP":
-        st = "ok_drhp"
+    st = status.get("status", "not_looked_up")
     original = ipo.get("verdict")
     doc = ipo.get("doc") if isinstance(ipo.get("doc"), dict) else {}
     raw_facts = doc.get("facts") if isinstance(doc.get("facts"), dict) else {}
     periods = [p for p in (doc.get("periods") or []) if isinstance(p, str)]
     latest_fy = doc.get("latest_fy")
+    # fetched after today's analysis: it exists, but nobody has read it
+    if (st == "ok" and status.get("late_on") == dt.date.today().isoformat()
+            and not raw_facts):
+        st = "found_late"
+    elif st == "ok" and status.get("doc_type") == "DRHP":
+        st = "ok_drhp"
 
     have_doc = st in ("ok", "ok_drhp") and bool(pages)
     facts = {}
@@ -471,6 +535,11 @@ def check_ipo(ipo: dict, status: dict, pages: dict,
         "doc_date": status.get("doc_date"),
         "doc_source": status.get("source"),
         "doc_url": status.get("url"),
+        "doc_page_url": status.get("page_url"),
+        "doc_detail": status.get("detail"),
+        "listing_from": status.get("listing_from"),
+        "listing_to": status.get("listing_to"),
+        "matched_name": status.get("matched_name"),
         "latest_fy": latest_fy, "periods": periods,
         "facts": facts, "peers": peers,
         "facts_total": n_total, "facts_verified": n_ok,
@@ -578,118 +647,321 @@ def find_sections(pages: dict) -> dict:
 
 
 # ============================================================ network side
-def _get(url: str, session=None, timeout: int = 40):
+# Every request below goes through _get(): it refuses hosts on
+# scrape.not_allowed, follows redirects by hand so none can bounce onto a
+# refused (or, for analyst-supplied links, a non-SEBI) host, and logs every
+# SEBI request so a failure can be read after the fact.
+def _not_allowed_hosts() -> set:
+    try:
+        cfg = load_config()
+        return {str(e.get("domain", "")).lower()
+                for e in (cfg.get("scrape") or {}).get("not_allowed") or []
+                if isinstance(e, dict)}
+    except Exception:  # noqa: BLE001
+        # fail closed on the two hosts this module used to call
+        return {"www.nseindia.com", "api.bseindia.com"}
+
+
+def _ipo_cfg(key: str, default: int) -> int:
+    try:
+        return int((load_config().get("ipo") or {}).get(key, default))
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _log_request(method: str, url: str, status, seconds: float) -> None:
+    path = os.path.join(DOCS_DIR, "fetch_log.jsonl")
+    try:
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            lines = []
+        lines.append(json.dumps({
+            "at": dt.datetime.now().isoformat(timespec="seconds"),
+            "method": method, "url": url, "status": status,
+            "seconds": round(seconds, 2)}))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines[-FETCH_LOG_LINES:]) + "\n")
+    except OSError:
+        pass                                # a log never breaks a fetch
+
+
+def _get(url: str, session=None, timeout: int = 40, headers: dict | None = None,
+         stream: bool = False, data: dict | None = None,
+         sebi_only: bool = False):
+    """GET, or POST when `data` is given. With a stream, the logged time is
+    the time to the first byte."""
     import requests
-    return (session or requests).get(url, headers=HEADERS, timeout=timeout)
-
-
-def live_issues(today: dt.date | None = None, session=None) -> list:
-    """Mainboard issues that are open or open within 3 days. NSE publishes
-    this without a cookie; BSE returns 403 to scripts."""
-    today = today or dt.date.today()
-    rows, why = [], []
-    for url in (NSE_UPCOMING, NSE_CURRENT):
+    s = session or requests
+    method = "POST" if data is not None else "GET"
+    for _hop in range(4):
+        host = (urlsplit(url).hostname or "").lower()
+        if host in _not_allowed_hosts():
+            raise RuntimeError(f"{host} is on scrape.not_allowed")
+        if sebi_only and (host != SEBI_HOST or urlsplit(url).scheme != "https"):
+            raise RuntimeError(f"refused: {host or url} is not {SEBI_HOST}")
+        kw = {"headers": dict(HEADERS, **(headers or {})), "timeout": timeout,
+              "allow_redirects": False}
+        if stream:
+            kw["stream"] = True
+        t0 = time.time()
         try:
-            r = _get(url, session, 25)
-            if r.ok:
-                rows = r.json()
-                break
-            why.append(f"{url.rsplit('/', 1)[-1]}: HTTP {r.status_code}")
-        except Exception as e:  # noqa: BLE001
-            why.append(f"{url.rsplit('/', 1)[-1]}: {str(e)[:50]}")
-    out = []
-    for r in rows if isinstance(rows, list) else []:
-        if r.get("series") != "EQ":
-            continue                        # SME issues are not analysed
-        try:
-            o = dt.datetime.strptime(r["issueStartDate"], "%d-%b-%Y").date()
-            c = dt.datetime.strptime(r["issueEndDate"], "%d-%b-%Y").date()
-        except (KeyError, ValueError):
+            r = (s.post(url, data=data, **kw) if method == "POST"
+                 else s.get(url, **kw))
+        except Exception as e:
+            if host == SEBI_HOST:
+                _log_request(method, url, type(e).__name__, time.time() - t0)
+            raise
+        if host == SEBI_HOST:
+            _log_request(method, url, r.status_code, time.time() - t0)
+        if r.status_code in (301, 302, 303, 307, 308):
+            url = urljoin(url, (r.headers or {}).get("Location", ""))
+            method, data = "GET", None
             continue
-        if c >= today and (o - today).days <= 3:
-            out.append({"name": r.get("companyName"), "symbol": r.get("symbol"),
-                        "open_date": o.isoformat(), "close_date": c.isoformat()})
-    if not out and why:
-        print(f"[ipo-docs] live-issue feed unavailable ({'; '.join(why)})")
-    return out
+        return r
+    raise RuntimeError("too many redirects")
 
 
-def sebi_listing(session=None) -> list:
-    """Recent SEBI public-issue filings: [{title, date, page_url, kind}].
-    kind comes from the URL slug, the only reliable part of a messy row."""
-    r = _get(SEBI_LISTING, session)
-    if not r.ok:
-        raise RuntimeError(f"SEBI listing HTTP {r.status_code}")
+def _new_session():
+    """One session per run: SEBI's page-2 request wants page 1's cookie."""
+    import requests
+    return requests.Session()
+
+
+# ----------------------------------------------------------- SEBI listings
+class ListingError(RuntimeError):
+    pass
+
+
+def filing_company(title: str, slug: str) -> str:
+    """The company's name as SEBI wrote it, without the document words."""
+    name = re.split(r"\s*[-–—_]?\s*\b(?:addendum|corrigendum|abridged|"
+                    r"red\s+herring|udrhp|drhp|rhp|prospectus)\b",
+                    title or "", maxsplit=1, flags=re.I)[0].strip(" -–—_")
+    if name:
+        return name
+    return " ".join(name_tokens(slug)).title()
+
+
+def parse_listing(page: str, smid: int) -> list:
+    """[{slug, page_url, kind, date, title, company}] from one listing page.
+
+    The listing decides the kind, not the slug: many RHP slugs carry no "rhp"
+    (ksh-international-limited_98375.html), and the old slug test dropped
+    them. Only the row's own link text is read. Its title attribute and its
+    second link both say "Abridged Prospectus" on ordinary RHP rows."""
     out = []
-    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, re.S):
-        href = re.search(r"href=\"([^\"]*public-issues/[^\"]+\.html)\"", row)
-        if not href:
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S):
+        a = re.search(
+            r"<a\s+href=[\"']([^\"']*(?:public-issues/[^\"']+\.html|"
+            r"sebi_data/[^\"']+\.pdf))[\"']"
+            r"(?:\s+[\w-]+=(?:\"[^\"]*\"|'[^']*'))*\s*>([^<]*)", row)
+        if not a:
             continue
-        url = href.group(1)
+        url, title = a.group(1), " ".join(html.unescape(a.group(2)).split())
         slug = url.rsplit("/", 1)[-1]
-        kind = ("addendum" if "addendum" in slug or "corrigendum" in slug
-                else "drhp" if re.search(r"drhp|draft-red", slug)
-                else "rhp" if re.search(r"-rhp_\d+\.html$", slug)
-                else None)
-        if kind is None:
+        both = f"{slug} {title}".lower()
+        if re.search(r"addendum|corrigendum|abridged", both):
+            kind = "addendum"
+        elif smid == SMID_RHP:
+            kind = "rhp"
+        elif re.search(r"(?<![a-z])rhp(?![a-z])", both):
+            kind = "rhp"                  # SEBI files a few RHPs under drafts
+        else:
+            kind = "drhp"
+        if url.lower().endswith(".pdf") and kind != "addendum":
+            print(f"[ipo-docs] SEBI row links a bare PDF, not read: {title[:80]}")
             continue
-        d = re.search(r"([A-Z][a-z]{2} \d{1,2}, \d{4})", row)
+        d = re.search(r"<td[^>]*>\s*([A-Z][a-z]{2} \d{1,2}, \d{4})", row)
         try:
             date = dt.datetime.strptime(d.group(1), "%b %d, %Y").date().isoformat()
         except (AttributeError, ValueError):
             date = None
-        out.append({"slug": slug, "page_url": url, "kind": kind, "date": date})
+        out.append({"slug": slug, "page_url": url, "kind": kind, "date": date,
+                    "title": title, "company": filing_company(title, slug),
+                    "explicit": bool(re.search(r"rhp|red[- ]herring", both))})
     return out
 
 
-def match_filings(name: str, listing: list) -> dict:
-    core = _core_name(name)
-    mine = [x for x in listing if x["slug"].startswith(core + "-")
-            or x["slug"].startswith(core + "_")]
-    pick = lambda k: next((x for x in mine if x["kind"] == k), None)  # noqa: E731
+def _listing_page(smid: int, page: int, session) -> list:
+    first = SEBI_LISTING.format(smid=smid)
+    if page == 1:
+        r = _get(first, session, sebi_only=True)
+    else:
+        r = _get(SEBI_PAGING, session, sebi_only=True,
+                 headers={"Referer": first},
+                 data={"nextValue": str(page - 1), "next": "n", "search": "",
+                       "fromDate": "", "toDate": "", "fromYear": "",
+                       "toYear": "", "deptId": "-1", "sid": "3", "ssid": "15",
+                       "smid": str(smid), "ssidhidden": "15", "intmid": "-1",
+                       "sText": "Filings", "ssText": "Public Issues",
+                       "smText": "", "doDirect": str(page - 1)})
+    if not r.ok:
+        raise ListingError(f"HTTP {r.status_code}")
+    return parse_listing(r.text, smid)
+
+
+def sebi_listing(smid: int = 11, session=None, today: dt.date | None = None,
+                 write_cache: bool = True) -> dict:
+    """{rows, from, to}: listing pages back to the lookback cutoff, cached
+    once per day. Page 1 failing raises; a later page failing keeps what was
+    read, and `from` then says how far back that goes."""
+    today = today or dt.date.today()
+    cache = os.path.join(CACHE_ROOT, today.isoformat(), f"sebi_smid{smid}.json")
+    try:
+        with open(cache, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        pass
+    session = session or _new_session()
+    cutoff = (today - dt.timedelta(days=_ipo_cfg("rhp_lookback_days", 21))
+              ).isoformat()
+    rows, seen = [], set()
+    for page in range(1, max(1, _ipo_cfg("sebi_listing_pages", 4)) + 1):
+        if page > 1:
+            time.sleep(PAGE_GAP_S)
+        try:
+            got = _listing_page(smid, page, session)
+        except Exception as e:  # noqa: BLE001
+            why = str(e) if isinstance(e, ListingError) else "no response"
+            if page == 1:
+                raise ListingError(why) from e
+            print(f"[ipo-docs] SEBI listing page {page} failed ({why})")
+            break
+        new = [x for x in got if x["page_url"] not in seen]
+        rows += new
+        seen.update(x["page_url"] for x in new)
+        dates = [x["date"] for x in new if x["date"]]
+        if not dates or min(dates) < cutoff:
+            break
+    if not rows:
+        # an empty parse is a changed page, not an empty market
+        raise ListingError("no rows could be read")
+    dates = [x["date"] for x in rows if x["date"]]
+    result = {"rows": rows, "from": min(dates, default=None),
+              "to": max(dates, default=None)}
+    if write_cache:
+        _write_json(cache, result)
+    return result
+
+
+def _in_window(row: dict, today: dt.date) -> bool:
+    cutoff = today - dt.timedelta(days=_ipo_cfg("rhp_lookback_days", 21))
+    return not row.get("date") or row["date"] >= cutoff.isoformat()
+
+
+def _row_match(name: str, row: dict) -> str | None:
+    kinds = {match_type(name, row["slug"]), match_type(name, row.get("company"))}
+    return "exact" if "exact" in kinds else "prefix" if "prefix" in kinds else None
+
+
+def match_filings(name: str, rows: list, today: dt.date | None = None) -> dict:
+    """An exact match wins. A prefix match counts only when it is the only
+    company in the lookback window that matches; two or more is ambiguous and
+    nothing is picked."""
+    today = today or dt.date.today()
+    mine = [x for x in rows if _row_match(name, x) == "exact"]
+    exact, ambiguous = bool(mine), []
+    if not mine:
+        groups: dict = {}
+        for x in rows:
+            if _in_window(x, today) and _row_match(name, x):
+                groups.setdefault(match_key(x["company"]), []).append(x)
+        if len(groups) == 1:
+            mine = next(iter(groups.values()))
+        elif groups:
+            ambiguous = sorted(g[0]["company"] for g in groups.values())
+
+    def pick(kind):
+        hits = [x for x in mine if x["kind"] == kind]
+        # a row that says "RHP" beats a final "Prospectus"; then the newest
+        hits.sort(key=lambda x: (x.get("explicit", False), x["date"] or ""),
+                  reverse=True)
+        return hits[0] if hits else None
+
     return {"rhp": pick("rhp"), "drhp": pick("drhp"),
-            "addenda": [x for x in mine if x["kind"] == "addendum"]}
+            "addenda": [x for x in mine if x["kind"] == "addendum"],
+            "exact": exact, "ambiguous": ambiguous}
 
 
-def pdf_url_from_page(html: str, base: str) -> str | None:
-    m = re.search(r"file=(https?://[^'\"&\s]+\.pdf)", html, re.I)
+# ------------------------------------------------------------------- files
+def pdf_url_from_page(html_text: str, base: str) -> str | None:
+    m = re.search(r"file=(https?://[^'\"&\s]+\.pdf)", html_text, re.I)
     if m:
         return m.group(1)
-    m = re.search(r"href=[\"']([^\"']+\.pdf)[\"']", html, re.I)
+    m = re.search(r"href=[\"']([^\"']+\.pdf)[\"']", html_text, re.I)
     if m:
         u = m.group(1)
-        if u.startswith("http"):
-            return u
-        from urllib.parse import urljoin
-        return urljoin(base, u)
+        return u if u.startswith("http") else urljoin(base, u)
     return None
 
 
 def download_pdf(url: str, dest: str, session=None, attempts: int = 5,
-                 pause: float = 3.0) -> str:
+                 pause: float = 3.0, info: dict | None = None,
+                 deadline: float | None = None,
+                 sebi_only: bool = False) -> str:
     """'ok' or a FAIL_REASONS value. SEBI's server drops large downloads
-    mid-stream now and then (IncompleteRead on a 6 MB file, seen live), so a
-    broken connection is retried before it is called a failure. A page that
-    is not a PDF is saved by nobody; a half-written file never stays."""
-    r = None
+    mid-stream now and then (IncompleteRead on a 6 MB file, seen live), so the
+    file is streamed to disk and, where the server allows ranges, resumed
+    instead of restarted. A file shorter than Content-Length is never ok."""
+    info = info if info is not None else {}
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    part = dest + ".part"
+    if os.path.exists(part):
+        os.remove(part)
+    have, resumable, complete = 0, False, False
+    info.update(attempts=0, bytes=0)
     for n in range(attempts):
-        try:
-            r = _get(url, session, 180)
+        if deadline and time.time() > deadline:
             break
-        except Exception:  # noqa: BLE001
-            r = None
+        info["attempts"] = n + 1
+        head = {"Accept-Encoding": "identity"}
+        if have and resumable:
+            head["Range"] = f"bytes={have}-"
+        try:
+            r = _get(url, session, 180, headers=head, stream=True,
+                     sebi_only=sebi_only)
+            if not r.ok:
+                break
+            appending = "Range" in head and r.status_code == 206
+            if not appending:
+                have = 0
+            h = r.headers or {}
+            resumable = (r.status_code == 206
+                         or "bytes" in h.get("Accept-Ranges", "").lower())
+            total = None
+            if appending:
+                m = re.search(r"/(\d+)$", h.get("Content-Range", ""))
+                total = int(m.group(1)) if m else None
+            elif str(h.get("Content-Length", "")).isdigit():
+                total = int(h["Content-Length"])
+            with open(part, "ab" if appending else "wb") as f:
+                for chunk in r.iter_content(CHUNK_BYTES):
+                    f.write(chunk)
+                    have += len(chunk)
+                    if deadline and time.time() > deadline:
+                        raise OSError("out of time")
+            if total and have < total:
+                raise OSError(f"truncated at {have} of {total} bytes")
+            complete = True
+            break
+        except Exception as e:  # noqa: BLE001
+            info["error"] = str(e)[:120]
+            have = os.path.getsize(part) if os.path.exists(part) else 0
             if n + 1 < attempts:
                 time.sleep(pause * (n + 1))
-    if r is None or not r.ok:
-        return "download_failed"
-    if r.content[:5] != b"%PDF-":
-        return "not_a_pdf"
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    tmp = dest + ".part"
-    with open(tmp, "wb") as f:
-        f.write(r.content)
-    os.replace(tmp, dest)
-    return "ok"
+    info["bytes"] = have
+    result = "download_failed"
+    if complete:
+        with open(part, "rb") as f:
+            result = "ok" if b"%PDF-" in f.read(1024) else "not_a_pdf"
+    if result == "ok":
+        os.replace(part, dest)
+    elif os.path.exists(part):
+        os.remove(part)
+    return result
 
 
 def extract_pages(pdf_path: str) -> tuple:
@@ -711,18 +983,24 @@ def extract_pages(pdf_path: str) -> tuple:
     return pages, "ok"
 
 
-def resolve_pdf_url(url: str, session=None) -> str | None:
-    """An owner-supplied URL may be the PDF or the SEBI page that frames it."""
+def resolve_pdf_url(url: str, session=None,
+                    sebi_only: bool = False) -> str | None:
+    """A supplied URL may be the PDF or the SEBI page that frames it."""
     if url.lower().split("?")[0].endswith(".pdf"):
         return url
     try:
-        r = _get(url, session)
+        r = _get(url, session, sebi_only=sebi_only)
         return pdf_url_from_page(r.text, url) if r.ok else None
     except Exception:  # noqa: BLE001
         return None
 
 
-# ---------------------------------------------------------- owner override
+# ------------------------------------------------ owner and analyst links
+def valid_hint(url) -> bool:
+    """An analyst-supplied link may only be a SEBI public-issue filing page."""
+    return bool(isinstance(url, str) and HINT_RE.fullmatch(url))
+
+
 def _read_urls() -> dict:
     try:
         with open(URLS_PATH, encoding="utf-8") as f:
@@ -732,23 +1010,56 @@ def _read_urls() -> dict:
         return {}
 
 
-def set_override(name: str, url: str) -> dict:
-    """/ipo doc NAME URL. Keyed by name slug; the next docs run uses it."""
-    d = _read_urls()
-    d[slugify(name)] = {"name": name, "url": url,
-                        "added": dt.date.today().isoformat()}
+def _save_urls(d: dict) -> None:
     os.makedirs(os.path.dirname(URLS_PATH), exist_ok=True)
     with open(URLS_PATH, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1)
+
+
+def set_override(name: str, url: str) -> dict:
+    """/ipo doc NAME URL. Keyed by name slug; the next docs run uses it."""
+    d = _read_urls()
+    d[slugify(name)] = {"name": name, "url": url, "source": "owner",
+                        "added": dt.date.today().isoformat()}
+    _save_urls(d)
     return d[slugify(name)]
 
 
+def _is_owner(entry: dict) -> bool:
+    return entry.get("source") != ANALYST_SOURCE    # old entries have none
+
+
+def _entry_for(name: str) -> dict | None:
+    """The stored link for this company: the owner's always beats the
+    analyst's, and an exact name beats a prefix."""
+    hits = [(not _is_owner(v), match_type(name, v.get("name")) != "exact", i, v)
+            for i, v in enumerate(_read_urls().values())
+            if match_type(name, v.get("name"))]
+    return min(hits)[3] if hits else None
+
+
 def _override_for(name: str) -> str | None:
-    want = match_key(name)
-    for v in _read_urls().values():
-        if match_key(v.get("name", "")) == want:
-            return v.get("url")
-    return None
+    e = _entry_for(name)
+    return e.get("url") if e else None
+
+
+def set_analyst_hint(name: str, url: str, close_date: str | None) -> bool:
+    """Remember the analyst's SEBI link for tomorrow. Never over an owner
+    entry, and never over a file that exists but cannot be read."""
+    if not valid_hint(url):
+        return False
+    d = _read_urls()
+    if not d and os.path.exists(URLS_PATH) and os.path.getsize(URLS_PATH) > 2:
+        print("[ipo-docs] data/ipo_doc_urls.json is unreadable — not touched")
+        return False
+    old = _entry_for(name)
+    if old and _is_owner(old):
+        return False
+    d[slugify(name)] = {"name": name, "url": url, "source": ANALYST_SOURCE,
+                        "close_date": close_date,
+                        "added": dt.date.today().isoformat()}
+    _save_urls(d)
+    return True
 
 
 # ------------------------------------------------------------- one issue
@@ -758,63 +1069,140 @@ def _write_json(path: str, obj) -> None:
         json.dump(obj, f)
 
 
-def fetch_issue(issue: dict, listing: list | None, listing_err: str | None,
-                session=None, root: str | None = None) -> dict:
-    """Get, extract and index one issue's offer document. Never raises."""
+def _is_sme(issue: dict) -> bool:
+    return bool(re.search(r"\bsme\b|emerge",
+                          str(issue.get("exchange") or ""), re.I))
+
+
+def _delete_after(close: str | None, filed: str | None) -> str:
+    today = dt.date.today()
+    try:
+        return (dt.date.fromisoformat(close) + dt.timedelta(days=10)).isoformat()
+    except (TypeError, ValueError):
+        pass
+    after = today + dt.timedelta(days=14)
+    try:        # outlive the lookback window, or it is downloaded all again
+        after = max(after, dt.date.fromisoformat(filed) + dt.timedelta(
+            days=_ipo_cfg("rhp_lookback_days", 21) + 1))
+    except (TypeError, ValueError):
+        pass
+    return after.isoformat()
+
+
+def fetch_issue(issue: dict, listing: dict | None, listing_err: str | None,
+                session=None, root: str | None = None, draft=None,
+                allow_download: bool = True,
+                deadline: float | None = None) -> dict:
+    """Get, extract and index one issue's offer document. Never raises.
+    `draft` is a callable returning the draft-offer listing (read only for a
+    known name that has no RHP). `st["attempted"]` marks a spent fetch."""
     base = root or DOCS_DIR
     name = issue["name"]
-    slug = slugify(name)
+    slug = find_slug(name, base)
     folder = os.path.join(base, slug)
     status_path = os.path.join(folder, "status.json")
     close = issue.get("close_date")
-    try:
-        delete_after = (dt.date.fromisoformat(close)
-                        + dt.timedelta(days=10)).isoformat()
-    except (TypeError, ValueError):
-        delete_after = (dt.date.today() + dt.timedelta(days=14)).isoformat()
-    st = {"name": name, "slug": slug, "status": "not_found",
-          "fetched_on": dt.date.today().isoformat(),
-          "close_date": close, "delete_after": delete_after}
+    st = {"name": name, "slug": slug, "status": "not_in_listing",
+          "fetched_on": dt.date.today().isoformat(), "close_date": close,
+          "delete_after": _delete_after(close, None)}
+    attempted = False
+    entry = _entry_for(name)
+    owner = entry if entry and _is_owner(entry) else None
+    hint = issue.get("hint") or (entry.get("url") if entry and not owner
+                                 else None)
+    hint = hint if valid_hint(hint) else None
 
     prev = load_status(slug, base)
-    if prev.get("status") == "ok" and os.path.exists(
-            os.path.join(folder, "sections.json")) and not _override_for(name):
+    done = prev.get("status") == "ok" and os.path.exists(
+        os.path.join(folder, "sections.json"))
+    if done and (not owner or owner.get("url") in
+                 (prev.get("override"), prev.get("url"))):
+        if close and prev.get("close_date") != close:
+            prev.update(close_date=close,
+                        delete_after=_delete_after(close, None))
+            _write_json(status_path, prev)
         return prev                       # already done on an earlier day
 
     t0 = time.time()
     try:
-        url = doc_type = date = source = None
-        addenda = []
-        ov = _override_for(name)
-        if ov:
-            url, doc_type, source = resolve_pdf_url(ov, session), "RHP", \
-                "owner (/ipo doc)"
-            if not url:
-                st["status"] = "not_found"
-        if not url and listing is not None:
-            m = match_filings(name, listing)
-            hit = m["rhp"] or m["drhp"]
+        url = doc_type = date = source = page = matched = None
+        sebi_only, addenda = False, []
+        if owner:
+            url = resolve_pdf_url(owner["url"], session)
+            if url:
+                doc_type, source = "RHP", "owner (/ipo doc)"
+                st["override"] = owner["url"]
+                if done and url == prev.get("url"):
+                    return prev
+            else:
+                st.update(status="download_failed",
+                          detail="no PDF link could be read from the owner URL")
+        if not url and _is_sme(issue):
+            st.update(status="sme_issue")
+            _write_json(status_path, st)
+            return st
+        if not url:
+            m = match_filings(name, (listing or {}).get("rows") or [])
+            hit = m["rhp"]
+            if not hit and not m["ambiguous"] and draft and issue.get("known"):
+                drafts = draft()
+                dm = match_filings(name, (drafts or {}).get("rows") or [])
+                hit = dm["rhp"] or dm["drhp"]
+                if hit:
+                    m["exact"] = dm["exact"]
+                elif dm["ambiguous"]:
+                    m["ambiguous"] = dm["ambiguous"]
+            if m["ambiguous"] and not hit:
+                st.update(status="ambiguous_match", candidates=m["ambiguous"])
+                _write_json(status_path, st)
+                return st
             if hit:
                 doc_type = "RHP" if hit["kind"] == "rhp" else "DRHP"
                 date, source = hit["date"], "SEBI public-issue filings"
+                page, addenda = hit["page_url"], m["addenda"]
+                matched = None if m["exact"] else hit["company"]
+            elif hint:
+                doc_type = ("DRHP" if re.search(r"drhp", hint) else "RHP")
+                source, page = ANALYST_SOURCE, hint
+                company = filing_company("", hint.rsplit("/", 1)[-1])
+                matched = (None if match_type(name, company) == "exact"
+                           else company)
+            if page:
+                sebi_only = True
+                if not allow_download:
+                    st.update(status="not_looked_up", deferred=True)
+                    return st                  # no folder: nothing was fetched
+                attempted = True
                 try:
-                    r = _get(hit["page_url"], session)
-                    url = pdf_url_from_page(r.text, hit["page_url"]) \
-                        if r.ok else None
-                except Exception:  # noqa: BLE001
-                    url = None
+                    r = _get(page, session, sebi_only=True)
+                    url = pdf_url_from_page(r.text, page) if r.ok else None
+                    why = None if r.ok else f"filing page HTTP {r.status_code}"
+                except Exception as e:  # noqa: BLE001
+                    url, why = None, f"filing page: {str(e)[:80]}"
                 if not url:
-                    st["status"] = "download_failed"
-            addenda = m["addenda"]
-        elif not url and listing_err:
-            st["status"] = "download_failed"
-            st["detail"] = listing_err
+                    st.update(status="download_failed", page_url=page,
+                              detail=why or "no PDF link on the filing page")
+            elif listing_err:
+                st.update(status="listing_unreachable", detail=listing_err)
+            else:
+                st.update(listing_from=(listing or {}).get("from"),
+                          listing_to=(listing or {}).get("to"))
         if url:
-            r = download_pdf(url, os.path.join(folder, "rhp.pdf"), session)
-            st.update({"url": url, "doc_type": doc_type, "doc_date": date,
-                       "source": source})
+            if not allow_download:
+                st.update(status="not_looked_up", deferred=True)
+                return st
+            attempted = True
+            info: dict = {}
+            r = download_pdf(url, os.path.join(folder, "rhp.pdf"), session,
+                             info=info, deadline=deadline, sebi_only=sebi_only)
+            st.update({"url": url, "page_url": page, "doc_type": doc_type,
+                       "doc_date": date, "source": source,
+                       "matched_name": matched,
+                       "delete_after": _delete_after(close, date),
+                       "attempts": info.get("attempts"),
+                       "bytes": info.get("bytes")})
             if r != "ok":
-                st["status"] = r
+                st.update(status=r, detail=info.get("error"))
             else:
                 t1 = time.time()
                 pages, why = extract_pages(os.path.join(folder, "rhp.pdf"))
@@ -827,10 +1215,14 @@ def fetch_issue(issue: dict, listing: list | None, listing_err: str | None,
                     notes = []
                     for n, a in enumerate(addenda[:3], 1):
                         try:
-                            ar = _get(a["page_url"], session)
-                            au = pdf_url_from_page(ar.text, a["page_url"])
+                            au = a["page_url"]
+                            if not au.lower().endswith(".pdf"):
+                                ar = _get(au, session, sebi_only=True)
+                                au = pdf_url_from_page(ar.text, a["page_url"])
                             ap = os.path.join(folder, f"addendum_{n}.pdf")
-                            if au and download_pdf(au, ap, session) == "ok":
+                            if au and download_pdf(
+                                    au, ap, session, sebi_only=True,
+                                    deadline=deadline) == "ok":
                                 apg, aw = extract_pages_any(ap)
                                 if apg:
                                     _write_json(os.path.join(
@@ -843,19 +1235,17 @@ def fetch_issue(issue: dict, listing: list | None, listing_err: str | None,
                     _write_json(os.path.join(folder, "sections.json"),
                                 {"sections": secs, "addenda": notes,
                                  "page_count": len(pages)})
-                    st["status"] = "ok"
-                    st["page_count"] = len(pages)
-                    st["sections_found"] = sorted(secs)
-                    st["seconds_download"] = round(t1 - t0, 1)
-                    st["seconds_extract"] = round(time.time() - t1, 1)
-        elif st["status"] == "not_found":
-            st["detail"] = ("no RHP or DRHP in the SEBI listing and no "
-                            "owner URL")
+                    st.pop("detail", None)
+                    st.update(status="ok", page_count=len(pages),
+                              chars=sum(len(t) for t in pages.values()),
+                              sections_found=sorted(secs),
+                              seconds_download=round(t1 - t0, 1),
+                              seconds_extract=round(time.time() - t1, 1))
     except Exception as e:  # noqa: BLE001
         st["status"] = "download_failed"
         st["detail"] = str(e)[:120]
     _write_json(status_path, st)
-    return st
+    return dict(st, attempted=attempted)
 
 
 def write_page_files(folder: str, pages: dict) -> None:
@@ -897,43 +1287,272 @@ def cleanup(today: dt.date | None = None, root: str | None = None) -> list:
     return gone
 
 
-def run_docs() -> None:
+# --------------------------------------------------------------- discovery
+def _analysed(path: str) -> list:
+    try:
+        with open(path, encoding="utf-8") as f:
+            ipos = json.load(f).get("ipos")
+        return [i for i in ipos if isinstance(i, dict) and i.get("name")]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def known_names(today: dt.date) -> list:
+    """Names already known from elsewhere: stored links, and the analyst's
+    last list while the issue is still open. run_daily.sh keeps yesterday's
+    analysis as ipo_analysis_prev.json before it clears today's."""
+    found = []
+
+    def add(name, close=None, exchange=None):
+        for k in found:
+            if match_type(k["name"], name) == "exact":
+                k["close_date"] = k["close_date"] or close
+                k["exchange"] = k["exchange"] or exchange
+                return
+        found.append({"name": name, "close_date": close,
+                      "exchange": exchange, "known": True})
+
+    iso = today.isoformat()
+    for v in _read_urls().values():
+        if v.get("name") and (_is_owner(v) or
+                              (v.get("close_date") or v.get("added", "")) >= iso):
+            add(v["name"], v.get("close_date"))
+    for fn in ("ipo_analysis_prev.json", "ipo_analysis.json"):
+        for i in _analysed(os.path.join(OUT, fn)):
+            close = str(i.get("close_date") or "")
+            if close >= iso:
+                add(i["name"], close, i.get("exchange"))
+    return found
+
+
+def discover(listing: dict | None, today: dt.date) -> list:
+    """Known names first, then the newest RHP rows nobody has claimed."""
+    issues = known_names(today)
+    rows = [x for x in (listing or {}).get("rows") or []
+            if x["kind"] == "rhp" and _in_window(x, today)]
+    rows.sort(key=lambda x: x["date"] or "", reverse=True)
+    claimed = set()
+    for k in issues:
+        hit = match_filings(k["name"], rows, today)["rhp"]
+        if hit:
+            claimed.add(match_key(hit["company"]))
+    for x in rows:
+        key = match_key(x["company"])
+        if key in claimed:
+            continue
+        claimed.add(key)
+        if re.search(r"\b(invit|reit|(infrastructure|real[- ]estate)[- ]"
+                     r"investment[- ]trust)\b", f"{x['title']} {x['slug']}", re.I):
+            print(f"[ipo-docs] skipped (InvIT/REIT): {x['company']}")
+            continue
+        issues.append({"name": x["company"], "close_date": None})
+    return issues
+
+
+def _draft_reader(session):
+    """The draft-offer listing, read at most once per run and only if asked."""
+    memo: list = []
+
+    def read():
+        if not memo:
+            time.sleep(PAGE_GAP_S)
+            try:
+                memo.append(sebi_listing(SMID_DRAFT, session))
+            except Exception as e:  # noqa: BLE001
+                print(f"[ipo-docs] SEBI draft listing unreachable ({str(e)[:60]})")
+                memo.append(None)
+        return memo[0]
+    return read
+
+
+def _index_entry(name: str, st: dict) -> dict:
+    return {"name": name, "slug": st.get("slug"), "status": st["status"],
+            "doc_type": st.get("doc_type"), "doc_date": st.get("doc_date")}
+
+
+def _status_line(name: str, st: dict) -> str:
+    extra = ""
+    if st["status"] == "ok":
+        extra = (f" {st.get('doc_type')} dated {st.get('doc_date')} "
+                 f"via {st.get('source')}, {st.get('page_count')} pp "
+                 f"({st.get('seconds_download', '?')}s download, "
+                 f"{st.get('seconds_extract', '?')}s extract)")
+    elif st.get("deferred"):
+        extra = " (deferred: ipo.max_docs_per_run reached)"
+    elif st.get("detail") or st.get("candidates"):
+        extra = f" ({st.get('detail') or ', '.join(st['candidates'])})"
+    return f"[ipo-docs] {name}: {st['status']}{extra}"
+
+
+def _load_listing(session) -> tuple:
+    try:
+        return sebi_listing(SMID_RHP, session), None
+    except Exception as e:  # noqa: BLE001
+        print(f"[ipo-docs] SEBI listing unreachable ({str(e)[:60]})")
+        return None, str(e)[:60]
+
+
+def run_docs(session=None, today: dt.date | None = None) -> None:
     """ipo.py docs. Always exits normally: documents are an enhancement."""
-    issues = live_issues()
-    seen = {match_key(i["name"]) for i in issues}
-    for v in _read_urls().values():           # owner-supplied names count too
-        if v.get("name") and match_key(v["name"]) not in seen:
-            issues.append({"name": v["name"]})
-            seen.add(match_key(v["name"]))
+    today = today or dt.date.today()
     gone = cleanup()
     if gone:
         print(f"[ipo-docs] removed finished: {', '.join(gone)}")
+    session = session or _new_session()
+    listing, err = _load_listing(session)
+    if listing:
+        print(f"[ipo-docs] SEBI RHP list: {len(listing['rows'])} rows, "
+              f"{listing['from']} to {listing['to']}")
+    draft = _draft_reader(session)
+    budget = _ipo_cfg("max_docs_per_run", 6)
     index = []
-    if issues:
-        listing, err = None, None
-        try:
-            listing = sebi_listing()
-        except Exception as e:  # noqa: BLE001
-            err = f"SEBI listing unreachable ({str(e)[:60]})"
-            print(f"[ipo-docs] {err}")
-        for i in issues:
-            st = fetch_issue(i, listing, err)
-            index.append({"name": i["name"], "slug": st.get("slug"),
-                          "status": st["status"], "doc_type": st.get("doc_type"),
-                          "doc_date": st.get("doc_date")})
-            extra = ""
-            if st["status"] == "ok":
-                extra = (f" {st.get('doc_type')} dated {st.get('doc_date')} "
-                         f"via {st.get('source')}, {st.get('page_count')} pp "
-                         f"({st.get('seconds_download', '?')}s download, "
-                         f"{st.get('seconds_extract', '?')}s extract)")
-            print(f"[ipo-docs] {i['name']}: {st['status']}{extra}")
-    else:
-        print("[ipo-docs] no live mainboard issue found")
+    for i in discover(listing, today):
+        st = fetch_issue(i, listing, err, session, draft=draft,
+                         allow_download=budget > 0)
+        budget -= 1 if st.get("attempted") else 0
+        index.append(_index_entry(i["name"], st))
+        print(_status_line(i["name"], st))
+    if not index:
+        print("[ipo-docs] no RHP filed in the lookback window and no known name")
     _write_json(os.path.join(DOCS_DIR, "index.json"),
-                {"as_of": dt.date.today().isoformat(), "issues": index})
+                {"as_of": today.isoformat(), "issues": index})
+
+
+def run_late(session=None) -> None:
+    """ipo.py docs --late: a second chance for issues the analyst named that
+    have no document yet. The verdict stays capped today (nobody read it)."""
+    ipos = _analysed(os.path.join(OUT, "ipo_analysis.json"))
+    deadline = time.time() + _ipo_cfg("late_fetch_seconds", 240)
+    left = _ipo_cfg("late_fetch_max", 3)
+    listing, err, loaded = None, None, False
+    session = session or _new_session()
+    index_path = os.path.join(DOCS_DIR, "index.json")
+    try:
+        with open(index_path, encoding="utf-8") as f:
+            index = json.load(f)
+    except Exception:  # noqa: BLE001
+        index = {"as_of": dt.date.today().isoformat(), "issues": []}
+    for ipo in ipos:
+        name = ipo["name"]
+        if load_status(find_slug(name)).get("status") == "ok" or _is_sme(ipo):
+            continue
+        hint = ipo.get("doc_url_hint")
+        if hint and not valid_hint(hint):
+            print(f"[ipo-docs] late: {name}: doc_url_hint rejected (not a SEBI "
+                  f"filing page): {str(hint)[:100]!r}")
+            hint = None
+        if hint:
+            set_analyst_hint(name, hint, ipo.get("close_date"))
+        if left <= 0 or time.time() > deadline:
+            print(f"[ipo-docs] late: {name}: not tried (cap reached)")
+            continue
+        if not loaded:
+            (listing, err), loaded = _load_listing(session), True
+        st = fetch_issue({"name": name, "close_date": ipo.get("close_date"),
+                          "known": True, "hint": hint},
+                         listing, err, session, draft=_draft_reader(session),
+                         deadline=deadline)
+        left -= 1 if st.get("attempted") else 0
+        if st["status"] == "ok":
+            st["late_on"] = dt.date.today().isoformat()
+            st.pop("attempted", None)
+            _write_json(os.path.join(DOCS_DIR, st["slug"], "status.json"), st)
+        index["issues"] = [x for x in index.get("issues") or []
+                           if match_type(x.get("name"), name) != "exact"]
+        index["issues"].append(_index_entry(name, st))
+        print(_status_line(name, st).replace("[ipo-docs]", "[ipo-docs] late:"))
+    _write_json(index_path, index)
+
+
+# ---------------------------------------------------------------- diagnose
+def diagnose(name: str, fetch: bool = False, session=None,
+             today: dt.date | None = None) -> list:
+    """Every step of the lookup for one name, as lines. Without `fetch` it
+    writes nothing but the request log."""
+    today = today or dt.date.today()
+    session = session or _new_session()
+    out = [f"diagnose: {name}",
+           f"normalised: {' '.join(name_tokens(name)) or '(empty)'}"]
+    entry = _entry_for(name)
+    out.append("stored link: " + (
+        f"{entry.get('source') or 'owner'}: {entry.get('url')}" if entry
+        else "none"))
+    slug = find_slug(name)
+    prev = load_status(slug)
+    out.append(f"folder {slug}: {prev.get('status')}")
+    listings = {}
+    for smid, label in ((SMID_RHP, "RHP (smid=11)"),
+                        (SMID_DRAFT, "draft (smid=10)")):
+        if smid == SMID_DRAFT:
+            if match_filings(name, listings.get(SMID_RHP, []), today)["rhp"]:
+                out.append("draft (smid=10): not needed, an RHP matched")
+                break
+            time.sleep(PAGE_GAP_S)
+        try:
+            got = sebi_listing(smid, session, today, write_cache=False)
+        except Exception as e:  # noqa: BLE001
+            out.append(f"{label}: unreachable ({str(e)[:60]})")
+            continue
+        listings[smid] = got["rows"]
+        out.append(f"{label}: {len(got['rows'])} rows, {got['from']} to "
+                   f"{got['to']}")
+        first = (name_tokens(name) or [""])[0]
+        for x in got["rows"]:
+            kind = _row_match(name, x)
+            if kind:
+                why = f"{kind} match"
+                if kind == "prefix" and not _in_window(x, today):
+                    why += ", outside the lookback window"
+            elif first and first in name_tokens(x["company"]):
+                why = "no: shares a word, not a leading run of the name"
+            else:
+                continue
+            out.append(f"  {x['date']} {x['kind']} {x['company']} -> {why}")
+    hit = None
+    for smid, rows in listings.items():
+        m = match_filings(name, rows, today)
+        if m["ambiguous"]:
+            out.append(f"ambiguous: {', '.join(m['ambiguous'])}")
+        hit = hit or m["rhp"] or (m["drhp"] if smid == SMID_DRAFT else None)
+    page = hit["page_url"] if hit else (
+        entry.get("url") if entry else None)
+    if page and not page.lower().split("?")[0].endswith(".pdf"):
+        try:
+            r = _get(page, session)
+            out.append(f"filing page: HTTP {r.status_code} {page}")
+            out.append(f"PDF URL: {pdf_url_from_page(r.text, page) or 'none found'}")
+        except Exception as e:  # noqa: BLE001
+            out.append(f"filing page: failed ({str(e)[:80]})")
+    elif not page:
+        out.append("filing page: none to open")
+    if fetch:
+        listing = {"rows": listings.get(SMID_RHP, []), "from": None, "to": None}
+        prev = fetch_issue(
+            {"name": name, "known": True}, listing, None, session,
+            draft=lambda: {"rows": listings.get(SMID_DRAFT, [])})
+    else:
+        out.append("download: not attempted (CLI: add --fetch); the figures "
+                   "below are the folder's")
+    out.append(f"attempts: {prev.get('attempts', '-')}, bytes: "
+               f"{prev.get('bytes', '-')}, characters extracted: "
+               f"{prev.get('chars', '-')}")
+    if prev.get("detail"):
+        out.append(f"detail: {prev['detail']}")
+    out.append(f"final status: {prev.get('status')}")
+    return out
+
+
+def main(argv: list) -> None:
+    if argv and argv[0] == "diagnose":
+        names = [a for a in argv[1:] if a != "--fetch"]
+        if not names:
+            print('usage: ipo_doc.py diagnose "NAME" [--fetch]')
+            return
+        print("\n".join(diagnose(" ".join(names), fetch="--fetch" in argv)))
+    else:
+        run_docs()
 
 
 if __name__ == "__main__":
-    run_docs()
+    main(sys.argv[1:])
     sys.exit(0)

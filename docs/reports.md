@@ -453,6 +453,9 @@ Only for mainboard issues, open or opening within three days.
 
 Every IPO is judged from the company's own **RHP** (the final prospectus filed
 just before the issue opens), found through the SEBI public-issue filings.
+Names are matched by one rule: exact, or a leading run of whole words when only
+one recent filing fits. A card that matched that way says
+`SEBI filing matched by name: <legal name>`; check it is your company.
 Python downloads it and indexes the sections that matter; the analyst reads
 those pages and writes each fact with its **page** (the PDF page index in
 `pages.json`, not the number printed on the page), the **unit the document
@@ -489,7 +492,20 @@ EPS and the peer table. Otherwise it becomes `NEUTRAL` with
 `cannot apply: <fact> not verified against the offer document`, and
 `data/ipo_log.jsonl` records both verdicts. When no document could be read,
 message 1 opens with `⚠️ Offer document not read (<reason>) — verdict capped at
-NEUTRAL` and the command to supply it, `/ipo doc <NAME> <URL>`. If only the
+NEUTRAL`, usually with the command to supply it, `/ipo doc <NAME> <URL>`:
+
+| Reason on the card | Meaning |
+|---|---|
+| the document was not looked up for this name (it was not in SEBI's recent RHP list): send /ipo doc NAME URL | nothing was fetched for this name (also when the daily cap deferred it) |
+| no RHP in SEBI's RHP filings from DATE to DATE | looked, not in the rows read |
+| SEBI's filing list could not be reached (HTTP n) | the lookup itself failed |
+| several SEBI filings match this name: send /ipo doc with the right link | ambiguous, so none was fetched |
+| SME offer documents are filed with the exchange, not SEBI | the analyst marked it SME |
+| the download failed / the link did not return a PDF / no text could be extracted from the PDF / the document check itself failed | found, not readable |
+| RHP found after analysis (link); tomorrow's run reads it and checks the facts | fetched after the analyst ran |
+
+Old log rows may carry "no RHP or DRHP could be found". `/ipo why <NAME>` shows
+the lookup step by step. If only the
 DRHP exists, the card says `figures from the DRHP …; the final RHP may differ`.
 Web figures can raise a question; they never overrule the document.
 

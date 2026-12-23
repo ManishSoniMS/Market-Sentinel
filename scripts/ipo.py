@@ -36,9 +36,9 @@ import importlib.util as ilu
 import json
 import math
 import os
+import re
 import sys
 
-import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
@@ -49,13 +49,6 @@ CFG = load_config()
 C = CFG["costs"]
 IPO_CFG = CFG.get("ipo", {})
 
-HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                   "AppleWebKit/537.36 (KHTML, like Gecko) "
-                   "Chrome/124.0 Safari/537.36"),
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-}
 
 
 # Open IPO applications live in a small JSON file, not the SQLite ledger:
@@ -551,9 +544,11 @@ def enrich() -> None:
 
 
 # ------------------------------------------------------------------ docs
-def docs() -> None:
-    """Download and index the offer document of every live issue."""
-    _load_script("ipo_doc").run_docs()
+def docs(late: bool = False) -> None:
+    """Download and index the offer documents. --late runs after the analyst,
+    for the issues it named that still have none."""
+    mod = _load_script("ipo_doc")
+    mod.run_late() if late else mod.run_docs()
 
 
 def _doc_check(ipo: dict) -> None:
@@ -566,6 +561,10 @@ def _doc_check(ipo: dict) -> None:
         mod = _load_script("ipo_doc")
         slug = mod.find_slug(ipo.get("name", ""))
         status = mod.load_status(slug)
+        if (status.get("status") != "ok"
+                and re.search(r"\bsme\b|emerge",
+                              str(ipo.get("exchange") or ""), re.I)):
+            status = dict(status, status="sme_issue")
         pages = mod.load_pages(slug)
         ipo["doc_check"] = mod.check_ipo(
             ipo, status, pages,
@@ -586,23 +585,12 @@ def _doc_check(ipo: dict) -> None:
 
 # --------------------------------------------------------------- calendar
 def calendar() -> None:
-    """Best-effort seed. NSE/BSE block automated access often; Claude's web
-    search is the authoritative source, so failure here is not fatal."""
+    """There is no direct feed: api.bseindia.com is on scrape.not_allowed, so
+    no request is made. Claude's web search is the authoritative source."""
+    fetch = _load_script("fetch")
+    _ok, why = fetch.policy("https://api.bseindia.com/", CFG)
+    print(f"[ipo] BSE feed not requested — {why}")
     found = []
-    sources = [
-        ("BSE", "https://api.bseindia.com/BseIndiaAPI/api/GetIPODetails/w"
-                "?Fdate=&Tdate=&scripcode=&status=A"),
-    ]
-    for name, url in sources:
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=20)
-            if r.ok:
-                found.append({"source": name, "raw": r.json()})
-                print(f"[ipo] {name}: ok")
-            else:
-                print(f"[ipo] {name}: HTTP {r.status_code}")
-        except Exception as e:  # noqa: BLE001
-            print(f"[ipo] {name}: unreachable ({str(e)[:60]})")
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, "ipo_raw.json"), "w") as f:
         json.dump({"as_of": dt.date.today().isoformat(), "sources": found}, f)
@@ -653,5 +641,7 @@ def check() -> None:
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "enrich"
-    {"enrich": enrich, "calendar": calendar, "check": check,
-     "docs": docs}[cmd]()
+    if cmd == "docs":
+        docs(late="--late" in sys.argv[2:])
+    else:
+        {"enrich": enrich, "calendar": calendar, "check": check}[cmd]()
