@@ -287,14 +287,38 @@ def realised_this_fy(fy: str | None = None) -> dict:
         "crypto": 0.0,
     }
     crypto_losses = 0.0          # dead money: Sec 115BBH allows no set-off
+    sales = 0
+    for sale in _walk_sales():
+        if not lo <= sale["date"] <= hi:
+            continue
+        sales += 1
+        for leg in sale["lots"]:
+            gain = leg["gain"]
+            if sale["klass"] == "crypto":
+                # No set-off between VDAs, and none against anything else:
+                # only positive gains are taxable, and losses are simply
+                # lost. Netting them would understate tax.
+                if gain > 0:
+                    buckets["crypto"] += gain
+                else:
+                    crypto_losses += -gain
+            else:
+                buckets[f"{sale['klass']}_{leg['term']}"] += gain
+    return {"fy": fy, "buckets": {k: round(v, 2) for k, v in buckets.items()},
+            "crypto_losses_unusable": round(crypto_losses, 2),
+            "sales": sales}
+
+
+def _walk_sales():
+    """Every sale with the FIFO lots it consumed, ticker by ticker. The one
+    matching walk: the tax totals and the per-sale table both read it, so the
+    two cannot disagree."""
     if not os.path.exists(PDB):
-        return {"fy": fy, "buckets": buckets, "sales": 0,
-                "crypto_losses_unusable": 0.0}
+        return
     conn = db()
     tickers = [r["ticker"] for r in
                conn.execute("SELECT DISTINCT ticker FROM txns "
                             "WHERE voided_at IS NULL")]
-    sales = 0
     for t in tickers:
         rows = conn.execute(
             "SELECT * FROM txns WHERE ticker=? AND voided_at IS NULL "
@@ -311,9 +335,7 @@ def realised_this_fy(fy: str | None = None) -> dict:
             sell_d = dt.date.fromisoformat(r["txn_date"])
             sell_fx = rate_for(r["currency"], _fx_of(r))
             rem = r["qty"]
-            in_window = lo <= r["txn_date"] <= hi
-            if in_window:
-                sales += 1
+            legs = []
             while rem > 1e-9 and lots:
                 take = min(rem, lots[0]["qty"])
                 held = (sell_d - dt.date.fromisoformat(lots[0]["date"])).days
@@ -322,26 +344,63 @@ def realised_this_fy(fy: str | None = None) -> dict:
                 # what is taxed.
                 proceeds = take * r["price"] * sell_fx
                 basis = take * lots[0]["price"] * lots[0]["fx"]
-                gain = proceeds - basis
-                if in_window:
-                    if klass == "crypto":
-                        # No set-off between VDAs, and none against anything
-                        # else: only positive gains are taxable, and losses
-                        # are simply lost. Netting them would understate tax.
-                        if gain > 0:
-                            buckets["crypto"] += gain
-                        else:
-                            crypto_losses += -gain
-                    else:
-                        suffix = "lt" if held >= lt_days else "st"
-                        buckets[f"{klass}_{suffix}"] += gain
+                legs.append({"buy_date": lots[0]["date"], "qty": take,
+                             "buy_price": lots[0]["price"], "held_days": held,
+                             "term": "lt" if held >= lt_days else "st",
+                             "gain": proceeds - basis})
                 lots[0]["qty"] -= take
                 rem -= take
                 if lots[0]["qty"] <= 1e-9:
                     lots.pop(0)
-    return {"fy": fy, "buckets": {k: round(v, 2) for k, v in buckets.items()},
-            "crypto_losses_unusable": round(crypto_losses, 2),
-            "sales": sales}
+            yield {"id": r["id"], "date": r["txn_date"], "ticker": t,
+                   "qty": r["qty"], "price": r["price"],
+                   "currency": r["currency"], "klass": klass, "lots": legs}
+
+
+def realised_sales(fy: str | None = None) -> list:
+    """One row per sale of the financial year, oldest first, with the tax it
+    added. Tax is marginal against the year's book in date order (allowance
+    and set-off included), so the rows add up to the year's total; a row can
+    be negative when a loss sets off an earlier gain."""
+    fy = fy or fy_of(dt.date.today().isoformat())
+    lo, hi = fy_bounds(fy)
+    book = {k: 0.0 for k in ("indian_equity_st", "indian_equity_lt",
+                             "foreign_equity_st", "foreign_equity_lt",
+                             "nonequity_etf_st", "nonequity_etf_lt", "crypto")}
+    out, paid = [], 0.0
+    for sale in sorted((s for s in _walk_sales() if lo <= s["date"] <= hi),
+                       key=lambda s: (s["date"], s["id"])):
+        gain = st = lt = 0.0
+        for leg in sale["lots"]:
+            g = leg["gain"]
+            gain += g
+            if leg["term"] == "lt":
+                lt += g
+            else:
+                st += g
+            if sale["klass"] == "crypto":
+                book["crypto"] += max(g, 0.0)
+            else:
+                book[f"{sale['klass']}_{leg['term']}"] += g
+        total = tax_on({k: round(v, 2) for k, v in book.items()})["total_tax"]
+        terms = {leg["term"] for leg in sale["lots"]}
+        out.append({
+            "id": f"T{sale['id']}", "date": sale["date"],
+            "ticker": sale["ticker"], "qty": sale["qty"],
+            "price": sale["price"], "currency": sale["currency"],
+            "asset_class": sale["klass"],
+            "term": ("mixed" if len(terms) > 1 else
+                     "long" if terms == {"lt"} else "short"),
+            "gain_inr": round(gain, 2), "short_gain_inr": round(st, 2),
+            "long_gain_inr": round(lt, 2),
+            "tax_added_inr": round(total - paid, 2),
+            "lots": [{"buy_date": l["buy_date"], "qty": round(l["qty"], 6),
+                      "buy_price": l["buy_price"],
+                      "held_days": l["held_days"],
+                      "term": "long" if l["term"] == "lt" else "short",
+                      "gain_inr": round(l["gain"], 2)} for l in sale["lots"]]})
+        paid = total
+    return out
 
 
 # -------------------------------------------------------------- tax engine
@@ -521,6 +580,16 @@ def plan_buy(ticker: str, amount_inr: float, price: float | None = None,
         "note": ("Tax applies on exit, not on purchase. Your breakeven price "
                  "is above your entry price because fees are sunk on day one."),
     }
+
+
+def plan_buy_qty(ticker: str, qty: float, price: float,
+                 currency: str = "INR") -> dict:
+    """plan_buy() for an order stated as quantity and price (the way /buy is
+    typed): spend the order value plus its fees, so the plan's quantity is
+    the one asked for."""
+    value = qty * price * rate_for(currency)
+    fees = fees_for(asset_class(ticker, currency), value, "BUY", False)
+    return plan_buy(ticker, round(value + fees["total"], 2), price, currency)
 
 
 # ------------------------------------------------------------ plan a sell
@@ -706,10 +775,25 @@ def _print_sell(p: dict) -> None:
     print("Not tax advice. Rates change each Budget; verify with a CA.")
 
 
-def show_taxbook(fy: str | None = None) -> None:
+def taxbook_data(fy: str | None = None) -> dict:
+    """Everything the tax book shows, as data: the CLI printer below and the
+    GUI read the same dict, so the two can never disagree."""
     r = realised_this_fy(fy)
     t = tax_on(r["buckets"])
-    bal = cash_balance()
+    return {"fy": r["fy"], "sales": r["sales"], "buckets": r["buckets"],
+            "crypto_losses_unusable": r["crypto_losses_unusable"],
+            "stcg_inr": round(sum(v for k, v in r["buckets"].items()
+                                  if k.endswith("_st")), 2),
+            "ltcg_inr": round(sum(v for k, v in r["buckets"].items()
+                                  if k.endswith("_lt")), 2),
+            "crypto_inr": r["buckets"]["crypto"],
+            "tax": t, "allowance_limit": LTCG_112A_ALLOWANCE,
+            "wallet": cash_balance()}
+
+
+def show_taxbook(fy: str | None = None) -> None:
+    r = taxbook_data(fy)
+    t, bal = r["tax"], r["wallet"]
     print("=" * 64)
     print(f"TAX BOOK — FY {r['fy']}   ({r['sales']} sale(s) recorded)")
     print("=" * 64)

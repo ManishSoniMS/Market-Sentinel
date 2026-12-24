@@ -185,6 +185,7 @@ Everything in the pipeline except the US-specific prompt. Specifically:
 | Record              | `tracker.py log`                                             | so it can be graded later                                                                                                                                                                     |
 | Send                | `send_telegram.py daily`                                     | your phone                                                                                                                                                                                    |
 | Chart images        | `chart.py` (`send_images`)                                   | up to three PNGs after the report; skipped without matplotlib                                                                                                                                 |
+| GUI snapshot        | `archive_reports.py`                                         | today's report files into `out/archive/<date>/` (before the backup step); never fails the run |
 | Backup              | `sync.sh push`                                               | only if everything above succeeded                                                                                                                                                            |
 
 ---

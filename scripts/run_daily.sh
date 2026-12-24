@@ -193,6 +193,9 @@ stage send_telegram_daily python3 scripts/send_telegram.py daily >>"$LOG" 2>&1 |
 # one PNG per published pick (entry band, stop, target); best effort
 stage chart_images python3 -c "import sys; sys.path.insert(0,'scripts'); import chart; chart.send_images('out/report.json')" >>"$LOG" 2>&1 || true
 
+# snapshot today's report files for the GUI history; never fails a run
+stage archive_reports python3 scripts/archive_reports.py >>"$LOG" 2>&1 || true
+
 # the weekly catch-up below logs itself as its own run
 usage_end india ok
 

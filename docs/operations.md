@@ -114,6 +114,13 @@ pgrep crond || crond
 | `/gp` replies with text, no image              | matplotlib is missing. `apt install python3-matplotlib` in proot Ubuntu.                                                                                                                                                                                                                                                                                                                                 |
 | A terminal command says `fetch failed`         | The ticker is not in `out/price_cache.json` (the morning scan builds it) and the one-name Yahoo fetch timed out. Retry, or check the symbol with `/des`.                                                                                                                                                                                                                                                 |
 | Ledger exists but is empty                     | `portfolio.py poll` has not run since you messaged the bot. Run it now — Telegram drops unread updates after ~24h.                                                                                                                                                                                                                                                                                       |
+| GUI: `port 8765 is already in use`             | Sentinel Desk is probably running: `cat out/gui.pid`. Stop it, or start with `--port N`. |
+| GUI: every request says 401                    | The token changes at each start. Reload the page; for curl use `python3 scripts/gui_server.py token`. |
+| GUI: 421 `unexpected Host header`              | Browse to `127.0.0.1:<port>` or `localhost:<port>`. Through an SSH tunnel use the same port on both ends. |
+| GUI: `gui.host must be a loopback address`     | Set `gui.host` back to `127.0.0.1`; for remote use see [gui.md](gui.md#using-it-from-another-machine). |
+| GUI: a job shows `unknown`                     | The server stopped while it ran. Read its log in `out/gui_jobs/`. |
+| Test `gui_dist_matches_source` fails           | The frontend source and the committed build differ. `cd gui && npm ci && npm run check`, then commit `gui/dist`. |
+| GUI: `port ... is already in use` just after stopping it | On macOS the port stays reserved for a short while. Wait and start again. |
 
 ---
 

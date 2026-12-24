@@ -7,6 +7,9 @@
 .idea/
 __pycache__/
 /config.local.yaml
+# the GUI's backup and temp copy of it hold the same personal values
+/config.local.yaml.*
+!/config.local.example.yaml
 
 # generated / local
 /graphify-out
@@ -16,3 +19,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .claude/settings.local.json
+
+# frontend packages; gui/dist is committed
+/gui/node_modules/

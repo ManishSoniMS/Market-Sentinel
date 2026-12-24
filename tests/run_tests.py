@@ -7634,6 +7634,1290 @@ def nse_mcp_live_tools_list():
 
 
 
+# =====================================================================
+#  Sentinel Desk (task 17): the local GUI API. Every test works on a
+#  throwaway root and blocks the price source and sockets.
+# =====================================================================
+import contextlib as _ctx
+
+
+@_ctx.contextmanager
+def _offline():
+    """Any attempt to reach a price source or a socket fails the test."""
+    import socket
+    import prices
+    saved = (prices.yf_downloader, socket.socket.connect)
+    tried = []
+
+    def no(*a, **k):
+        tried.append(a)
+        raise OSError("network attempted in an offline test")
+    prices.yf_downloader, socket.socket.connect = no, no
+    try:
+        yield tried
+    finally:
+        prices.yf_downloader, socket.socket.connect = saved
+
+
+def _gui_root(role: str = "writer", ledger: bool = True) -> tuple:
+    """(gui_api, root): a fixture project folder with a small ledger."""
+    import json as _j
+    import shutil
+    import tempfile
+    a = load("gui_api")
+    root = tempfile.mkdtemp(dir=_TMP)
+    for f in ("config.yaml", "config.local.example.yaml"):
+        shutil.copy(os.path.join(ROOT, f), os.path.join(root, f))
+    for d in ("out", "data", "gui"):
+        os.makedirs(os.path.join(root, d))
+    open(os.path.join(root, "data", "device_role"), "w").write(role + "\n")
+    open(os.path.join(root, "gui", "index.html"), "w").write(
+        "<!DOCTYPE html><html><head></head><body>x</body></html>")
+
+    def put(rel, doc):
+        with open(os.path.join(root, rel), "w") as f:
+            _j.dump(doc, f)
+    put("out/report.json", {"date": "2026-12-24", "ideas": [
+        {"ticker": "AAA.NS", "setup": "value"}], "near_misses": []})
+    put("out/report_us.json", {"date": "2026-12-24", "ideas": []})
+    if ledger:
+        pf = a.module(root, "portfolio", "rw")
+        with _offline():
+            pf.handle("/deposit 50000")
+            pf.handle("/buy RELIANCE 10 1400 invest 2026-01-05")
+            pf.handle("/buy TCS 2 3000 2026-02-05")
+    return a, root
+
+
+def _rows(root: str, table: str) -> list:
+    import sqlite3
+    c = sqlite3.connect(os.path.join(root, "data", "portfolio.db"))
+    try:
+        return c.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+    finally:
+        c.close()
+
+
+def _api_error(fn) -> object:
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        true(hasattr(e, "status"), f"expected an ApiError, got {e!r}")
+        return e
+    raise AssertionError("expected an ApiError, none raised")
+
+
+def _http(root: str, method: str, path: str, headers: dict | None = None,
+          body: bytes = b"", token: str = "tkn", drop: tuple = ()) -> tuple:
+    """Drive gui_server's handler through a fake socket: no port, no thread.
+    Returns (status, headers, body)."""
+    import io
+    import types
+    g = load("gui_server")
+    h = {"Host": "127.0.0.1:8765", "X-Sentinel-Token": "tkn"}
+    if body:
+        h["Content-Length"] = str(len(body))
+        h["Content-Type"] = "application/json"
+    h.update(headers or {})
+    for k in drop:
+        h.pop(k, None)
+    raw = (f"{method} {path} HTTP/1.1\r\n"
+           + "".join(f"{k}: {v}\r\n" for k, v in h.items())
+           + "Connection: close\r\n\r\n").encode() + body
+    sent = bytearray()
+
+    class Sock:
+        def makefile(self, *a, **k):
+            return io.BytesIO(raw)
+
+        def sendall(self, b):
+            sent.extend(b)
+
+        def settimeout(self, t):
+            pass
+    server = types.SimpleNamespace(
+        root=root, token=token, allowed_hosts=lambda: {
+            "127.0.0.1:8765", "localhost:8765", "[::1]:8765"})
+    with _ctx.redirect_stderr(io.StringIO()):
+        g.Handler(Sock(), ("127.0.0.1", 0), server)
+    head, _, out = bytes(sent).partition(b"\r\n\r\n")
+    lines = head.decode().split("\r\n")
+    return (int(lines[0].split()[1]),
+            dict(ln.split(": ", 1) for ln in lines[1:]), out)
+
+
+@test
+def gui_refuses_non_loopback_host():
+    g = load("gui_server")
+    _a, root = _gui_root(ledger=False)
+    for host in ("0.0.0.0", "192.168.1.5", "::", ""):
+        raises(lambda h=host: g.Server(h, 0, root, "t"),
+               f"must refuse to bind {host!r}")
+    with open(os.path.join(root, "config.yaml")) as f:
+        text = f.read()
+    with open(os.path.join(root, "config.yaml"), "w") as f:
+        f.write(text.replace('host: "127.0.0.1"', 'host: "0.0.0.0"'))
+    import io
+    with _ctx.redirect_stderr(io.StringIO()):
+        eq(g.serve(root), 2, "serve exits with an error")
+    true(not os.path.exists(os.path.join(root, "out", "gui_token")),
+         "a refused start writes no token")
+
+
+@test
+def gui_rejects_foreign_host_header():
+    _a, root = _gui_root(ledger=False)
+    for host in ("evil.example", "127.0.0.1", "127.0.0.1:9999", ""):
+        for path in ("/", "/api/status"):
+            eq(_http(root, "GET", path, {"Host": host})[0], 421,
+               f"{host!r} {path}")
+    for host in ("127.0.0.1:8765", "localhost:8765", "[::1]:8765"):
+        eq(_http(root, "GET", "/", {"Host": host})[0], 200, host)
+
+
+@test
+def gui_requires_token_and_denies_preflight():
+    _a, root = _gui_root(ledger=False)
+    eq(_http(root, "GET", "/api/status", drop=("X-Sentinel-Token",))[0], 401)
+    eq(_http(root, "GET", "/api/status", {"X-Sentinel-Token": "no"})[0], 401)
+    eq(_http(root, "GET", "/api/nothing", drop=("X-Sentinel-Token",))[0], 401,
+       "an unknown route tells a stranger nothing")
+    st, head, body = _http(root, "GET", "/api/status")
+    eq(st, 200)
+    eq(head.get("Cache-Control"), "no-store")
+    eq(head.get("X-Content-Type-Options"), "nosniff")
+    true(b"tkn" not in body, "the token is never returned by the API")
+    for path in ("/api/status", "/api/command", "/"):
+        st, head, _ = _http(root, "OPTIONS", path, {
+            "Origin": "http://evil.example",
+            "Access-Control-Request-Method": "POST"})
+        eq(st, 403, path)
+        true(not any(k.lower().startswith("access-control") for k in head),
+             "no CORS headers, ever")
+    st, head, body = _http(root, "GET", "/portfolio")     # SPA fallback
+    eq(st, 200)
+    true(b'name="sentinel-token" content="tkn"' in body)
+    true("frame-ancestors 'none'" in head.get("Content-Security-Policy", ""))
+    for bad in ("/..%2fconfig.yaml", "/../config.yaml", "/x.js"):
+        eq(_http(root, "GET", bad)[0], 404, bad)
+
+
+@test
+def gui_write_needs_json_post():
+    _a, root = _gui_root()
+    before = _rows(root, "txns")
+    cmd = b'{"text": "/buy RELIANCE 1 1400"}'
+    eq(_http(root, "GET", "/api/command")[0], 405)
+    eq(_http(root, "PUT", "/api/command", body=cmd)[0], 405)
+    for ctype in ("text/plain", "application/x-www-form-urlencoded"):
+        eq(_http(root, "POST", "/api/command", {"Content-Type": ctype},
+                 cmd)[0], 415, ctype)
+    eq(_http(root, "POST", "/api/command",
+             {"Content-Length": str(64 * 1024 + 1)}, b"{}")[0], 413)
+    eq(_http(root, "POST", "/api/command", body=b"[1]")[0], 400)
+    eq(_rows(root, "txns"), before, "none of those wrote anything")
+    with _offline():
+        st, _h, out = _http(root, "POST", "/api/command", body=cmd)
+    eq(st, 200, out)
+    eq(len(_rows(root, "txns")), len(before) + 1)
+
+
+@test
+def gui_log_name_traversal_is_404():
+    a, root = _gui_root(ledger=False)
+    out = os.path.join(root, "out")
+    secret = os.path.join(root, "secret.log")
+    open(secret, "w").write("TOP SECRET\n")
+    open(os.path.join(out, "run_2026-12-24.log"), "w").write("a\nb\nc\n")
+    os.symlink(secret, os.path.join(out, "run_evil.log"))
+    os.symlink(secret, os.path.join(out, "chart_evil.png"))
+    for name in ("..", "../secret.log", secret, "run_../../secret.log",
+                 "run_evil.log", "gui_token", "report.json"):
+        eq(_api_error(lambda n=name: a.log(root, n)).status, 404, name)
+    for name in ("chart_evil.png", "../data/portfolio.db", "report.json"):
+        eq(_api_error(lambda n=name: a.image_path(root, n)).status, 404, name)
+    true("run_evil.log" not in [r["name"] for r in a.logs(root)["data"]["logs"]])
+    eq(a.log(root, "run_2026-12-24.log", 2)["data"]["lines"], ["b", "c"])
+    st, _h, body = _http(root, "GET", "/api/logs/..%2Fsecret.log")
+    eq(st, 404)
+    true(b"SECRET" not in body)
+    eq(_api_error(lambda: a.report(root, "india", "../..")).status, 400)
+
+
+@test
+def gui_command_whitelist_rejects_unknown():
+    a, root = _gui_root()
+    before = _rows(root, "txns")
+    for text in ("/shutdown", "/bash -c ls", "buy RELIANCE 1 1400", "", "/",
+                 "/holdings\n/undo", "/buy " + "A" * 500, None, 7):
+        a._HITS.clear()
+        eq(_api_error(lambda t=text: a.command(root, t)).status, 400,
+           repr(text))
+    eq(_rows(root, "txns"), before)
+    a._HITS.clear()
+    with _offline():
+        true("Commands" in a.command(root, "/help")["html"])
+        true("IPO" in a.command(root, "/ipo")["html"])
+        for _ in range(8):
+            a.command(root, "/help")
+        eq(_api_error(lambda: a.command(root, "/help")).status, 429,
+           "ten commands a minute")
+
+
+@test
+def gui_reader_device_refuses_every_write_and_writer_jobs():
+    a, root = _gui_root()
+    open(os.path.join(root, "data", "device_role"), "w").write("reader\n")
+    before = (_rows(root, "txns"), _rows(root, "cash_txns"))
+    msg = a.reader_message(root)
+    writes = [lambda: a.command(root, "/buy RELIANCE 1 1400"),
+              lambda: a.command(root, "/undo"),
+              lambda: a.command(root, "/ipo applied X 100"),
+              lambda: a.command(root, "/delete T1 confirm"),
+              lambda: a.ledger_void(root, "T1", True),
+              lambda: a.ledger_void(root, "T1", False),
+              lambda: a.ledger_restore(root, "T1"),
+              lambda: a.ledger_undo(root)]
+    writes += [lambda j=j: a.start_job(root, j, "spend-pro-usage", "X",
+                                       popen=_no_popen)
+               for j, spec in a.JOBS.items() if not spec.get("reader")]
+    for fn in writes:
+        a._HITS.clear()
+        e = _api_error(fn)
+        eq((e.status, e.message, e.extra.get("role")), (403, msg, "reader"))
+    eq((_rows(root, "txns"), _rows(root, "cash_txns")), before)
+    with _offline():
+        true("Commands" in a.command(root, "/help")["html"])
+    allowed = {k for k, v in a.JOBS.items() if v.get("reader")}
+    true({"tests", "doctor", "docs_check", "state_status"} <= allowed)
+    true(not allowed & {"run_india", "run_us", "run_weekly", "resend",
+                        "ipo_docs", "ipo_why_fetch", "self_update_dry"})
+    for j in allowed:
+        true(a.JOBS[j].get("confirm") is None, j)
+
+
+def _no_popen(*_a, **_k):
+    raise AssertionError("a refused job must never start a process")
+
+
+class _FakeProc:
+    def __init__(self, argv, **kw):
+        self.argv, self.kw, self.pid = argv, kw, os.getpid()
+
+    def wait(self, timeout=None):
+        return 0
+
+
+@test
+def gui_config_edit_only_example_keys_and_type_checked():
+    a, root = _gui_root(ledger=False)
+    local = os.path.join(root, "config.local.yaml")
+    for key, value in (("model", "x"), ("gui.host", "0.0.0.0"),
+                       ("costs.tax.crypto_pct", 1), ("costs", {}),
+                       ("nope", 1), (None, 1)):
+        eq(_api_error(lambda k=key, v=value: a.config_set(root, k, v)).status,
+           400, f"{key} is not editable")
+    for value in ("abc", "", "nan", "inf", True, None, [1]):
+        eq(_api_error(lambda v=value: a.config_set(
+            root, "capital.reserve_pct", v)).status, 400, repr(value))
+    eq(_api_error(lambda: a.config_set(
+        root, "intl.broker.fractional_shares", "yes")).status, 400)
+    true(not os.path.exists(local), "a refused edit writes nothing")
+    open(local, "w").write("# mine\ncapital:\n  investable_inr: 5\n")
+    r = a.config_set(root, "capital.reserve_pct", "10")
+    true("+  reserve_pct: 10" in r["diff"], r["diff"])
+    true("comments" in r["note"])
+    true("# mine" in open(local + ".bak").read(), "the old file is kept")
+    from config_loader import load as lc
+    got = lc(root, local=True)["capital"]
+    eq((got["investable_inr"], got["reserve_pct"]), (5, 10))
+    keys = {k["key"]: k for k in a.config(root)["data"]["keys"]}
+    eq((keys["capital.reserve_pct"]["source"],
+        keys["capital.reserve_pct"]["editable"]), ("local", True))
+    eq((keys["model"]["source"], keys["model"]["editable"]),
+       ("default", False))
+
+
+@test
+def gui_config_redacts_secrets():
+    a, root = _gui_root(ledger=False)
+    open(os.path.join(root, "config.local.yaml"), "w").write(
+        "telegram:\n  bot_token: SEKRET1\n  chat_id: SEKRET2\n"
+        "x_passphrase: SEKRET3\nfeeds:\n  - name: a\n    api_key: SEKRET4\n"
+        "nested:\n  client_secret:\n    value: SEKRET5\n")
+    import json as _j
+    text = _j.dumps(a.config(root))
+    true("SEKRET" not in text, "a secret-looking key leaked")
+    true("[redacted]" in text)
+
+
+@test
+def gui_missing_file_is_null_with_fix_command():
+    a, root = _gui_root(ledger=False)
+    for fn, needle in ((a.risk, "scripts/risk.py analyse"),
+                       (a.scorecard, "run_weekly.sh"),
+                       (a.charts, "scripts/chart.py run"),
+                       (a.calls, "run_daily.sh"),
+                       (a.portfolio, "/buy"),
+                       (a.tax, "/buy"),
+                       (a.intl, "scripts/intl.py analyse")):
+        with _offline():
+            d = fn(root)
+        eq((d["ok"], d["data"]), (True, None), needle)
+        true("not written yet" in d["reason"] and needle in d["reason"],
+             d["reason"])
+    true(not os.path.exists(os.path.join(root, "data", "portfolio.db")),
+         "a read must not create a ledger")
+
+
+@test
+def gui_ledger_rows_match_list_ids():
+    import re as _re
+    a, root = _gui_root()
+    a.module(root, "ipo", "rw").record_application("TESTCO", 14000)
+    with _offline():
+        a.ledger_void(root, "T2", True)
+    pf = a.module(root, "portfolio", "rw")
+    for kind, arg, voided in (("all", "50", False), ("trades", "trades", False),
+                              ("cash", "cash", False), ("ipo", "ipo", False),
+                              ("all", "voided", True)):
+        want = _re.findall(r"<code>([TCI]\d+)</code>", pf.list_entries(arg))
+        n = 50 if arg in ("50",) else 10
+        got = [r["id"] for r in a.ledger(root, kind, voided, n)[
+            "data"]["entries"]]
+        eq(got, want, arg)
+        true(got, f"{arg}: the fixture must have rows")
+    rows = {r["id"]: r for r in a.ledger(root)["data"]["entries"]}
+    eq((rows["T1"]["ticker"], rows["T1"]["value"], rows["T1"]["linked_id"]),
+       ("RELIANCE.NS", 14000.0, "C2"))
+    eq(rows["C2"]["linked_id"], "T1")
+    eq(rows["I1"]["name"], "TESTCO")
+    true("T2" not in rows)
+
+
+_TAXBOOK_GOLDEN = """\
+================================================================
+TAX BOOK \u2014 FY 2026-27   (2 sale(s) recorded)
+================================================================
+  indian equity st         Rs    -1,000.00
+  indian equity lt         Rs   190,000.00
+----------------------------------------------------------------
+Estimated tax              Rs     8,320.00
+  indian equity lt         Rs    64,000.00 @ 13.0% = Rs 8,320.00
+Sec 112A allowance used    Rs   125,000.00 of Rs 125,000
+Allowance still available  Rs         0.00
+----------------------------------------------------------------
+Wallet: INR 5,000.00
+================================================================
+"""
+
+
+@test
+def gui_taxbook_cli_output_unchanged_after_refactor():
+    """The golden text is what plan.py printed BEFORE taxbook_data existed."""
+    import io
+    p, conn = _temp_db(_TMP)
+    conn.execute("ALTER TABLE txns ADD COLUMN voided_at TEXT")
+    for date, ticker, qty, price in (("2024-01-10", "AAA.NS", 100, 100.0),
+                                     ("2026-04-10", "BBB.NS", 50, 200.0)):
+        _buy(conn, date, ticker, qty, price)
+    for date, ticker, qty, price in (("2026-06-01", "AAA.NS", 100, 2000.0),
+                                     ("2026-07-01", "BBB.NS", 20, 150.0)):
+        conn.execute(
+            "INSERT INTO txns (txn_date,ticker,side,qty,price,purpose,"
+            "currency,note,created) VALUES (?,?,'SELL',?,?,'invest','INR',"
+            "'',?)", (date, ticker, qty, price, date))
+    conn.commit()
+    p.record_cash(5000, "INR", "DEPOSIT", date="2026-04-01")
+    out = io.StringIO()
+    with _ctx.redirect_stdout(out):
+        p.show_taxbook("2026-27")
+    eq(out.getvalue(), _TAXBOOK_GOLDEN)
+    d = p.taxbook_data("2026-27")
+    eq((d["sales"], d["tax"]["total_tax"], d["tax"]["allowance_left"]),
+       (2, 8320.0, 0.0))
+
+
+@test
+def gui_plan_buy_matches_cli_numbers():
+    a, root = _gui_root()
+    with _offline():
+        got = a.plan(root, "buy", {"ticker": "RELIANCE", "amount": 14000,
+                                   "price": 1400})["plan"]
+        by_qty = a.plan(root, "buy", {"ticker": "RELIANCE", "qty": "10",
+                                      "price": "1400"})["plan"]
+        sell = a.plan(root, "sell", {"ticker": "RELIANCE", "qty": 4,
+                                     "price": 1500})["plan"]
+        cli = a.module(root, "plan", "rw")
+        eq(got, cli.plan_buy("RELIANCE.NS", 14000.0, 1400.0, "INR"))
+        eq(sell, cli.plan_sell("RELIANCE.NS", 4.0, 1500.0, "INR"))
+    close(by_qty["quantity"], 10, 0.01, "quantity asked for is planned")
+    close(by_qty["actually_invested_inr"], 14000, 1.0)
+    for body in ({"ticker": "RELIANCE"}, {"ticker": "a;rm", "qty": 1},
+                 {"ticker": "RELIANCE", "qty": -1, "price": 1},
+                 {"ticker": "RELIANCE", "qty": 1, "price": "nan"}):
+        eq(_api_error(lambda b=body: a.plan(root, "buy", b)).status, 400, body)
+
+
+@test
+def gui_void_preview_then_confirm():
+    a, root = _gui_root()
+    before = (_rows(root, "txns"), _rows(root, "cash_txns"))
+    r = a.ledger_void(root, "T2", False)
+    true("Delete T2?" in r["html"] and r["confirmed"] is False, r["html"])
+    eq((_rows(root, "txns"), _rows(root, "cash_txns")), before,
+       "a preview changes nothing")
+    with _offline():
+        true("Voided" in a.ledger_void(root, "T2", True)["html"])
+        eq([x["id"] for x in a.ledger(root, "trades", True)[
+            "data"]["entries"]], ["T2"])
+        true("Restored" in a.ledger_restore(root, "T2")["html"])
+        true("Undid" in a.ledger_undo(root)["html"])
+    eq(_api_error(lambda: a.ledger_void(root, "T1; drop", True)).status, 400)
+    eq(_api_error(lambda: a.ledger_void(root, "T1", "false")).status, 400,
+       "the string 'false' must not confirm a delete")
+
+
+@test
+def gui_job_argv_is_fixed_and_name_validated():
+    a, root = _gui_root(ledger=False)
+    for spec in a.JOBS.values():
+        true(spec["argv"][0] in ("python3", "bash"))
+    for job_name in (None, "rm", "tests; ls", ["tests"]):
+        eq(_api_error(lambda j=job_name: a.start_job(
+            root, j, popen=_no_popen)).status, 400)
+    for bad in (None, "", "-rf", "--fetch", "a;b", "$(id)", "../x", "a|b",
+                "x" * 41):
+        eq(_api_error(lambda b=bad: a.start_job(
+            root, "ipo_why_fetch", arg=b, popen=_no_popen)).status, 400,
+           repr(bad))
+    started = []
+
+    def popen(argv, **kw):
+        started.append((argv, kw))
+        return _FakeProc(argv, **kw)
+    a.start_job(root, "ipo_why_fetch", arg="Acme & Sons Ltd.", popen=popen)
+    a.start_job(root, "tests", arg="--evil", popen=popen)
+    eq(started[0][0], ["python3", "scripts/ipo_doc.py", "diagnose",
+                       "Acme & Sons Ltd.", "--fetch"])
+    eq(started[1][0], ["python3", "tests/run_tests.py"],
+       "extra input never reaches a fixed argv")
+    for _argv, kw in started:
+        true(not kw.get("shell"), "no shell")
+        eq(kw["cwd"], root)
+
+
+@test
+def gui_run_job_refused_while_run_lock_alive():
+    a, root = _gui_root(ledger=False)
+    lock = os.path.join(root, "data", ".run.lock")
+    open(lock, "w").write(f"{os.getpid()}\n")
+    for j in ("run_india", "run_us", "run_weekly"):
+        eq(_api_error(lambda n=j: a.start_job(
+            root, n, "spend-pro-usage", popen=_no_popen)).status, 409, j)
+    open(lock, "w").write("999999999\n")            # stale lock
+    eq(a.start_job(root, "run_india", "spend-pro-usage",
+                   popen=_FakeProc)["job"]["job"], "run_india")
+
+
+@test
+def gui_jobs_need_confirm_phrase():
+    a, root = _gui_root(ledger=False)
+    for j, phrase in (("run_india", "spend-pro-usage"),
+                      ("run_us", "spend-pro-usage"),
+                      ("run_weekly", "spend-pro-usage"),
+                      ("resend", "send-telegram")):
+        eq(a.JOBS[j]["confirm"], phrase)
+        for given in (None, "", "yes", phrase.upper()):
+            eq(_api_error(lambda n=j, g=given: a.start_job(
+                root, n, g, popen=_no_popen)).status, 400, f"{j} {given!r}")
+
+
+@test
+def archive_keeps_n_days_and_never_fails_run():
+    import datetime as _d
+    import io
+    m = load("archive_reports")
+    _a, root = _gui_root(ledger=False)
+    today = _d.date.today()
+    base = os.path.join(root, "out", "archive")
+    for back in (1, 4, 5, 9):
+        os.makedirs(os.path.join(base, (today - _d.timedelta(back)).isoformat()))
+    stale = os.path.join(root, "out", "week_ahead.json")
+    open(stale, "w").write("{}")
+    os.utime(stale, (0, 0))
+    r = m.archive(root, today, days=5)
+    eq(sorted(r["copied"]), ["report.json", "report_us.json"],
+       "only today's files are filed under today")
+    eq(sorted(os.listdir(base)), sorted(
+        (today - _d.timedelta(b)).isoformat() for b in (0, 1, 4)))
+    saved = m.archive
+    m.archive = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+    try:
+        with _ctx.redirect_stdout(io.StringIO()):
+            eq(m.main(), 0, "a failed snapshot never fails a run")
+    finally:
+        m.archive = saved
+    for script in ("run_daily.sh", "run_us.sh", "run_weekly.sh"):
+        with open(os.path.join(SCRIPTS, script)) as f:
+            true("stage archive_reports python3 scripts/archive_reports.py "
+                 '>>"$LOG" 2>&1 || true' in f.read(), script)
+
+
+@test
+def gui_audit_log_written_and_trimmed():
+    import json as _j
+    a, root = _gui_root()
+    path = os.path.join(root, "data", "gui_audit.jsonl")
+    with _offline():
+        _http(root, "POST", "/api/command", body=b'{"text": "/help"}')
+    _http(root, "POST", "/api/command", body=b'{"text": "/nope"}')
+    _http(root, "POST", "/api/plan/buy",
+          body=b'{"ticker": "TCS", "qty": 1, "price": 10}')
+    rows = [_j.loads(x) for x in open(path)]
+    eq([(r["endpoint"], r["detail"], r["result"]) for r in rows],
+       [("/api/command", "/help", "ok"), ("/api/command", "/nope", "400")],
+       "writes are logged, read-only previews are not")
+    true("tkn" not in open(path).read(), "no headers, no token")
+    keep, a.AUDIT_KEEP = a.AUDIT_KEEP, 5
+    try:
+        for i in range(9):
+            a.audit(root, "/x", str(i), "ok")
+        eq([_j.loads(x)["detail"] for x in open(path)],
+           ["4", "5", "6", "7", "8"])
+    finally:
+        a.AUDIT_KEEP = keep
+
+
+@test
+def gui_endpoint_shapes():
+    """Every GET in section B answers with the envelope on a fixture root."""
+    import json as _j
+    a, root = _gui_root()
+
+    def put(rel, text):
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        open(os.path.join(root, rel), "w").write(text)
+    for name in ("week_ahead", "scorecard", "charts", "lifecycle", "news",
+                 "pre_gate", "shortlist", "analyst_brief", "market_status",
+                 "market_context", "risk", "intl", "ipo", "ipo_analysis",
+                 "value", "earnings", "official", "attribution", "capital"):
+        put(f"out/{name}.json", "{}")
+    put("out/portfolio.json", '{"positions": []}')
+    put("out/usage.jsonl", '{"date": "2026-12-24", "ok": true}\nbroken\n')
+    put("data/lessons.md", "L1 [2026-12-01, 3 cases, BULLISH]: x\n")
+    put("data/funnel.jsonl", '{"date": "2026-12-24"}\n')
+    t = a.module(root, "tracker", "rw")
+    conn = t.db()
+    conn.execute("INSERT INTO calls (pub_date, section, ticker, currency, "
+                 "status) VALUES ('2026-12-01','trade','AAA.NS','INR',"
+                 "'PENDING')")
+    conn.commit()
+    conn.close()
+    paths = ["status", "today", "report/india", "report/us", "report/weekly",
+             "idea/AAA", "prices/AAA", "charts", "calls",
+             "calls?market=india&status=pending&epoch=pre-epoch&limit=5",
+             "calls/1", "scorecard", "attribution", "shadow",
+             "portfolio", "ledger", "tax", "tax?fy=2025-26", "risk", "intl",
+             "compliance", "ipo", "value", "markets", "pipeline", "usage",
+             "logs", "config", "help", "jobs"]
+    ro = a.module(root, "portfolio")
+    before = (_rows(root, "txns"), _rows(root, "cash_txns"))
+    with _offline() as tried:
+        for p in paths:
+            st, _h, body = _http(root, "GET", "/api/" + p)
+            eq(st, 200, f"{p}: {body[:300]}")
+            d = _j.loads(body)
+            true(d["ok"] is True and "data" in d and "as_of" in d
+                 and isinstance(d["sources"], list), p)
+            for s in d["sources"]:
+                eq(sorted(s), ["age_h", "mtime", "path", "stale"], p)
+    eq(tried, [], "no GET may reach the network without being asked")
+    eq((_rows(root, "txns"), _rows(root, "cash_txns")), before)
+    eq(len(_j.loads(_http(root, "GET", "/api/calls?market=us")[2])[
+        "data"]["calls"]), 0)
+    true(ro is not None)
+    got = {r[1] for r in load("gui_server").ROUTES if r[0] == "GET"}
+    for need in ("status", "today", "idea", "prices", "calls", "ledger",
+                 "tax", "ipo/why", "pipeline", "logs", "config", "help",
+                 "file"):
+        true(any(need in g for g in got), f"route missing: {need}")
+    for bad, want in (("calls/99", 404), ("report/nope", 404),
+                      ("ledger?kind=x", 400), ("tax?fy=2026", 400),
+                      ("idea/..%2F..", 400), ("prices/AAA?range=9y", 400)):
+        eq(_http(root, "GET", "/api/" + bad)[0], want, bad)
+
+
+@test
+def gui_day_change_never_mixes_currencies():
+    p = load("portfolio")
+    pos = [{"ticker": "A", "currency": "INR", "invested": 100.0,
+            "market_value": 120.0},
+           {"ticker": "B", "currency": "USD", "invested": 10.0},
+           {"ticker": "C", "currency": "INR", "invested": 5.0}]
+    series = {"A": [("2026-12-22", 10.0), ("2026-12-23", 12.0)],
+              "B": [("2026-12-22", 5.0), ("2026-12-23", 4.0)]}
+    lots = {"A": [{"date": "2026-01-01", "qty": 5, "price": 1.0},
+                  {"date": "2026-12-23", "qty": 5, "price": 11.0}],
+            "B": [{"date": "2026-01-01", "qty": 2, "price": 5.0}]}
+    d = p.day_change(pos, series, lots_fn=lots.__getitem__)
+    eq(d["by_currency"]["INR"]["change"], 15.0,
+       "old lot from the previous close, today's lot from its own price")
+    eq(d["by_currency"]["USD"]["change"], -2.0)
+    eq(d["missing"], ["C"])
+    t = p.totals_by_currency(pos)
+    eq((t["INR"]["invested"], t["INR"]["value"], t["USD"]["value"]),
+       (105.0, 125.0, 10.0))
+
+
+def _printed(fn) -> str:
+    import io
+    buf = io.StringIO()
+    with _ctx.redirect_stdout(buf):
+        fn()
+    return buf.getvalue()
+
+
+def _value_fixture(root: str) -> None:
+    import json as _j
+    import sqlite3
+    cand = {"ticker": "AAA.NS", "name": "Aaa", "price": 100.0,
+            "fair_value": {"low": 200.0, "high": 320.0, "mid": 260.0,
+                           "eps_basis": "trailing",
+                           "after_tax_upside_pct": 140.0},
+            "flags": [], "plan": {"tranches": [
+                {"n": 1, "amount_inr": 900, "level": 100.0}]}}
+    with open(os.path.join(root, "out", "value.json"), "w") as f:
+        _j.dump({"as_of": "2026-12-24", "candidates": [
+            {**cand, "durability": 80}], "coverage": {
+            "passed": 1, "dossiers_screened": 1, "failed_by_rule": {}},
+            "rebalance": [
+            {"metal": "silver", "line": "Reduce silver."}]}, f)
+    c = sqlite3.connect(os.path.join(root, "data", "calls.db"))
+    c.execute("CREATE TABLE value_tranches (id INTEGER PRIMARY KEY, "
+              "pub_date TEXT, ticker TEXT, name TEXT, setup TEXT, "
+              "tranche_no INTEGER, planned_inr REAL, level_price REAL, "
+              "drop_pct REAL, deadline TEXT, ref_price REAL, fair_mid REAL, "
+              "status TEXT, fill_date TEXT, fill_price REAL, "
+              "fill_reason TEXT, nifty_at_fill REAL, last_price REAL, "
+              "updated TEXT)")
+    for n, status, level in ((1, "FILLED", 100.0), (2, "PENDING", 95.0),
+                             (3, "PENDING", 90.0)):
+        c.execute("INSERT INTO value_tranches (pub_date,ticker,name,setup,"
+                  "tranche_no,planned_inr,level_price,status,fair_mid,"
+                  "ref_price) VALUES ('2026-12-20','AAA.NS','Aaa','value',"
+                  "?,900,?,?,260,100)", (n, level, status))
+    c.commit()
+    c.close()
+
+
+@test
+def gui_value_rows_match_the_value_screen():
+    a, root = _gui_root(ledger=False)
+    _value_fixture(root)
+    data = a.value(root)["data"]
+    row = data["rows"][0]
+    eq((row["ticker"], row["price"], row["fair_low"], row["fair_high"]),
+       ("AAA.NS", 100.0, 200.0, 320.0))
+    eq(row["margin_of_safety_pct"], 61.5, "(1 - 100/260)")
+    eq(row["tranches"], {"bought": 1, "planned": 3, "next": {
+        "level": 95.0, "deadline": None, "amount_inr": 900.0}})
+    true(any("distorted" in f for f in row["flags"]),
+         "140% upside is over the plausible cap and must be flagged")
+    v = a.module(root, "value")
+    cli = _printed(v.show)
+    true("AAA.NS" in cli and "200" in cli and "320" in cli, cli[:400])
+    st = a.module(root, "send_telegram")
+    for line in data["rebalance"]:
+        true(any(line["line"] in x for x in st.fmt_rebalance_lines()))
+
+
+@test
+def gui_intl_routes_match_the_cli():
+    a, root = _gui_root(ledger=False)
+    data = a.intl_routes(root, "100000")["data"]
+    cli = _printed(lambda: a.module(root, "intl").print_routes(100000.0))
+    places = [cli.index(r["route"]) for r in data["routes"]]
+    eq(places, sorted(places), "same order as intl.py routes")
+    for r in data["routes"]:
+        true(f"{r['total_first_year_inr']:,.0f}" in cli, r["route"])
+    for bad in ("0", "-5", "abc", "1e12", None):
+        eq(_api_error(lambda b=bad: a.intl_routes(root, b)).status, 400)
+
+
+@test
+def gui_funnel_view_matches_the_telegram_funnel():
+    import json as _j
+    a, root = _gui_root(ledger=False)
+    row = {"date": "2026-12-24", "regime": "BULLISH", "cause": "judgment",
+           "screened": 29, "considered": 5, "proposed": 1, "published": 0,
+           "dropped_by_gate": {"pre_gate": 2}, "near_misses": 0}
+    with open(os.path.join(root, "data", "funnel.jsonl"), "w") as f:
+        f.write(_j.dumps(row) + "\n")
+    with open(os.path.join(root, "out", "pre_gate.json"), "w") as f:
+        _j.dump({"markets": {"india": {"date": "2026-12-24", "dropped": [
+            {"ticker": "X.NS", "why": "stop 12.4% beyond cap"},
+            {"ticker": "Y.NS", "why": "stop 13.1% beyond cap"}]}}}, f)
+    data = a.pipeline(root)["data"]
+    view = data["funnel_view"]
+    counts = {s["key"]: s["count"] for s in view["stages"]}
+    eq(len(view["pre_gate_groups"]), 1, "one reason, two names")
+    eq(len(view["pre_gate_groups"][0]["tickers"]), 2)
+    eq(counts["pre_gate"], 2)
+    with open(os.path.join(root, "out", "report.json"), "w") as f:
+        _j.dump({"date": "2026-12-24", "ideas": [], "funnel": row}, f)
+    st = a.module(root, "send_telegram")
+    sent: list = []
+    real = st.send
+    st.send = lambda t: sent.append(t) or True
+    try:
+        with _offline(), _ctx.redirect_stdout(__import__("io").StringIO()):
+            st.daily()
+    finally:
+        st.send = real
+    text = "\n".join(sent)
+    true(f"{counts['screened']} screened" in text
+         and f"{counts['considered']} considered" in text
+         and f"{counts['proposed']} proposed" in text
+         and f"{counts['published']} published" in text, text[:600])
+    eq([h["latest"] for h in data["history"] if h["key"] == "screened"], [29])
+
+
+@test
+def gui_shadow_hides_rates_under_twenty_and_matches_the_review():
+    sr = load("shadow_review")
+    rows = ([{"pct_return": 2.0, "would_block": 1,
+              "checks_json": '{"against_trend": true}'}] * 19
+            + [{"pct_return": -1.0, "would_block": 0,
+                "checks_json": '{"against_trend": false}'}] * 25)
+    check = sr.per_check_summary(rows)[0]
+    eq(check["would_block"]["hit_rate_pct"], None)
+    eq(check["would_block"]["note"], "not enough data: 19 of 20 closed calls")
+    eq(check["would_pass"]["hit_rate_pct"], 0.0)
+    eq(check["would_pass"]["note"], None)
+    both = sr.chart_shadow_summary(rows)
+    eq(sr.gated(both["would_pass"])["avg_return_pct"],
+       both["would_pass"]["avg_return_pct"])
+
+
+@test
+def gui_health_matches_the_status_commands_and_hides_the_passphrase():
+    import json as _j
+    a, root = _gui_root(ledger=False, role="reader")
+    data = a.health(root)["data"]
+    items = {i["key"]: i for i in data["items"]}
+    st = a.module(root, "state")
+    cli = _printed(st.status)
+    true(f"Device role: {items['role']['value'].upper()}" in cli
+         or items["role"]["value"] == "reader")
+    true(items["passphrase"]["value"] in ("yes", "no"))
+    true(f"Passphrase set: {items['passphrase']['value']}".lower()
+         in cli.lower())
+    secret = st.PASSPHRASE
+    true(not secret or secret not in _j.dumps(data))
+    report = [f for f in data["files"] if f["path"] == "out/report.json"][0]
+    missing = [f for f in data["files"] if f["path"] == "out/news.json"][0]
+    eq((report["status"], missing["status"]), ("ok", "missing"))
+    true(missing["fix"].startswith("bash "))
+
+
+@test
+def gui_realised_sales_add_up_to_the_tax_book():
+    a, root = _gui_root()
+    pf = a.module(root, "portfolio", "rw")
+    with _offline():
+        pf.handle("/sell RELIANCE 4 1600 2026-06-01")
+        pf.handle("/sell TCS 1 2500 2026-07-01")
+    plan = a.module(root, "plan")
+    book = plan.taxbook_data("2026-27")
+    rows = plan.realised_sales("2026-27")
+    eq([r["ticker"].split(".")[0] for r in rows], ["RELIANCE", "TCS"])
+    eq(round(sum(r["gain_inr"] for r in rows), 2),
+       round(sum(book["buckets"].values()), 2))
+    eq(round(sum(r["tax_added_inr"] for r in rows), 2),
+       book["tax"]["total_tax"])
+    data = a.tax(root, "2026-27")["data"]
+    eq(data["stcg_inr"], book["stcg_inr"])
+    eq(data["sales_rows"], rows)
+
+
+@test
+def gui_scorecard_never_pools_epochs_or_markets():
+    a, root = _gui_root(ledger=False)
+    base = {"close_date": "2026-12-01", "status": "WON", "pct_return": 5.0,
+            "r_multiple": 1.0, "section": "trade", "currency": "INR",
+            "ruleset_version": "v1"}
+    groups = a.scorecard_groups(root, [
+        base, {**base, "currency": "USD"}, {**base, "ruleset_version": "v2"}])
+    eq([(g["epoch"], g["market"], g["closed"]) for g in groups],
+       [("v1", "india", 1), ("v1", "us", 1), ("v2", "india", 1)])
+    eq([b["count"] for b in groups[0]["r_distribution"]], [0, 0, 0, 1, 0],
+       "1R sits in 1R to 2R: lower bound included")
+
+
+@test
+def gui_ipo_view_carries_the_facts_the_card_prints():
+    a, root = _gui_root(ledger=False)
+    fact = {"value": 105, "page": 3, "quote": "lot of 105",
+            "status": "verified"}
+    ipo = {"name": "Acme Ltd", "verdict": "NEUTRAL", "doc_check": {
+        "doc_status": "ok", "doc_type": "RHP", "verdict_original": "APPLY",
+        "facts": {"lot_size": fact, "eps_basic": {
+            **fact, "value": 9.1, "status": "unverified", "reason": "no"}}}}
+    view = a.ipo_view(root, ipo)
+    eq(view["analyst_verdict"], "APPLY")
+    card = a.module(root, "send_telegram").fmt_ipo_card2(ipo)
+    facts = [f for g in view["fact_groups"] for f in g["facts"]]
+    eq([f["label"] for f in facts], ["Lot size", "EPS (basic, latest FY)"])
+    for f in facts:
+        true(f"{f['label']}: {f['value']}" in card, card)
+    eq([f["verified"] for f in facts], [True, False])
+
+
+@test
+def gui_config_preview_writes_nothing():
+    a, root = _gui_root(ledger=False)
+    path = os.path.join(root, "config.local.yaml")
+    out = a.config_set(root, "capital.investable_inr", "5000", preview=True)
+    true("+  investable_inr: 5000" in out["diff"] and not out["saved"])
+    true(not os.path.exists(path), "a preview must not create the file")
+    eq(_api_error(lambda: a.config_set(
+        root, "capital.investable_inr", "1", preview="yes")).status, 400)
+
+
+@test
+def gui_job_output_is_unbuffered():
+    a, root = _gui_root(ledger=False)
+    seen: dict = {}
+
+    def fake(argv, **kw):
+        seen.update(kw)
+        raise OSError("not started in a test")
+
+    try:
+        a.start_job(root, "tests", popen=fake)
+    except Exception:
+        pass
+    eq(seen.get("env", {}).get("PYTHONUNBUFFERED"), "1")
+
+
+@test
+def gui_gp_reply_names_the_ticker_its_chart_shows():
+    a, root = _gui_root()
+    pf = a.module(root, "portfolio", "rw")
+    terminal = a.module(root, "terminal")
+    png = os.path.join(root, "out", "terminal_gp_M_M_NS.png")
+    with open(png, "wb") as f:
+        f.write(b"\x89PNG")
+    saved = (pf.handle_rich, terminal.resolve)
+    pf.handle_rich = lambda text, writer: ("chart", png)
+    terminal.resolve = lambda s: ("M&M.NS", [])
+    try:
+        out = a.command(root, "/gp M&M")
+    finally:
+        pf.handle_rich, terminal.resolve = saved
+    eq((out["photo"], out["ticker"]), ("terminal_gp_M_M_NS.png", "M&M.NS"))
+
+
+@test
+def gui_run_estimate_uses_recent_good_runs():
+    a, _root = _gui_root(ledger=False)
+    old = [{"kind": "india", "wall_s": 240, "ok": True}] * 20
+    new = [{"kind": "india", "wall_s": 780, "ok": True}] * 10
+    bad = [{"kind": "india", "wall_s": 20, "ok": False}] * 10
+    eq(a.run_estimate(old + new + bad, "run_india"), 13)
+    eq(a.run_estimate(new, "run_us"), None)
+
+
+@test
+def gui_routes_complete():
+    import re
+    with open(os.path.join(ROOT, "gui", "src", "shell", "nav.ts")) as f:
+        screens = re.findall(r'path: "([^"]+)"', f.read())
+    with open(os.path.join(ROOT, "gui", "src", "routes.tsx")) as f:
+        routes_src = f.read()
+    block = routes_src.split("export const ENDPOINTS")[1].split("};")[0]
+    declared = {k: re.findall(r'"([^"]+)"', v)
+                for k, v in re.findall(r'"(/[^"]*)": \[([^\]]*)\]', block)}
+    patterns = [r[1] for r in load("gui_server").ROUTES if r[0] == "GET"]
+    eq(sorted(screens), sorted(declared), "one entry per sidebar screen")
+    for screen, endpoints in declared.items():
+        true(endpoints, f"{screen} calls nothing")
+        true(f'path="{screen}' in routes_src, f"no <Route> for {screen}")
+        for e in endpoints:
+            true(any(re.fullmatch(p, e) for p in patterns),
+                 f"{screen}: the server has no route for {e}")
+
+
+@test
+def gui_no_hex_outside_tokens():
+    import glob
+    import re
+    bad = []
+    for path in glob.glob(os.path.join(ROOT, "gui", "src", "**", "*.*"),
+                          recursive=True):
+        rel = os.path.relpath(path, os.path.join(ROOT, "gui", "src"))
+        if rel == os.path.join("styles", "tokens.css") or \
+                rel.startswith("test" + os.sep):
+            continue
+        with open(path, encoding="utf-8") as f:
+            for n, line in enumerate(f, 1):
+                if re.search(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4}|"
+                             r"[0-9a-fA-F]{8})(?![0-9a-zA-Z_-])", line):
+                    bad.append(f"{rel}:{n}")
+    eq(bad, [], "use a token from styles/tokens.css")
+
+
+@advisory
+def gui_server_starts_and_serves_index():
+    import threading
+    import urllib.request
+    import io
+    g = load("gui_server")
+    _a, root = _gui_root(ledger=False)
+    srv = g.Server("127.0.0.1", 0, root, "abc")
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    with _ctx.redirect_stderr(io.StringIO()):
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}))
+            true(b"sentinel-token" in opener.open(base + "/", timeout=10).read())
+            req = urllib.request.Request(
+                base + "/api/status", headers={"X-Sentinel-Token": "abc"})
+            true(b'"ok": true' in opener.open(req, timeout=10).read())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(5)
+
+
+# ------------------------------------------------------- GUI frontend (v3.26)
+def _gui_build_hash(gui: str) -> str:
+    """The same walk and digest as scripts/gui_build_hash.mjs."""
+    import hashlib
+    files = ["index.html", "package-lock.json", "vite.config.ts"]
+    for base, dirs, names in os.walk(os.path.join(gui, "src")):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        files += [os.path.relpath(os.path.join(base, n), gui).replace(os.sep, "/")
+                  for n in names if not n.startswith(".")]
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        h.update(rel.encode() + b"\0")
+        with open(os.path.join(gui, rel), "rb") as f:
+            h.update(f.read())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+@test
+def gui_dist_matches_source():
+    gui = os.path.join(ROOT, "gui")
+    path = os.path.join(gui, "dist", "BUILD_HASH")
+    fix = ("frontend source changed: run `cd gui && npm run check` and commit "
+           "`gui/dist`")
+    true(os.path.exists(path), fix)
+    with open(path) as f:
+        eq(f.read().strip(), _gui_build_hash(gui), fix)
+
+
+@test
+def gui_dist_index_gets_the_token():
+    _a, root = _gui_root(ledger=False)
+    os.makedirs(os.path.join(root, "gui", "dist"))
+    with open(os.path.join(ROOT, "gui", "index.html"), "rb") as f:
+        page = f.read()
+    with open(os.path.join(root, "gui", "dist", "index.html"), "wb") as f:
+        f.write(page)
+    body = _http(root, "GET", "/ledger")[2]
+    eq(body.count(b'name="sentinel-token"'), 1, "exactly one token tag")
+    true(b'content="tkn"' in body and b"__SENTINEL_TOKEN__" not in body)
+
+
+@test
+def gui_emoji_map_covers_scripts():
+    import glob
+    import re
+    pat = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF"
+                     "\u2139\u231A\u231B\u23E9-\u23FA]")
+    esc = re.compile(r"\\U([0-9A-Fa-f]{8})|\\u([0-9A-Fa-f]{4})")
+
+    def literal(m):
+        n = int(m[1] or m[2], 16)
+        return "" if 0xD800 <= n <= 0xDFFF or n > 0x10FFFF else chr(n)
+
+    with open(os.path.join(ROOT, "gui", "src", "lib", "telegram.ts")) as f:
+        mapped = set(re.findall(r'"([0-9A-F]{4,5})":', f.read()))
+    missing = {}
+    for path in (glob.glob(os.path.join(ROOT, "scripts", "*.py"))
+                 + glob.glob(os.path.join(ROOT, "scripts", "*.md"))):
+        with open(path, encoding="utf-8") as f:
+            text = esc.sub(literal, f.read())
+        for ch in pat.findall(text):
+            if f"{ord(ch):X}" not in mapped:
+                missing[f"U+{ord(ch):X}"] = os.path.basename(path)
+    eq(missing, {}, "add these to EMOJI in gui/src/lib/telegram.ts")
+
+
+@test
+def gui_call_summary_counts_closed_calls_only():
+    sc = load("scorecard")
+    rows = [
+        {"close_date": "2026-12-01", "status": "WON", "pct_return": 10.0, "r_multiple": 2.0},
+        {"close_date": "2026-12-02", "status": "LOST", "pct_return": -4.0, "r_multiple": -1.0},
+        {"close_date": None, "status": "TRIGGERED", "pct_return": None, "r_multiple": None},
+        {"close_date": None, "status": "EXPIRED", "pct_return": None, "r_multiple": None},
+    ]
+    eq(sc.closed_summary(rows),
+       {"calls": 4, "closed": 2, "wins": 1, "losses": 1, "hit_rate_pct": 50.0,
+        "avg_return_pct": 3.0, "expectancy_r": 0.5})
+    eq(sc.closed_summary([])["hit_rate_pct"], None, "no calls is not 0%")
+
+
+@test
+def gui_nearest_calls_and_allocation_are_computed_in_python():
+    a = load("gui_api")
+    calls = [
+        {"id": 1, "ticker": "AAA.NS", "status": "TRIGGERED", "last_price": 100.0,
+         "stop_loss": 95.0, "target_1": 130.0},
+        {"id": 2, "ticker": "BBB", "currency": "USD", "status": "PENDING",
+         "last_price": 100.0, "stop_loss": 80.0, "target_1": 101.0},
+        {"id": 3, "ticker": "CCC.NS", "status": "PENDING", "last_price": None,
+         "stop_loss": 1.0, "target_1": 2.0},
+    ]
+    near = a.nearest_calls(calls, {"charts": {"AAA.NS": {"atr": 2.5}}})
+    eq([(n["id"], n["nearest"], n["distance_pct"]) for n in near],
+       [(2, "target", 1.0), (1, "stop", 5.0)])
+    eq(near[1]["distance_atr"], 2.0)
+    got = a.allocation(
+        [{"ticker": "AAA.NS", "currency": "INR", "invested": 900.0,
+          "market_value": 900.0},
+         {"ticker": "BBB", "currency": "USD", "invested": 1.0,
+          "market_value": 10.0}], 90.0)
+    eq(got["by_market"], [{"label": "India", "weight_pct": 50.0},
+                          {"label": "US", "weight_pct": 50.0}],
+       "dollars are converted before they are compared with rupees")
+
+
+@test
+def gui_telegram_shared_verdicts():
+    tg = load("send_telegram")
+    quiet = {"published": 0, "day_causes": {"filter": 3, "judgment": 1}}
+    true(tg.funnel_verdict(quiet).startswith("mostly SYSTEM-driven"))
+    eq(tg.funnel_verdict({"published": 2}), "2 idea(s) cleared every check.")
+    true(tg.health_verdict({"epoch": "v9"}).startswith("too early to judge"))
+    true(tg.health_verdict(
+        {"epoch_stats": {"closed": 5, "expectancy_r": 0.4}}).startswith("healthy"))
+    true(tg.health_verdict(
+        {"epoch_stats": {"closed": 5, "expectancy_r": -0.4}}).startswith("negative"))
+    eq([p["ticker"] for p in tg.cheap_etfs({"etf_premiums": [
+        {"ticker": "A", "premium_pct": 2.0}, {"ticker": "B", "premium_pct": 9},
+        {"ticker": "C", "premium_pct": None}]})], ["A"])
+
+
+@test
+def holding_weights_convert_dollars_to_rupees():
+    pf = load("portfolio")
+    lots = {"AAA.NS": [{"qty": 1, "price": 900.0, "currency": "INR",
+                        "date": "2026-01-05", "purpose": "invest"}],
+            "BBB": [{"qty": 1, "price": 10.0, "currency": "USD",
+                     "date": "2026-01-05", "purpose": "invest"}]}
+
+    class _DB:
+        def execute(self, *_a):
+            return [{"ticker": t} for t in lots]
+
+    class _Plan:
+        def rate_for(self, currency, stored=None):
+            return 90.0 if currency == "USD" else 1.0
+
+    names = ("db", "lots_for", "days_to_long_term", "held_prices",
+             "symbol_candidates", "yahoo_sym", "_plan")
+    keep = {n: getattr(pf, n) for n in names}
+    pf.db = lambda: _DB()
+    pf.lots_for = lambda t: lots[t]
+    pf.days_to_long_term = lambda *_a: 100
+    pf.held_prices = lambda tickers: {"AAA.NS": 900.0, "BBB": 10.0}
+    pf.symbol_candidates = lambda t: [t]
+    pf.yahoo_sym = lambda t: t
+    pf._plan = lambda: _Plan()
+    try:
+        priced, unpriced = pf.positions(), pf.positions(with_prices=False)
+    finally:
+        for n, f in keep.items():
+            setattr(pf, n, f)
+    for got in (priced, unpriced):
+        eq({p["ticker"]: p["weight_pct"] for p in got},
+           {"AAA.NS": 50.0, "BBB": 50.0}, "$10 at 90 is Rs 900")
+    eq([p["market_value"] for p in priced if p["ticker"] == "BBB"], [10.0],
+       "the holding's own value stays in dollars")
+
+
+def _mixed_book():
+    """(portfolio, restore): one rupee and one dollar holding, the dollar one
+    bought at 80 and worth 90 a dollar now. Nothing touches disk."""
+    pf = load("portfolio")
+    base = {"purpose": "invest", "date": "2026-01-05", "side": "BUY",
+            "txn_date": "2026-01-05"}
+    lots = {"AAA.NS": [dict(base, qty=1, price=900.0, currency="INR")],
+            "BBB": [dict(base, qty=1, price=10.0, currency="USD",
+                         fx_rate=80.0)]}
+
+    class _Rows(list):
+        def fetchall(self):
+            return self
+
+    class _DB:
+        def execute(self, sql, args=()):
+            if "DISTINCT" in sql:
+                return _Rows({"ticker": t} for t in lots)
+            return _Rows(lots[args[0]])
+
+    class _Plan:
+        def rate_for(self, currency, stored=None):
+            return (stored or 90.0) if currency == "USD" else 1.0
+
+    names = ("db", "lots_for", "days_to_long_term", "held_prices",
+             "symbol_candidates", "yahoo_sym", "_plan")
+    keep = {n: getattr(pf, n) for n in names}
+    pf.db = lambda: _DB()
+    pf.lots_for = lambda t: [dict(x) for x in lots[t]]
+    pf.days_to_long_term = lambda *_a: 100
+    pf.held_prices = lambda tickers: {"AAA.NS": 900.0, "BBB": 10.0}
+    pf.symbol_candidates = lambda t: [t]
+    pf.yahoo_sym = lambda t: t
+    pf._plan = lambda: _Plan()
+
+    def restore():
+        for n, f in keep.items():
+            setattr(pf, n, f)
+    return pf, lots, restore
+
+
+@test
+def holdings_totals_are_in_rupees():
+    pf, _lots, restore = _mixed_book()
+    try:
+        pos = pf.positions()
+        msg = pf.holdings_message()
+    finally:
+        restore()
+    got = {p["ticker"]: (p["invested_inr"], p["value_inr"]) for p in pos}
+    eq(got, {"AAA.NS": (900.0, 900.0), "BBB": (800.0, 900.0)},
+       "cost at the rate paid, value at today's")
+    true("Invested 1,700 → Value 1,800" in msg, msg)
+
+
+@test
+def realized_total_converts_each_leg_at_its_own_rate():
+    pf, lots, restore = _mixed_book()
+    lots["BBB"].append({"side": "SELL", "qty": 1, "price": 12.0,
+                        "currency": "USD", "fx_rate": 85.0,
+                        "txn_date": "2026-02-05"})
+    try:
+        got = pf.realized_summary()
+    finally:
+        restore()
+    eq(got["realized_pnl"], 220.0, "$12 at 85 less $10 at 80")
+
+
+@test
+def attribution_and_scorecard_sum_rupees():
+    pos = [{"ticker": "AAA.NS", "invested": 900.0, "market_value": 900.0,
+            "invested_inr": 900.0, "value_inr": 900.0, "purpose": "invest"},
+           {"ticker": "BBB", "invested": 10.0, "market_value": 10.0,
+            "invested_inr": 800.0, "value_inr": 900.0, "purpose": "invest"}]
+    ft = load("attribution").follow_through(pos, [{"ticker": "BBB"}])
+    eq((ft["followed"]["invested_inr"], ft["followed"]["pnl_inr"],
+        ft["follow_rate_by_value_pct"]), (800.0, 100.0, 50.0))
+    seg = load("scorecard").segment_totals(pos)
+    eq((seg["invested"], seg["market_value"], seg["by_purpose"]),
+       (1700.0, 1800.0, {"invest": 100.0}))
+
+
+@test
+def rebalance_weighs_a_dollar_metal_in_rupees():
+    V = load("value")
+    out = V.rebalance_lines(
+        [{"ticker": "GOLDX", "market_value": 100.0, "value_inr": 9000.0}],
+        100000, {"gold": 20}, 5)
+    eq((out[0]["current_pct"], out[0]["amount_inr"]), (9.0, 11000),
+       "$100 is Rs 9,000 of the capital, not Rs 100")
+
+
+@test
+def risk_weights_are_in_rupees():
+    import contextlib
+    import io
+    import json
+    import tempfile
+    import numpy as np
+    import pandas as pd
+    risk = load("risk")
+    d = tempfile.mkdtemp(prefix="risk_")
+    with open(os.path.join(d, "portfolio.json"), "w") as f:
+        json.dump({"positions": [
+            {"ticker": "AAA.NS", "qty": 1, "invested": 900.0,
+             "market_value": 900.0, "value_inr": 900.0},
+            {"ticker": "BBB", "qty": 1, "invested": 10.0,
+             "market_value": 10.0, "value_inr": 900.0}]}, f)
+
+    def fake(syms):
+        rng = np.random.default_rng(1)
+        return pd.DataFrame(
+            {s: 100 * np.cumprod(1 + rng.normal(0, 0.01, 200)) for s in syms},
+            index=pd.date_range("2026-01-01", periods=200))
+
+    risk.OUT, risk.fetch = d, fake
+    with contextlib.redirect_stdout(io.StringIO()):
+        risk.analyse()
+    with open(os.path.join(d, "risk.json")) as f:
+        got = json.load(f)
+    eq({r["ticker"]: r["weight_pct"] for r in got["risk_contribution"]},
+       {"AAA.NS": 50.0, "BBB": 50.0})
+
+
+@test
+def gui_today_counts_the_warnings_telegram_shows():
+    a, root = _gui_root()
+    tg = load("send_telegram")
+    keep = tg.self_update_health, tg.backup_health_lines, a.module
+    tg.self_update_health = lambda: ["no role"]
+    tg.backup_health_lines = lambda r=None, env=None: ["no backup"]
+    a.module = lambda r, n, *m: tg if n == "send_telegram" else keep[2](r, n, *m)
+    try:
+        got = a.today(root)["data"]["health"]["warnings"]
+    finally:
+        tg.self_update_health, tg.backup_health_lines, a.module = keep
+    eq(got, ["no role", "no backup"])
+
+
+@test
+def gui_report_carries_the_blocks_telegram_builds():
+    import json
+    a, root = _gui_root()
+    with open(os.path.join(root, "out", "report.json"), "w") as f:
+        json.dump({"date": "2026-12-24", "ideas": []}, f)
+    data = a.report(root, "india")["data"]
+    for key in ("notices", "stage_labels", "gate_labels", "world_channels",
+                "cheap_etfs", "rebalance"):
+        true(key in data["blocks"], key)
+    eq(data["blocks"]["archived"], False)
+    with open(os.path.join(root, "out", "week_ahead.json"), "w") as f:
+        json.dump({"week_ending": "2026-12-21"}, f)
+    tg = load("send_telegram")
+    keep = tg.usage_lines
+    tg.usage_lines = lambda: ["usage line"]
+    try:
+        real = a.module
+        a.module = lambda r, n, *m: tg if n == "send_telegram" else real(r, n, *m)
+        weekly = a.report(root, "weekly")["data"]["blocks"]["notices"]
+    finally:
+        tg.usage_lines, a.module = keep, real
+    true("usage line" in weekly, "the weekly view keeps Telegram's last line")
+
+
 def main() -> int:
     global _TMP, _TMP2
     import tempfile

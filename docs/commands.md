@@ -97,9 +97,22 @@ After adding or renaming a Telegram command, run
 | `bash scripts/self_update.sh --dry-run` | Show what the next run would pull; no merge, tests or writes | [operations.md](operations.md#self-update) |
 | `bash scripts/ab_check.sh [OLD_REF]`    | Old vs new pipeline on the same day                          | [operations.md](operations.md)             |
 | `python3 scripts/usage.py show`         | Last runs: wall time, Claude turns, tokens                   | [operations.md](operations.md)             |
+| `python3 scripts/archive_reports.py`    | Snapshot today's reports (the run scripts do this)           | [gui.md](gui.md#past-reports)              |
 
 `--force` ignores the market calendar. Every run script pulls verified code
 first and rolls back if the self-test suite fails.
+
+## Sentinel Desk (local GUI)
+
+| Command                                   | Does                                  | Guide            |
+|-------------------------------------------|---------------------------------------|------------------|
+| `bash scripts/gui.sh`                     | Start the server                      | [gui.md](gui.md) |
+| `python3 scripts/gui_server.py serve`     | The same, with `--port N` or `--open` | [gui.md](gui.md) |
+| `python3 scripts/gui_server.py token`     | Print the running server's token      | [gui.md](gui.md) |
+| `python3 scripts/gui_server.py routes`    | List the API routes                   | [gui.md](gui.md) |
+
+Jobs you can start from the Runs screen, and what each costs:
+[gui.md](gui.md#jobs-and-what-each-costs).
 
 ## Check health
 
@@ -180,5 +193,6 @@ first and rolls back if the self-test suite fails.
 | Look up a ticker from your phone                   | [terminal.md](terminal.md)                   |
 | Invest abroad, premiums, Schedule FA               | [international.md](international.md)         |
 | Fix something that broke                           | [operations.md](operations.md)               |
+| Run the local GUI                                  | [gui.md](gui.md)                             |
 | Check a data source's terms                        | [sources.md](sources.md)                     |
 | Find a config key, file or glossary term           | [reference.md](reference.md)                 |

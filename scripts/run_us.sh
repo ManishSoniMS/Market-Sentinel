@@ -154,6 +154,9 @@ stage tracker_log python3 scripts/tracker.py log --report report_us.json >>"$LOG
 stage send_telegram_us python3 scripts/send_telegram.py us >>"$LOG" 2>&1 || fail "telegram send failed"
 stage chart_images python3 -c "import sys; sys.path.insert(0,'scripts'); import chart; chart.send_images('out/report_us.json')" >>"$LOG" 2>&1 || true
 
+# snapshot today's report files for the GUI history; never fails a run
+stage archive_reports python3 scripts/archive_reports.py >>"$LOG" 2>&1 || true
+
 stage sync bash scripts/sync.sh push >>"$LOG" 2>&1 || echo "[warn] state sync failed" | tee -a "$LOG"
 usage_end us ok
 echo "=== done $(date) ===" | tee -a "$LOG"

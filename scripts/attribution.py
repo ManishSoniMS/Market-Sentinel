@@ -79,17 +79,23 @@ def load_calls() -> list:
 # ------------------------------------------------------- 1. follow-through
 def follow_through(positions: list, calls: list) -> dict:
     ever_called = {norm(c["ticker"]) for c in calls}
-    total_val = sum(p.get("market_value") or p.get("invested", 0)
-                    for p in positions) or 1
+    # rupee figures from portfolio.positions(); a snapshot written before
+    # they existed only has the native ones
+    def value(p):
+        return p.get("value_inr",
+                     p.get("market_value") or p.get("invested", 0))
+
+    total_val = sum(value(p) for p in positions) or 1
 
     followed, self_picked = [], []
     for p in positions:
-        val = p.get("market_value") or p.get("invested", 0)
+        val = value(p)
+        cost = p.get("invested_inr", p.get("invested", 0))
         rec = {
             "ticker": p["ticker"],
             "value_inr": round(val, 2),
-            "invested_inr": round(p.get("invested", 0), 2),
-            "pnl_inr": round(val - p.get("invested", 0), 2),
+            "invested_inr": round(cost, 2),
+            "pnl_inr": round(val - cost, 2),
             "unrealized_pct": p.get("unrealized_pct"),
             "weight_pct": round(100 * val / total_val, 1),
         }
@@ -544,6 +550,16 @@ def _load_lots(tickers: list) -> dict:
         return {}
 
 
+def _plan():
+    """scripts/plan.py. A function so the GUI can hand in its offline copy."""
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location(
+        "plan", os.path.join(ROOT, "scripts", "plan.py"))
+    mod = ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def diagnose(print_out: bool = True) -> dict:
     positions = load_portfolio()
     if not positions:
@@ -563,12 +579,7 @@ def diagnose(print_out: bool = True) -> dict:
                     default=dt.date.today().isoformat())
     fx, non_eq = {}, set()
     try:
-        import importlib.util as ilu
-        import yaml
-        spec = ilu.spec_from_file_location(
-            "plan", os.path.join(ROOT, "scripts", "plan.py"))
-        pm = ilu.module_from_spec(spec)
-        spec.loader.exec_module(pm)
+        pm = _plan()
         fx = {"USD": pm.rate_for("USD")}
         non_eq = {t.upper() for t in
                   load_config()["costs"].get("non_equity_etfs", [])}

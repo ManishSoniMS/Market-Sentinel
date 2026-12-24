@@ -112,6 +112,9 @@ stage send_telegram_weekly python3 scripts/send_telegram.py weekly >>"$LOG" 2>&1
 
 mkdir -p data && touch data/.last_weekly
 
+# snapshot today's report files for the GUI history; never fails a run
+stage archive_reports python3 scripts/archive_reports.py >>"$LOG" 2>&1 || true
+
 # weekly: sync state + send an off-site backup copy to Telegram
 bash scripts/sync.sh push >>"$LOG" 2>&1 || echo "[warn] state sync failed" | tee -a "$LOG"
 stage state_telegram python3 scripts/state.py telegram >>"$LOG" 2>&1 || true

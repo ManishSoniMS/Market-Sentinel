@@ -362,13 +362,18 @@ def analyse() -> None:
               f"{p.get('premium_pct', 'n/a')}% — {p['verdict']}")
 
 
+def ranked_routes(amount: float) -> list:
+    """Affordable routes first, cheapest first: the CLI and the GUI order."""
+    return sorted(route_costs(amount), key=lambda x: (
+        not x["affordable"], x["total_first_year_inr"]))
+
+
 def print_routes(amount: float) -> None:
-    rows = route_costs(amount)
+    rows = ranked_routes(amount)
     print("=" * 76)
     print(f"GLOBAL EXPOSURE — all-in first-year cost of Rs {amount:,.0f}")
     print("=" * 76)
-    for r in sorted(rows, key=lambda x: (not x["affordable"],
-                                         x["total_first_year_inr"])):
+    for r in rows:
         tag = "" if r["affordable"] else "  ❌ BELOW MINIMUM"
         print(f"\n{r['route']}{tag}")
         print(f"  {r['example']}")
