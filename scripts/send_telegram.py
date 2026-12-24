@@ -778,12 +778,34 @@ def fmt_ipo_block() -> list:
 
 # ------------------------------------------------------- IPO offer-doc card
 _DOC_REASON = {
-    "not_found": "no RHP or DRHP could be found",
+    "not_found": "no RHP or DRHP could be found",     # old log rows
+    "not_looked_up": ("the document was not looked up for this name (it was "
+                      "not in SEBI's recent RHP list): send /ipo doc {name} "
+                      "URL"),
+    "not_in_listing": "no RHP in SEBI's RHP filings from {frm} to {to}",
+    "listing_unreachable": "SEBI's filing list could not be reached ({detail})",
+    "ambiguous_match": ("several SEBI filings match this name: send /ipo doc "
+                        "with the right link"),
+    "sme_issue": "SME offer documents are filed with the exchange, not SEBI",
     "download_failed": "the download failed",
     "not_a_pdf": "the link did not return a PDF",
     "text_extraction_failed": "no text could be extracted from the PDF",
     "check_failed": "the document check itself failed",
 }
+
+
+def doc_reason(dc: dict, name: str = "NAME") -> str:
+    """Why the offer document was not read, as HTML-safe card text."""
+    st = dc.get("doc_status")
+    if st == "found_late":
+        url = dc.get("doc_page_url") or dc.get("doc_url")
+        link = f'<a href="{esc(url)}">link</a>' if url else "no link"
+        return (f"{esc(dc.get('doc_type') or 'RHP')} found after analysis "
+                f"({link}); tomorrow's run reads it and checks the facts")
+    text = _DOC_REASON.get(st, st or "unknown")
+    return esc(text.format(name=name, frm=dc.get("listing_from") or "?",
+                           to=dc.get("listing_to") or "?",
+                           detail=dc.get("doc_detail") or "no response"))
 
 
 def _cr_txt(x) -> str:
@@ -830,12 +852,16 @@ def fmt_ipo_card1(i: dict) -> str:
     if dc.get("gate_reason"):
         lines.append(f"<i>Analyst said {esc(dc.get('verdict_original'))}; "
                      f"{esc(dc['gate_reason'])}</i>")
+    if dc.get("matched_name"):
+        lines.append(f"<i>SEBI filing matched by name: "
+                     f"{esc(dc['matched_name'])}</i>")
     if not ok:
-        why = _DOC_REASON.get(dc.get("doc_status"),
-                              dc.get("doc_status") or "unknown")
-        lines.append(f"⚠️ Offer document not read ({esc(why)}) — verdict "
-                     f"capped at NEUTRAL. Send /ipo doc {esc(i.get('name', '?'))}"
-                     f" &lt;URL&gt; to supply it.")
+        name = i.get("name", "?")
+        hint = ("" if dc.get("doc_status") in
+                ("not_looked_up", "ambiguous_match", "found_late")
+                else f" Send /ipo doc {esc(name)} &lt;URL&gt; to supply it.")
+        lines.append(f"⚠️ Offer document not read ({doc_reason(dc, name)}) — "
+                     f"verdict capped at NEUTRAL.{hint}")
     else:
         kind, date = dc.get("doc_type") or "RHP", dc.get("doc_date") or "?"
         head = (f"Checked against {kind} dated {esc(date)}"
@@ -942,8 +968,8 @@ def fmt_ipo_card2(i: dict) -> str:
     facts = dict(dc.get("facts") or {})
     title = f"📋 <b>{esc(i.get('name', '?'))} — fact sheet</b>"
     if not _doc_read(dc):
-        why = _DOC_REASON.get(dc.get("doc_status"), dc.get("doc_status"))
-        lines = [title, f"<i>No offer document was read ({esc(why)}); nothing "
+        why = doc_reason(dc, i.get("name", "?"))
+        lines = [title, f"<i>No offer document was read ({why}); nothing "
                         f"below is verified.</i>"]
     else:
         lines = [title]

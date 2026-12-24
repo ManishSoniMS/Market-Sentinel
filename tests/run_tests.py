@@ -2553,11 +2553,14 @@ def ipo_download_retries_a_flaky_connection():
     d = load("ipo_doc")
 
     class Resp:
-        ok, content = True, b"%PDF-1.7 body"
+        ok, content, status_code, headers = True, b"%PDF-1.7 body", 200, {}
+
+        def iter_content(self, _n):
+            yield self.content
 
     calls = {"n": 0}
 
-    def flaky(url, session=None, timeout=0):
+    def flaky(url, session=None, timeout=0, **_kw):
         calls["n"] += 1
         if calls["n"] < 3:
             raise OSError("IncompleteRead")
@@ -2624,6 +2627,454 @@ def ipo_doc_override_and_cleanup_are_local_and_safe():
     pf = load("portfolio")
     true(any(c["command"] == "ipo" and "doc NAME URL" in c["args"]
              for c in pf.COMMANDS), "/ipo doc must be in the command registry")
+
+
+# ---------------------------------------------- offer-document lookup (v3.24)
+# Fixtures are trimmed rows of SEBI's own pages (23 Dec 2026). No network.
+def _sebi_fixture(name):
+    with open(os.path.join(ROOT, "tests", "fixtures", "sebi", name),
+              encoding="utf-8") as f:
+        return f.read()
+
+
+def _sebi_row(slug, title, date="Dec 16, 2026"):
+    """A row in SEBI's markup, for names the saved pages do not contain."""
+    return (f"<tr role='row'><td>{date}</td><td><a href=\"https://www.sebi.gov"
+            f".in/filings/public-issues/dec-2026/{slug}\"  target=\"_blank\" "
+            f"title=\"{title}\" class=\"points\"> {title}</a></td></tr>")
+
+
+class _Web:
+    """A fake requests session: routes by substring, records every request."""
+
+    def __init__(self, routes):
+        self.routes, self.seen = routes, []
+
+    def _answer(self, url, headers):
+        self.seen.append(url)
+        for part, reply in self.routes.items():
+            if part in url:
+                status, body, extra = (reply(headers) if callable(reply)
+                                       else reply)
+                break
+        else:
+            status, body, extra = 404, b"", {}
+        data = body.encode() if isinstance(body, str) else body
+
+        class R:
+            status_code, ok, content = status, status < 400, data
+            headers = extra
+            text = data.decode("utf-8", "replace")
+
+            def iter_content(self, n):
+                for i in range(0, len(data), n):
+                    yield data[i:i + n]
+        return R()
+
+    def get(self, url, headers=None, **_kw):
+        return self._answer(url, headers or {})
+
+    def post(self, url, data=None, headers=None, **_kw):
+        return self._answer(url, headers or {})
+
+
+def _sandbox(tmp):
+    """ipo_doc with every path inside tmp, no gaps and a stub extractor."""
+    d = load("ipo_doc")
+    d.OUT = tmp
+    d.DOCS_DIR = os.path.join(tmp, "ipo_docs")
+    d.CACHE_ROOT = os.path.join(tmp, "cache")
+    d.URLS_PATH = os.path.join(tmp, "data", "ipo_doc_urls.json")
+    d.PAGE_GAP_S = 0
+    d.extract_pages = lambda _p: ({"1": "x" * 6000}, "ok")
+    return d
+
+
+_PDF = (200, b"%PDF-1.7 body", {})
+
+
+def _site(rows, **extra):
+    """SEBI as a fake: one listing, a filing page per row, one PDF."""
+    routes = {".pdf": _PDF, ".PDF": _PDF,
+              "smid=11": (200, rows, {}), "getnewslistinfo": (200, "", {}),
+              "smid=10": (200, _sebi_fixture("listing_draft.html"), {}),
+              "/filings/public-issues/": (200, _sebi_fixture(
+                  "filing_ksh.html"), {})}
+    routes.update(extra)
+    return _Web(routes)
+
+
+def _dec(day=23):
+    import datetime as dt
+    return dt.date(2026, 12, day)
+
+
+@test
+def rhp_listing_row_without_rhp_in_slug_is_an_rhp():
+    d = load("ipo_doc")
+    rows = d.parse_listing(_sebi_row("ksh-international-limited_98375.html",
+                                     "KSH International Limited"), 11)
+    eq(rows[0]["kind"], "rhp", "the listing decides, not the slug")
+
+
+@test
+def addendum_and_corrigendum_rows_are_addenda():
+    d = load("ipo_doc")
+    rows = {x["company"]: x["kind"] for x in
+            d.parse_listing(_sebi_fixture("listing_rhp.html"), 11)}
+    eq(rows["Atomberg Technologies Limited"], "addendum")
+    eq(rows["Swara Baby Products Limited"], "addendum")
+    eq(rows["Social Worth Technologies Limited"], "addendum",
+       "a corrigendum linking straight to a PDF must not be dropped")
+    eq(rows["Supreet Chemicals Limited"], "rhp",
+       "an 'Abridged Prospectus' side link must not make the row an addendum")
+
+
+@test
+def udrhp_from_draft_listing_is_drhp_and_only_used_without_rhp():
+    import tempfile
+    d = load("ipo_doc")
+    drafts = d.parse_listing(_sebi_fixture("listing_draft.html"), 10)
+    kinds = {x["slug"].rsplit("_", 1)[0]: x["kind"] for x in drafts}
+    eq(kinds["chandan-steel-limited-udrhp-1"], "drhp")
+    eq(kinds["sagar-defence-engineering-limited-udrhp-i"], "drhp")
+    eq(kinds["absolute-projects-india-limited-addendum-to-drhp"], "addendum")
+    eq(kinds["eco-fuel-systems-india-limited-rhp"], "rhp",
+       "SEBI files some RHPs under drafts")
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        calls = []
+
+        def draft():
+            calls.append(1)
+            return {"rows": drafts}
+        rhp = {"rows": d.parse_listing(_sebi_fixture("listing_rhp.html"), 11)}
+        web = _site("")
+        st = d.fetch_issue({"name": "Sagar Defence Engineering Ltd",
+                            "known": True}, rhp, None, web, draft=draft)
+        eq((st["doc_type"], len(calls)), ("RHP", 0), "an RHP is preferred")
+        st = d.fetch_issue({"name": "Chandan Steel Ltd", "known": True},
+                           rhp, None, web, draft=draft)
+        eq((st["status"], st["doc_type"]), ("ok", "DRHP"), st)
+
+
+@test
+def listing_title_text_is_parsed_and_matched():
+    d = load("ipo_doc")
+    rows = d.parse_listing(_sebi_row(
+        "abc-9_1.html", "Zeta Polymers Limited - RHP"), 11)
+    eq(rows[0]["company"], "Zeta Polymers Limited")
+    eq(d.match_filings("Zeta Polymers Ltd", rows, _dec())["rhp"], rows[0],
+       "the title matches even when the slug does not")
+
+
+@test
+def same_company_table():
+    d = load("ipo_doc")
+    for a, b, kind in (
+            ("KSH International Ltd", "ksh-international-limited_98375.html",
+             "exact"),
+            ("K.P.R. Mill", "kpr-mill-limited", "exact"),
+            ("M.K. Sons", "m-k-sons-limited", "exact"),
+            ("M & B Engineering",
+             "m-and-b-engineering-limited-rhp_1.html", "exact"),
+            ("Wakefit IPO", "wakefit-innovations-limited-rhp_98126.html",
+             "prefix"),
+            ("Shree Ram Twistex", "shree-ram-finance-limited", None),
+            ("Om Freight", "om-metallogic-limited", None),
+            ("Ace", "acevector-limited", None),
+            ("Limited", "Private Ltd", None)):
+        eq(d.match_type(a, b), kind, f"{a} / {b}")
+        eq(d.match_type(b, a), kind, f"{b} / {a}")
+        eq(d.same_company(a, b), kind is not None)
+
+
+@test
+def ambiguous_match_fetches_nothing():
+    import tempfile
+    one = _sebi_row("tata-capital-limited-rhp_1.html", "Tata Capital Limited - RHP")
+    two = _sebi_row("tata-capital-housing-finance-limited-rhp_2.html",
+                    "Tata Capital Housing Finance Limited - RHP")
+    three = _sebi_row("tata-capital-markets-limited-rhp_3.html",
+                      "Tata Capital Markets Limited - RHP")
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        rows = {"rows": d.parse_listing(two + three, 11)}
+        web = _site("")
+        st = d.fetch_issue({"name": "Tata Capital"}, rows, None, web)
+        eq(st["status"], "ambiguous_match")
+        eq(len(st["candidates"]), 2)
+        eq(web.seen, [], "nothing is fetched on a guess")
+        m = d.match_filings("Tata Capital", d.parse_listing(one + two, 11),
+                            _dec())
+        eq(m["rhp"]["company"], "Tata Capital Limited", "exact wins")
+        m = d.match_filings("Tata Capital", d.parse_listing(two, 11), _dec())
+        eq((m["exact"], m["rhp"]["company"]),
+           (False, "Tata Capital Housing Finance Limited"))
+
+
+@test
+def find_slug_and_match_filings_use_the_same_rule():
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        folder = os.path.join(d.DOCS_DIR, "wakefit-innovations-limited")
+        os.makedirs(folder)
+        json.dump({"name": "Wakefit Innovations Limited", "status": "ok"},
+                  open(os.path.join(folder, "status.json"), "w"))
+        rows = d.parse_listing(_sebi_row(
+            "wakefit-innovations-limited-rhp_98126.html",
+            "Wakefit Innovations Limited - RHP"), 11)
+        eq(d.find_slug("Wakefit IPO"), "wakefit-innovations-limited")
+        true(d.match_filings("Wakefit IPO", rows, _dec())["rhp"])
+
+
+@test
+def missing_folder_is_not_looked_up_not_not_found():
+    import tempfile
+    d = load("ipo_doc")
+    with tempfile.TemporaryDirectory() as tmp:
+        eq(d.load_status("nobody", tmp)["status"], "not_looked_up")
+    t = load("send_telegram")
+    ipo = _fx()
+    ipo["doc_check"] = d.check_ipo(ipo, {"status": "not_looked_up"}, {})
+    card = t.fmt_ipo_card1(ipo)
+    true("was not looked up" in card and "could be found" not in card, card)
+
+
+@test
+def old_not_found_log_rows_still_render():
+    t = load("send_telegram")
+    card = t.fmt_ipo_card1({"name": "Old Co", "verdict": "NEUTRAL",
+                            "doc_check": {"doc_status": "not_found"}})
+    true("no RHP or DRHP could be found" in card, card)
+
+
+@test
+def discovery_works_with_nse_unreachable():
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        web = _site(_sebi_fixture("listing_rhp.html"),
+                    **{"nseindia": (403, "", {})})
+        d.run_docs(session=web, today=_dec())
+        index = {i["name"]: i["status"] for i in json.load(
+            open(os.path.join(d.DOCS_DIR, "index.json")))["issues"]}
+        eq(index["Supreet Chemicals Limited"], "ok", index)
+
+
+@test
+def no_request_to_nseindia_com_or_bse_api():
+    import contextlib
+    import io
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        web = _site(_sebi_fixture("listing_rhp.html"))
+        d.run_docs(session=web, today=_dec())
+        eq({d.urlsplit(u).hostname for u in web.seen}, {"www.sebi.gov.in"})
+        web = _site("")
+        for url in ("https://www.nseindia.com/api/x",
+                    "https://api.bseindia.com/x"):
+            try:
+                d._get(url, web)
+                true(False, f"{url} was not refused")
+            except RuntimeError:
+                pass
+        eq(web.seen, [])
+        d.set_override("Bad Co", "https://api.bseindia.com/a.pdf")
+        d.fetch_issue({"name": "Bad Co"}, {"rows": []}, None, web)
+        eq(web.seen, [], "an owner link cannot reach a refused host either")
+    ipo = load("ipo")
+    with tempfile.TemporaryDirectory() as tmp:
+        ipo.OUT = tmp
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ipo.calendar()
+        true("not requested" in out.getvalue())
+        true(not hasattr(ipo, "requests"), "ipo.py makes no request itself")
+
+
+_HINT = ("https://www.sebi.gov.in/filings/public-issues/dec-2026/"
+         "zeta-polymers-limited-rhp_1.html")
+
+
+@test
+def doc_url_hint_must_be_a_sebi_filing_page():
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    d = _sandbox(tmp)
+    true(d.valid_hint(_HINT))
+    for bad in ("javascript:alert(1)", _HINT.replace("www.sebi.gov.in", "evil.in"),
+                _HINT.replace("https", "http"), _HINT + "?x=1", _HINT + "\n",
+                _HINT.replace("sebi.gov.in", "sebi.gov.in.evil.com"),
+                "https://www.sebi.gov.in/sebi_data/attachdocs/a.pdf",
+                "https://www.sebi.gov.in/filings/public-issues/../x_1.html",
+                None, 5):
+        eq(d.valid_hint(bad), False, repr(bad))
+    web = _Web({"/filings/": (302, "", {"Location": "https://evil.in/x.html"})})
+    try:
+        d._get(_HINT, web, sebi_only=True)
+        true(False, "a redirect off SEBI must be refused")
+    except RuntimeError:
+        pass
+    true(not any("evil.in" in u for u in web.seen))
+
+
+@test
+def late_stage_fetches_hint_and_card_says_found_after_analysis():
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        json.dump({"ipos": [
+            {"name": "Zeta Polymers Ltd", "doc_url_hint": _HINT},
+            {"name": "Eta Ltd", "doc_url_hint": "https://evil.in/a_1.html"},
+        ]}, open(os.path.join(tmp, "ipo_analysis.json"), "w"))
+        web = _site(_sebi_fixture("listing_rhp.html"))
+        d.run_late(session=web)
+        true(not any("evil.in" in u for u in web.seen))
+        stored = json.load(open(d.URLS_PATH))
+        eq(stored["zeta-polymers-ltd"]["source"], "analyst search")
+        slug = d.find_slug("Zeta Polymers Ltd")
+        status = d.load_status(slug)
+        eq(status["status"], "ok", status)
+        ipo = dict(_fx(), name="Zeta Polymers Ltd")
+        ipo.pop("doc")
+        ipo["doc_check"] = d.check_ipo(ipo, status, d.load_pages(slug))
+        eq(ipo["doc_check"]["doc_status"], "found_late")
+        eq(ipo["verdict"], "NEUTRAL")
+        card = load("send_telegram").fmt_ipo_card1(ipo)
+        true("RHP found after analysis" in card and _HINT in card
+             and "tomorrow" in card, card)
+
+
+@test
+def owner_override_beats_analyst_hint():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        d.set_override("Zeta Polymers Limited", "https://owner.test/z.pdf")
+        eq(d.set_analyst_hint("Zeta Polymers Ltd", _HINT, None), False)
+        eq(d._override_for("Zeta Polymers Ltd"), "https://owner.test/z.pdf")
+        web = _site("")
+        d.fetch_issue({"name": "Zeta Polymers Ltd", "hint": _HINT},
+                      {"rows": []}, None, web)
+        eq(web.seen, ["https://owner.test/z.pdf"])
+
+
+@test
+def ok_override_is_not_redownloaded():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        page = ("https://www.sebi.gov.in/filings/public-issues/dec-2025/"
+                "ksh-international-limited_98375.html")
+        d.set_override("KSH International", page)
+        web = _site("")
+        eq(d.fetch_issue({"name": "KSH International"}, None, None,
+                         web)["status"], "ok")
+        n = len(web.seen)
+        eq(d.fetch_issue({"name": "KSH International"}, None, None,
+                         web)["status"], "ok")
+        eq(len(web.seen), n, "same link, already read: no request at all")
+
+
+@test
+def download_resumes_with_range_and_rejects_truncated():
+    import tempfile
+    body = b"%PDF-1.7 " + b"x" * 100
+    asked = []
+
+    def dropping(headers):
+        asked.append(headers.get("Range"))
+        start = int(headers["Range"][6:-1]) if "Range" in headers else 0
+        if start:
+            return 206, body[start:], {
+                "Content-Range": f"bytes {start}-{len(body)-1}/{len(body)}"}
+        return 200, body[:40], {"Content-Length": str(len(body)),
+                                "Accept-Ranges": "bytes"}
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        dest, info = os.path.join(tmp, "a", "rhp.pdf"), {}
+        eq(d.download_pdf("https://x.test/a.pdf", dest, _Web(
+            {".pdf": dropping}), pause=0, info=info), "ok")
+        eq(asked, [None, "bytes=40-"])
+        eq(open(dest, "rb").read(), body)
+        eq((info["attempts"], info["bytes"]), (2, len(body)))
+        short = _Web({".pdf": (200, body[:40],
+                               {"Content-Length": str(len(body))})})
+        eq(d.download_pdf("https://x.test/a.pdf", dest + "2", short, pause=0),
+           "download_failed")
+        true(not os.path.exists(dest + "2")
+             and not os.path.exists(dest + "2.part"))
+
+
+@test
+def pdf_magic_within_first_kb_is_accepted():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        for pad, want in ((500, "ok"), (2000, "not_a_pdf")):
+            web = _Web({".pdf": (200, b"\n" * pad + b"%PDF-1.7", {})})
+            eq(d.download_pdf("https://x.test/a.pdf",
+                              os.path.join(tmp, f"{pad}.pdf"), web), want)
+
+
+@test
+def pdf_link_with_uppercase_PDF_is_found():
+    d = load("ipo_doc")
+    eq(d.pdf_url_from_page(_sebi_fixture("filing_ksh.html"), _HINT),
+       "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2025/"
+       "1765787613227.PDF")
+
+
+@test
+def lookback_and_max_docs_cap_respected_with_priority():
+    import json
+    import tempfile
+    rows = "".join(_sebi_row(f"{w}-works-limited-rhp_{n}.html",
+                             f"{w.title()} Works Limited - RHP", f"Dec {n}, 2026")
+                   for n, w in enumerate(("alpha", "bravo", "charlie", "delta",
+                                          "echo", "foxtrot", "golf", "hotel"),
+                                         start=10))
+    rows += _sebi_row("old-works-limited-rhp_1.html", "Old Works Limited - RHP",
+                      "Nov 1, 2026")
+    rows += _sebi_row("zed-reit-limited-rhp_2.html", "Zed REIT - RHP")
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _sandbox(tmp)
+        json.dump({"ipos": [{"name": "Alpha Works Ltd",
+                             "close_date": "2026-12-30"}]},
+                  open(os.path.join(tmp, "ipo_analysis_prev.json"), "w"))
+        d.run_docs(session=_site(rows), today=_dec())
+        issues = json.load(open(os.path.join(d.DOCS_DIR, "index.json")))["issues"]
+        got = [i["name"].split()[0] for i in issues if i["status"] == "ok"]
+        eq(got, ["Alpha", "Hotel", "Golf", "Foxtrot", "Echo", "Delta"],
+           "the known name first, then the newest, six in all")
+        true(not any(i["name"].startswith(("Old", "Zed")) for i in issues))
+
+
+@test
+def every_non_ok_status_still_caps_apply():
+    d = load("ipo_doc")
+    t = load("send_telegram")
+    for reason in d.FAIL_REASONS + ("check_failed", "found_late"):
+        ipo = _fx()
+        ipo["doc_check"] = d.check_ipo(ipo, {"status": reason}, {})
+        eq(ipo["verdict"], "NEUTRAL", reason)
+        card = t.fmt_ipo_card1(ipo)
+        true("capped at NEUTRAL" in card, card)
+        t.fmt_ipo_card2(ipo)
+    import tempfile
+    ipo = load("ipo")
+    box = _sandbox(tempfile.mkdtemp())
+    ipo._load_script = lambda _n: box
+    sme = dict(_fx(), name="Nobody Sme Co", exchange="NSE SME")
+    ipo._doc_check(sme)
+    eq((sme["doc_check"]["doc_status"], sme["verdict"]),
+       ("sme_issue", "NEUTRAL"))
 
 
 

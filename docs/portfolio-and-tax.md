@@ -94,6 +94,7 @@ start of each run. Only messages from your own chat id are accepted.
 | `/ipo released NAME`                     | Funds unblocked: not allotted, or refunded           |
 | `/ipo allotted NAME QTY PRICE`           | Allotted: closes the application and registers a buy |
 | `/ipo doc NAME URL`                      | Supply the offer document when it cannot be found    |
+| `/ipo why NAME`                          | Show each step of the offer-document lookup          |
 | `/diagnose`                              | Why the portfolio is at a loss: market vs picks      |
 | `/card TICKER`                           | Full idea card from today's report                   |
 | `/des TICKER`                            | Terminal: price, range, P/E, results date, holding   |
@@ -206,7 +207,10 @@ days, so open applications are tracked in `data/ipo_applications.json`:
 
 `/ipo doc NAME URL` hands the next run an offer document it could not find
 itself. The URL may be the RHP PDF or the SEBI page that frames it; it is stored
-in `data/ipo_doc_urls.json`. See [IPO cards](reports.md#ipo-cards).
+in `data/ipo_doc_urls.json`. Your link always beats one the analyst found, and
+a link already read is not downloaded again. `/ipo why NAME` replies with what
+was looked up and why the document was or was not read. See
+[IPO cards](reports.md#ipo-cards).
 
 `/ipo allotted` goes through the ordinary buy path with purpose `ipo`, so FIFO
 lots, fees, tax and the wallet stay correct. An application whose release date

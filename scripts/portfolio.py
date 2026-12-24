@@ -287,13 +287,14 @@ COMMANDS = [
          example="/fx 88.50"),
     dict(command="ipo", group="IPO",
          args="[applied NAME AMT | released NAME | allotted NAME QTY PRICE "
-              "| doc NAME URL]",
+              "| doc NAME URL | why NAME]",
          summary="IPO applications and the budget they hold",
          detail="/ipo lists open applications. applied records one and "
                 "blocks the budget; released frees it; allotted closes it "
                 "and books the shares with purpose ipo. doc NAME URL gives "
                 "the next run the offer document (RHP PDF, or the SEBI page "
-                "that frames it) when it cannot be found itself. A mistaken "
+                "that frames it) when it cannot be found itself. why NAME "
+                "shows each step of the document lookup. A mistaken "
                 "application is removed with /delete I<id>.",
          example="/ipo allotted TESTCO 55 271"),
     dict(command="diagnose", group="Analysis", args="",
@@ -1287,6 +1288,18 @@ def handle_ipo(text: str) -> str:
                   "use /alias.</i>")
         return reply
 
+    if sub == "why":
+        if len(parts) < 3:
+            return "Usage: <code>/ipo why NAME</code>"
+        try:
+            lines = ipo._load_script("ipo_doc").diagnose(" ".join(parts[2:]))
+        except Exception as e:  # noqa: BLE001
+            return f"The lookup itself failed: {html.escape(str(e)[:200])}"
+        if len(lines) > 26:                 # keep the verdict at the end
+            lines = lines[:18] + ["..."] + lines[-7:]
+        return ("🔎 <b>OFFER DOCUMENT LOOKUP</b>\n"
+                + html.escape("\n".join(x[:110] for x in lines)))
+
     if sub == "doc":
         if len(parts) < 4 or not parts[-1].lower().startswith(
                 ("http://", "https://")):
@@ -1299,7 +1312,7 @@ def handle_ipo(text: str) -> str:
     return ("Usage: <code>/ipo</code> · <code>/ipo applied NAME AMOUNT</code>"
             " · <code>/ipo released NAME</code> · "
             "<code>/ipo allotted NAME QTY PRICE</code> · "
-            "<code>/ipo doc NAME URL</code>")
+            "<code>/ipo doc NAME URL</code> · <code>/ipo why NAME</code>")
 
 
 # ------------------------------------------------------------ FIFO engine

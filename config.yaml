@@ -242,6 +242,12 @@ ipo:
                                 # plan.effective_capital() finds nothing
   min_days_before_close: 1      # ignore issues closing today (no time to act)
   analyse_sme: false            # SME lots are ~Rs 1.2L — far out of range
+  # Offer documents come from SEBI's own RHP listing (ipo_doc.py)
+  rhp_lookback_days: 21         # RHP rows newer than this are live issues
+  max_docs_per_run: 6           # new downloads per morning
+  sebi_listing_pages: 4         # most listing pages (25 rows each) to read
+  late_fetch_max: 3             # downloads after the analyst named an issue
+  late_fetch_seconds: 240       # ... and their total time budget
   # Shares issued in the 12 months before the issue at a price this far below
   # the upper band are flagged on the card (the markup a retail buyer pays
   # over the insider). A flag informs; it does not change the verdict.

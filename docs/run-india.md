@@ -180,6 +180,7 @@ Everything in the pipeline except the US-specific prompt. Specifically:
 | Results block       | `earnings.py enrich`                                         | the 📊 block and stances in `out/report.json`                                                                                                                                                 |
 | Research            | `claude -p --output-format json` + `analyst_prompt_daily.md` | `out/report.json`; the JSON result goes to `out/claude_last.json` for the usage log                                                                                                           |
 | Gates + net figures | `costs.py enrich`                                            | drops unsound ideas                                                                                                                                                                           |
+| IPO late documents  | `ipo.py docs --late`                                         | `ipo_docs_late`: after the analyst, before enrich; at most 3 fetches / 4 minutes; never fails the run |
 | Deployment maths    | `plan.py enrich`                                             | the 💸 block                                                                                                                                                                                  |
 | Record              | `tracker.py log`                                             | so it can be graded later                                                                                                                                                                     |
 | Send                | `send_telegram.py daily`                                     | your phone                                                                                                                                                                                    |
@@ -201,10 +202,14 @@ Everything in the pipeline except the US-specific prompt. Specifically:
   day, so these always carry the 15:20 IST deadline and `risk_tier: HIGH`.
 - **IPO analysis** whenever a mainboard issue is open or opens within three
   days. It is judged from the company's own offer document: `ipo.py docs`
-  downloads the RHP before the analyst starts, the analyst quotes facts with
+  takes the issues from SEBI's RHP filings and downloads them before the
+  analyst starts, the analyst quotes facts with
   page numbers, and `ipo.py enrich` checks every quote afterwards. Two cards
   per issue follow the main report ([IPO cards](reports.md#ipo-cards)). A
   missing document never stops the run; the verdict is capped at `NEUTRAL`.
+  After the analyst, the `ipo_docs_late` stage (`ipo.py docs --late`) tries
+  again for any issue it named that has no document, using the SEBI link the
+  analyst found. The verdict stays capped that day; the next run reads it.
 
 Hard exclusions, enforced in the prompt: no F&O, no leverage, no penny stocks
 (under ₹50), no MCX instruments, no multi-day equity shorts.

@@ -468,6 +468,11 @@ too: it can change the price band. Then:
 * If status is not "ok" (or the issue is absent from the index), say so by
   leaving "doc" out, research the issue by WebSearch as before, and expect
   Python to cap your verdict at NEUTRAL.
+* ONLY for an issue whose status is not "ok": run ONE WebSearch: sebi.gov.in filings public-issues
+  "<company>" rhp. When a result is a
+  https://www.sebi.gov.in/filings/public-issues/...html page for this company,
+  put that exact URL in "doc_url_hint"; otherwise null. Never guess or build
+  a URL, and never put a non-SEBI link there.
 
 For EACH live mainboard IPO, research and report:
 
@@ -525,6 +530,7 @@ Write your IPO findings to out/ipo_analysis.json (Write tool) in this shape:
     {
       "name": "Company Ltd",
       "exchange": "NSE+BSE",
+      "doc_url_hint": null,
       "open_date": "YYYY-MM-DD", "close_date": "YYYY-MM-DD",
       "listing_date": "YYYY-MM-DD or null",
       "price_band_low": 0, "price_band_high": 0, "lot_size": 0,

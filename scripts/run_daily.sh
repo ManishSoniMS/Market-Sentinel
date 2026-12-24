@@ -80,6 +80,8 @@ stage portfolio_export python3 scripts/portfolio.py export >>"$LOG" 2>&1 || echo
 stage plan_capital python3 scripts/plan.py capital     >>"$LOG" 2>&1 || echo "[warn] planning capital failed" | tee -a "$LOG"
 stage risk_analyse python3 scripts/risk.py analyse     >>"$LOG" 2>&1 || echo "[warn] risk analysis failed" | tee -a "$LOG"
 stage compliance_snapshot python3 scripts/compliance.py snapshot >>"$LOG" 2>&1 || echo "[warn] FA snapshot failed" | tee -a "$LOG"
+# yesterday's analysis names the still-open issues for the docs stage
+[ -f out/ipo_analysis.json ] && cp out/ipo_analysis.json out/ipo_analysis_prev.json
 rm -f out/ipo_analysis.json out/ipo.json
 stage ipo_calendar python3 scripts/ipo.py calendar     >>"$LOG" 2>&1 || true
 # offer documents for live issues (RHP -> pages.json); never blocks the run
@@ -180,6 +182,8 @@ done
 #      drops ideas whose net edge is dust
 stage costs_enrich python3 scripts/costs.py enrich >>"$LOG" 2>&1 || fail "cost enrichment failed"
 stage earnings_enrich python3 scripts/earnings.py enrich >>"$LOG" 2>&1 || echo "[warn] results block failed" | tee -a "$LOG"
+# second chance for issues the analyst named that have no document yet
+stage ipo_docs_late python3 scripts/ipo.py docs --late >>"$LOG" 2>&1 || true
 stage ipo_enrich python3 scripts/ipo.py enrich   >>"$LOG" 2>&1 || echo "[warn] ipo enrich failed" | tee -a "$LOG"
 stage plan_enrich python3 scripts/plan.py enrich  >>"$LOG" 2>&1 || echo "[warn] deployment math failed" | tee -a "$LOG"
 

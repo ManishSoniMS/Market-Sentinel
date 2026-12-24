@@ -362,6 +362,7 @@ Three processes, no server, no database server, no web framework.
 │         │                keep the last good (writer only)      │
 │  tests/run_tests.py ──── fail closed on critical failures      │
 │         │                                                      │
+│  ipo.py docs ─────────▶ out/ipo_docs/ (India; SEBI RHP list)   │
 │  screener.py ─────────▶ out/market_context.json                │
 │         │               out/shortlist.json                     │
 │  official.py ─────────▶ out/official.json (fetch.py policy;    │
@@ -381,6 +382,8 @@ Three processes, no server, no database server, no web framework.
 │         ▼                                                      │
 │  out/report.json  /  out/report_us.json                        │
 │         │                                                      │
+│  ipo.py docs --late ─── India: documents the analyst pointed to│
+│  ipo.py enrich ──────── India: quote check + verdict gate      │
 │  costs.py enrich ──── gates + net-of-cost figures              │
 │  plan.py enrich ───── rupee-exact deployment block             │
 │  tracker.py log ───── record calls for later grading           │
@@ -413,8 +416,9 @@ irrelevant at this scale.
 | Reading it and quoting facts            | Claude                       | Needs language understanding; page + quote    |
 | Checking quotes, units, P/E, markup     | `ipo_doc.py`                 | Must be unarguable; a bad quote is unverified |
 
-IPOs follow the same split. Python downloads the offer document and indexes
-it; the analyst reads the listed pages and writes each fact with its page and
+IPOs follow the same split. Python finds the issues in SEBI's filing lists
+(the RHP list; the draft list only for a known name with no RHP), downloads the
+offer document and indexes it; the analyst reads the listed pages and writes each fact with its page and
 an exact quote; Python then confirms the quote is on that page and the number
 is in the quote before the fact counts. Web figures are compared with the
 document and may raise a question, never overrule it. An `APPLY` is allowed

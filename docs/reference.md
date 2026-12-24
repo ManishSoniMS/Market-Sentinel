@@ -137,9 +137,11 @@ python3 scripts/scorecard.py                 # weekly performance
 python3 scripts/intl.py routes 50000         # cheapest global route
 python3 scripts/intl.py premium              # ETF premium vs NAV
 python3 scripts/ipo.py docs                  # download each live issue's RHP, find its sections
+python3 scripts/ipo.py docs --late           # second chance for issues the analyst named (ipo_docs_late stage)
+python3 scripts/ipo_doc.py diagnose "NAME"   # every step of one lookup; add --fetch to download
 python3 scripts/ipo.py enrich             # check analyst facts against the RHP, then the IPO block
 python3 scripts/ipo.py check                 # IPO budget, wallet, open applications
-python3 scripts/ipo.py calendar              # live mainboard issues
+python3 scripts/ipo.py calendar              # no direct feed: says why, writes an empty out/ipo_raw.json
 ```
 
 ### IPO Telegram commands
@@ -153,6 +155,7 @@ Full command list: [portfolio-and-tax.md](portfolio-and-tax.md#every-telegram-co
 /ipo allotted <NAME> <QTY> <PRICE> allotted: closes it AND registers a /buy [ipo]
 /ipo doc <NAME> <URL>              supply the offer document (RHP PDF, or the SEBI page that
                                    frames it) when it cannot be found; used on the next run
+/ipo why <NAME>                    each step of the document lookup for that name
 ```
 
 Trades, cash and prices (full detail in the
@@ -320,7 +323,8 @@ market-sentinel/
 │   ├── intl.py                global route costs + ETF premiums
 │   ├── compliance.py          Schedule FA + LRS tracking
 │   ├── ipo.py                 IPO affordability + expected value; `docs` and `enrich` drive ipo_doc.py
-│   ├── ipo_doc.py             offer-document fetch, section finder, quote check, units, verdict gate
+│   ├── ipo_doc.py             SEBI listing lookup, document fetch, section finder, quote check, units,
+│   │                          verdict gate, `diagnose`
 │   ├── market_calendar.py     NSE/NYSE calendars + the US slot gate
 │   ├── send_telegram.py       rendering + chunked delivery
 │   ├── state.py               database dumps + encryption
@@ -336,7 +340,7 @@ market-sentinel/
 │   ├── lessons.md             active lessons, max 10 (synced)
 │   ├── funnel.jsonl           per-day funnel history
 │   ├── ipo_log.jsonl          IPO verdicts, fact sheets and checks for later review
-│   ├── ipo_doc_urls.json      offer-document links you sent with /ipo doc (gitignored with data/)
+│   ├── ipo_doc_urls.json      links from /ipo doc and the analyst's SEBI hints (gitignored with data/)
 │   ├── nse_holidays.csv       optional device-local additions to calendar/nse_holidays.csv
 │   ├── us_holidays.csv        optional — NYSE is computed from rules
 │   ├── us_early_close.csv     optional — also computed
@@ -631,6 +635,11 @@ ipo:
   assumed_capital_inr: 25000    # last-resort fallback (see "Your capital")
   min_days_before_close: 1
   analyse_sme: false            # SME lots are ~₹1.2L, out of range
+  rhp_lookback_days: 21         # SEBI RHP rows newer than this are treated as live issues
+  max_docs_per_run: 6           # new offer documents per morning (the rest wait a day)
+  sebi_listing_pages: 4         # most listing pages (25 rows each) read to cover the lookback
+  late_fetch_max: 3             # documents fetched after the analyst, per run
+  late_fetch_seconds: 240       # total time for those (no new download starts after it)
   pre_ipo_markup_flag_pct: 25   # shares issued in the last 12 months this far below
                                 # the upper band are flagged on the card
   use_gmp_as_sentiment_only: true
@@ -821,6 +830,8 @@ All regenerable; none backed up.
 | `earnings.json`            | earnings         | reporters in the window with the measured reaction; upcoming reporters; blind flags                                          |
 | `ipo_raw.json`, `ipo.json` | ipo              | the feed and the computed analysis                                                                                           |
 | `ipo_docs/<slug>/`         | ipo_doc          | the RHP, `pages.json` and `pages/<N>.txt`, `sections.json`, `status.json`; deleted 7 days after listing                      |
+| `ipo_docs/fetch_log.jsonl` | ipo_doc          | every SEBI request with status and seconds, last 500                                                                         |
+| `ipo_analysis_prev.json`   | run_daily        | yesterday's analysis: names still-open issues for the docs stage                                                             |
 | `ipo_docs/index.json`      | ipo_doc          | which live issues have a document, for the analyst                                                                           |
 | `report.json`              | Claude           | the India research output                                                                                                    |
 | `report_us.json`           | Claude           | the US research output                                                                                                       |

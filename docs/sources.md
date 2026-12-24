@@ -71,3 +71,40 @@ Headlines read automatically and handed to a model are automated access to
 SCMP Content for an AI system, which clause 3.2.1 prohibits whatever
 robots.txt says. Nothing was added to `news_feeds_world`. To reconsider,
 get SCMP's written permission and move the domain to `allowed_domains`.
+
+## SEBI public-issue filings (`www.sebi.gov.in`): used for IPO offer documents
+
+Checked 2026-12-23. `ipo_doc.py` reads the "Red Herring Documents filed with
+ROC" list (`smid=11`), the draft list (`smid=10`) when a known name has no RHP,
+the filing page and the PDF. Page 1 is a plain GET; later pages are a form POST
+to `/sebiweb/ajax/home/getnewslistinfo.jsp`. One request at a time, 2 s between
+listing requests, each listing cached for the day.
+
+`https://www.sebi.gov.in/robots.txt`, in full:
+
+```
+User-agent: *
+Disallow:
+Disallow: /js
+Disallow: /hindi/js
+Disallow: /css
+Disallow: /hindi/css
+```
+
+`/sebiweb/` and `/filings/` are not disallowed. `/js` is, so the pagination
+script was not read.
+
+Terms (<https://www.sebi.gov.in/website-policy.html>): nothing on automated
+access was found. On reuse: "Material featured on this Website may be
+reproduced free of charge after taking proper permission by sending a mail to
+us", and the permission does not extend to third-party copyright material (an
+offer document is the company's). The PDFs stay in `out/` and are deleted; the
+test fixtures hold a few trimmed listing rows.
+
+User-Agent: the project's own `scrape.user_agent` got HTTP 200 on robots.txt
+(one request; the listing and PDF paths were not tried with it). `ipo_doc.py`
+still sends its browser-style `HEADERS`; changing that is the owner's call.
+
+NSE's website API, used before v3.24 for the live-issue list, is no longer
+called: `www.nseindia.com` is on `scrape.not_allowed`, and none of the NSE MCP
+tools lists IPOs. `api.bseindia.com` is no longer requested either.

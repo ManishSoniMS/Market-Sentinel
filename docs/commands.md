@@ -58,6 +58,7 @@ Only messages from your own chat id are accepted. Commands are read by
 | `/ipo released NAME`           | Funds unblocked: not allotted, or refunded        | same                                                                |
 | `/ipo allotted NAME QTY PRICE` | Close it and register the buy                     | same                                                                |
 | `/ipo doc NAME URL`            | Supply the offer document when it cannot be found | same                                                                |
+| `/ipo why NAME`                | Why the offer document was or was not read        | same                                                                |
 
 ## Telegram: Sentinel Terminal
 
@@ -141,6 +142,7 @@ first and rolls back if the self-test suite fails.
 | `python3 scripts/risk.py analyse`                           | Factors, VaR, stress tests                     | [how-it-works.md](how-it-works.md)         |
 | `python3 scripts/attribution.py report\|diagnose`           | Follow-through, MAE, P&L split                 | [reports.md](reports.md)                   |
 | `python3 scripts/ipo.py docs\|enrich\|check\|calendar`      | IPO documents, budget, live issues             | [reports.md](reports.md)                   |
+| `python3 scripts/ipo_doc.py diagnose "NAME" [--fetch]`      | Each step of one offer-document lookup         | [reports.md](reports.md)                   |
 | `python3 scripts/lessons.py check`                          | Are lessons dated, scoped and fresh?           | [how-it-works.md](how-it-works.md)         |
 | `python3 scripts/research.py list\|prune`                   | Per-ticker research notes                      | [how-it-works.md](how-it-works.md)         |
 | `python3 scripts/prices.py status\|show T`                  | Price database                                 | [reference.md](reference.md#command-index) |
