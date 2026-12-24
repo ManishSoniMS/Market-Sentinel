@@ -570,11 +570,9 @@ def main() -> None:
     # SHADOW reviews (task 15): report only, never a gate
     try:
         import shadow_review
-        closed_sh = [dict(r) for r in conn.execute(
-            "SELECT c.pct_return, s.would_block FROM calls c JOIN "
-            "chart_shadow s ON s.call_id=c.id WHERE c.close_date IS NOT NULL "
-            "AND c.pct_return IS NOT NULL AND COALESCE(c.tracked,1)=1")]
-        scorecard["chart_shadow"] = shadow_review.chart_shadow_summary(closed_sh)
+        # set first: a failed NIFTY fetch below must not lose this review
+        scorecard["chart_shadow"] = shadow_review.chart_shadow_summary(
+            shadow_review.closed_shadow_rows(conn))
         rows = []
         if os.path.exists(fpath):
             rows = [json.loads(l) for l in open(fpath) if l.strip()]

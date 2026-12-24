@@ -56,3 +56,17 @@ def breadth_disagreements(funnel_rows: list, closes: dict,
             out.append({"date": d, "live": live, "shadow": sh,
                         "next_return_pct": ret})
     return {"days": len(out), "rows": out[-10:]}
+
+
+def closed_shadow_rows(conn) -> list:
+    """Closed, tracked calls that have a chart_shadow row."""
+    return [dict(zip(("pct_return", "would_block"), r)) for r in conn.execute(
+        "SELECT c.pct_return, s.would_block FROM calls c JOIN "
+        "chart_shadow s ON s.call_id=c.id WHERE c.close_date IS NOT NULL "
+        "AND c.pct_return IS NOT NULL AND COALESCE(c.tracked,1)=1")]
+
+
+def review(conn, funnel_rows: list, closes: dict) -> dict:
+    """Both shadow reviews as one dict (scorecard.py and the GUI)."""
+    return {"chart_shadow": chart_shadow_summary(closed_shadow_rows(conn)),
+            "breadth_shadow": breadth_disagreements(funnel_rows, closes)}

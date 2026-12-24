@@ -55,6 +55,8 @@ arithmetic, and a validator cannot be argued with.
 
 | Guide                                                    | What it covers                                                                                            |
 |----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
+| **[Sentinel Desk (local GUI)](docs/gui.md)**             | The local server and API: starting it, the token, reader and writer, jobs; screens not built yet |
+| **[GUI design rules](docs/gui-design.md)**               | The rules the screens will follow |
 | **[Operations and troubleshooting](docs/operations.md)** | The doctor, the Android failures that actually happen, encrypted state backup, and what a failed run does |
 | **[Every command in one place](docs/commands.md)**       | One page listing every Telegram, terminal and shell command, with the guide that explains each            |
 | **[Command and config reference](docs/reference.md)**    | Every command, every file, every config key, and a glossary                                               |

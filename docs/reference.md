@@ -20,6 +20,18 @@ bash scripts/run_daily.sh --force      # ignore the NSE calendar
 bash scripts/run_us.sh                 # US pre-open (gate decides)
 bash scripts/run_us.sh --force         # ignore the clock and calendar
 bash scripts/run_weekly.sh             # scorecard + week ahead, safe any day
+python3 scripts/archive_reports.py     # snapshot today's reports for the GUI (every run does this)
+```
+
+### Sentinel Desk (local GUI)
+
+See [gui.md](gui.md).
+
+```bash
+bash scripts/gui.sh                            # start the server (opens the browser on the Mac)
+python3 scripts/gui_server.py serve --port N   # start it on another port; --open opens the browser
+python3 scripts/gui_server.py token            # the running server's token
+python3 scripts/gui_server.py routes           # every API route
 ```
 
 Every run script first pulls verified code (see
@@ -257,6 +269,7 @@ market-sentinel/
 ├── config.local.yaml          YOUR values, deep-merged over config.yaml — gitignored
 ├── config.local.example.yaml  which keys belong in config.local.yaml, placeholders only
 ├── requirements.txt
+├── gui/index.html             Sentinel Desk placeholder page (dist/ replaces it once built)
 ├── calendar/
 │   ├── nse_holidays.csv       NSE holidays, TRACKED (verify each January, commit)
 │   └── global_events.yaml     FOMC, ECB, BoJ, RBI, US CPI and jobs dates, TRACKED (update each January)
@@ -264,6 +277,8 @@ market-sentinel/
 │
 ├── docs/
 │   ├── how-it-works.md        plain English, then technical
+│   ├── gui.md                 Sentinel Desk: the local server, security, jobs
+│   ├── gui-design.md          design rules for the GUI screens
 │   ├── sources.md             each data source's terms, quoted, and why it is allowed or refused
 │   ├── setup.md               complete setup
 │   ├── run-india.md           the 07:15 India run
@@ -287,6 +302,10 @@ market-sentinel/
 │   ├── docs_check.py          docs drift detector (links, config keys, commands)
 │   ├── install_hooks.sh       optional git pre-commit hook (docs + critical tests)
 │   ├── hooks/docs_gate.sh     Claude Code Stop hook behind docs_check.py
+│   ├── gui.sh                 start Sentinel Desk
+│   ├── gui_server.py          loopback HTTP server: security, routes, static files
+│   ├── gui_api.py             one function per endpoint; no HTTP inside
+│   ├── archive_reports.py     daily report snapshots into out/archive/
 │   │
 │   ├── analyst_prompt_daily.md    the India research contract
 │   ├── analyst_prompt_us.md       the US research contract
@@ -339,6 +358,7 @@ market-sentinel/
 │   ├── compliance.db          FA peak values (synced, encrypted)
 │   ├── lessons.md             active lessons, max 10 (synced)
 │   ├── funnel.jsonl           per-day funnel history
+│   ├── gui_audit.jsonl        every write made through the GUI, last 2000 (gitignored)
 │   ├── ipo_log.jsonl          IPO verdicts, fact sheets and checks for later review
 │   ├── ipo_doc_urls.json      links from /ipo doc and the analyst's SEBI hints (gitignored with data/)
 │   ├── nse_holidays.csv       optional device-local additions to calendar/nse_holidays.csv
@@ -700,6 +720,20 @@ self_update:
 
 Writer device only. See [operations: Self-update](operations.md#self-update).
 
+### Sentinel Desk
+
+The local GUI server ([gui.md](gui.md)).
+
+```yaml
+gui:
+  host: "127.0.0.1"            # loopback only (127.0.0.1, ::1, localhost); anything else is refused
+  port: 8765
+  stale_hours: 26              # a source file older than this is marked stale
+  archive_days: 90             # report snapshots kept in out/archive/
+  job_timeout_min: 45          # a job started from the GUI is killed after this
+  log_tail_lines: 2000         # most log lines one request returns
+```
+
 ### Universe and data
 
 ```yaml
@@ -842,6 +876,10 @@ All regenerable; none backed up.
 | `self_update.json`         | self_update      | today's update decision: action, the `🔄 Updated to` line, SYSTEM HEALTH lines, rollback alert                               |
 | `self_update.log`          | run scripts      | the update's log lines, copied into the run log                                                                              |
 | `run_*.log`                | run scripts      | full run logs, last 30 kept                                                                                                  |
+| `archive/<date>/`          | archive_reports  | that day's report files, kept `gui.archive_days`                                                                             |
+| `gui_jobs/`                | gui_server       | one log and one status file per job started from the GUI, last 50                                                            |
+| `gui_token`                | gui_server       | the running server's session token (mode 0600); replaced at every start                                                      |
+| `gui.pid`                  | gui_server       | PID of the server                                                                                                            |
 
 ---
 

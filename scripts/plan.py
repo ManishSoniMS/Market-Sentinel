@@ -523,6 +523,16 @@ def plan_buy(ticker: str, amount_inr: float, price: float | None = None,
     }
 
 
+def plan_buy_qty(ticker: str, qty: float, price: float,
+                 currency: str = "INR") -> dict:
+    """plan_buy() for an order stated as quantity and price (the way /buy is
+    typed): spend the order value plus its fees, so the plan's quantity is
+    the one asked for."""
+    value = qty * price * rate_for(currency)
+    fees = fees_for(asset_class(ticker, currency), value, "BUY", False)
+    return plan_buy(ticker, round(value + fees["total"], 2), price, currency)
+
+
 # ------------------------------------------------------------ plan a sell
 def plan_sell(ticker: str, qty: float, price: float,
               currency: str = "INR", repatriate: bool = True,
@@ -706,10 +716,20 @@ def _print_sell(p: dict) -> None:
     print("Not tax advice. Rates change each Budget; verify with a CA.")
 
 
-def show_taxbook(fy: str | None = None) -> None:
+def taxbook_data(fy: str | None = None) -> dict:
+    """Everything the tax book shows, as data: the CLI printer below and the
+    GUI read the same dict, so the two can never disagree."""
     r = realised_this_fy(fy)
     t = tax_on(r["buckets"])
-    bal = cash_balance()
+    return {"fy": r["fy"], "sales": r["sales"], "buckets": r["buckets"],
+            "crypto_losses_unusable": r["crypto_losses_unusable"],
+            "tax": t, "allowance_limit": LTCG_112A_ALLOWANCE,
+            "wallet": cash_balance()}
+
+
+def show_taxbook(fy: str | None = None) -> None:
+    r = taxbook_data(fy)
+    t, bal = r["tax"], r["wallet"]
     print("=" * 64)
     print(f"TAX BOOK — FY {r['fy']}   ({r['sales']} sale(s) recorded)")
     print("=" * 64)

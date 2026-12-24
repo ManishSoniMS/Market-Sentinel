@@ -7634,6 +7634,667 @@ def nse_mcp_live_tools_list():
 
 
 
+# =====================================================================
+#  Sentinel Desk (task 17): the local GUI API. Every test works on a
+#  throwaway root and blocks the price source and sockets.
+# =====================================================================
+import contextlib as _ctx
+
+
+@_ctx.contextmanager
+def _offline():
+    """Any attempt to reach a price source or a socket fails the test."""
+    import socket
+    import prices
+    saved = (prices.yf_downloader, socket.socket.connect)
+    tried = []
+
+    def no(*a, **k):
+        tried.append(a)
+        raise OSError("network attempted in an offline test")
+    prices.yf_downloader, socket.socket.connect = no, no
+    try:
+        yield tried
+    finally:
+        prices.yf_downloader, socket.socket.connect = saved
+
+
+def _gui_root(role: str = "writer", ledger: bool = True) -> tuple:
+    """(gui_api, root): a fixture project folder with a small ledger."""
+    import json as _j
+    import shutil
+    import tempfile
+    a = load("gui_api")
+    root = tempfile.mkdtemp(dir=_TMP)
+    for f in ("config.yaml", "config.local.example.yaml"):
+        shutil.copy(os.path.join(ROOT, f), os.path.join(root, f))
+    for d in ("out", "data", "gui"):
+        os.makedirs(os.path.join(root, d))
+    open(os.path.join(root, "data", "device_role"), "w").write(role + "\n")
+    open(os.path.join(root, "gui", "index.html"), "w").write(
+        "<!DOCTYPE html><html><head></head><body>x</body></html>")
+
+    def put(rel, doc):
+        with open(os.path.join(root, rel), "w") as f:
+            _j.dump(doc, f)
+    put("out/report.json", {"date": "2026-12-24", "ideas": [
+        {"ticker": "AAA.NS", "setup": "value"}], "near_misses": []})
+    put("out/report_us.json", {"date": "2026-12-24", "ideas": []})
+    if ledger:
+        pf = a.module(root, "portfolio", "rw")
+        with _offline():
+            pf.handle("/deposit 50000")
+            pf.handle("/buy RELIANCE 10 1400 invest 2026-01-05")
+            pf.handle("/buy TCS 2 3000 2026-02-05")
+    return a, root
+
+
+def _rows(root: str, table: str) -> list:
+    import sqlite3
+    c = sqlite3.connect(os.path.join(root, "data", "portfolio.db"))
+    try:
+        return c.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+    finally:
+        c.close()
+
+
+def _api_error(fn) -> object:
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        true(hasattr(e, "status"), f"expected an ApiError, got {e!r}")
+        return e
+    raise AssertionError("expected an ApiError, none raised")
+
+
+def _http(root: str, method: str, path: str, headers: dict | None = None,
+          body: bytes = b"", token: str = "tkn", drop: tuple = ()) -> tuple:
+    """Drive gui_server's handler through a fake socket: no port, no thread.
+    Returns (status, headers, body)."""
+    import io
+    import types
+    g = load("gui_server")
+    h = {"Host": "127.0.0.1:8765", "X-Sentinel-Token": "tkn"}
+    if body:
+        h["Content-Length"] = str(len(body))
+        h["Content-Type"] = "application/json"
+    h.update(headers or {})
+    for k in drop:
+        h.pop(k, None)
+    raw = (f"{method} {path} HTTP/1.1\r\n"
+           + "".join(f"{k}: {v}\r\n" for k, v in h.items())
+           + "Connection: close\r\n\r\n").encode() + body
+    sent = bytearray()
+
+    class Sock:
+        def makefile(self, *a, **k):
+            return io.BytesIO(raw)
+
+        def sendall(self, b):
+            sent.extend(b)
+
+        def settimeout(self, t):
+            pass
+    server = types.SimpleNamespace(
+        root=root, token=token, allowed_hosts=lambda: {
+            "127.0.0.1:8765", "localhost:8765", "[::1]:8765"})
+    with _ctx.redirect_stderr(io.StringIO()):
+        g.Handler(Sock(), ("127.0.0.1", 0), server)
+    head, _, out = bytes(sent).partition(b"\r\n\r\n")
+    lines = head.decode().split("\r\n")
+    return (int(lines[0].split()[1]),
+            dict(ln.split(": ", 1) for ln in lines[1:]), out)
+
+
+@test
+def gui_refuses_non_loopback_host():
+    g = load("gui_server")
+    _a, root = _gui_root(ledger=False)
+    for host in ("0.0.0.0", "192.168.1.5", "::", ""):
+        raises(lambda h=host: g.Server(h, 0, root, "t"),
+               f"must refuse to bind {host!r}")
+    with open(os.path.join(root, "config.yaml")) as f:
+        text = f.read()
+    with open(os.path.join(root, "config.yaml"), "w") as f:
+        f.write(text.replace('host: "127.0.0.1"', 'host: "0.0.0.0"'))
+    import io
+    with _ctx.redirect_stderr(io.StringIO()):
+        eq(g.serve(root), 2, "serve exits with an error")
+    true(not os.path.exists(os.path.join(root, "out", "gui_token")),
+         "a refused start writes no token")
+
+
+@test
+def gui_rejects_foreign_host_header():
+    _a, root = _gui_root(ledger=False)
+    for host in ("evil.example", "127.0.0.1", "127.0.0.1:9999", ""):
+        for path in ("/", "/api/status"):
+            eq(_http(root, "GET", path, {"Host": host})[0], 421,
+               f"{host!r} {path}")
+    for host in ("127.0.0.1:8765", "localhost:8765", "[::1]:8765"):
+        eq(_http(root, "GET", "/", {"Host": host})[0], 200, host)
+
+
+@test
+def gui_requires_token_and_denies_preflight():
+    _a, root = _gui_root(ledger=False)
+    eq(_http(root, "GET", "/api/status", drop=("X-Sentinel-Token",))[0], 401)
+    eq(_http(root, "GET", "/api/status", {"X-Sentinel-Token": "no"})[0], 401)
+    eq(_http(root, "GET", "/api/nothing", drop=("X-Sentinel-Token",))[0], 401,
+       "an unknown route tells a stranger nothing")
+    st, head, body = _http(root, "GET", "/api/status")
+    eq(st, 200)
+    eq(head.get("Cache-Control"), "no-store")
+    eq(head.get("X-Content-Type-Options"), "nosniff")
+    true(b"tkn" not in body, "the token is never returned by the API")
+    for path in ("/api/status", "/api/command", "/"):
+        st, head, _ = _http(root, "OPTIONS", path, {
+            "Origin": "http://evil.example",
+            "Access-Control-Request-Method": "POST"})
+        eq(st, 403, path)
+        true(not any(k.lower().startswith("access-control") for k in head),
+             "no CORS headers, ever")
+    st, head, body = _http(root, "GET", "/portfolio")     # SPA fallback
+    eq(st, 200)
+    true(b'name="sentinel-token" content="tkn"' in body)
+    true("frame-ancestors 'none'" in head.get("Content-Security-Policy", ""))
+    for bad in ("/..%2fconfig.yaml", "/../config.yaml", "/x.js"):
+        eq(_http(root, "GET", bad)[0], 404, bad)
+
+
+@test
+def gui_write_needs_json_post():
+    _a, root = _gui_root()
+    before = _rows(root, "txns")
+    cmd = b'{"text": "/buy RELIANCE 1 1400"}'
+    eq(_http(root, "GET", "/api/command")[0], 405)
+    eq(_http(root, "PUT", "/api/command", body=cmd)[0], 405)
+    for ctype in ("text/plain", "application/x-www-form-urlencoded"):
+        eq(_http(root, "POST", "/api/command", {"Content-Type": ctype},
+                 cmd)[0], 415, ctype)
+    eq(_http(root, "POST", "/api/command",
+             {"Content-Length": str(64 * 1024 + 1)}, b"{}")[0], 413)
+    eq(_http(root, "POST", "/api/command", body=b"[1]")[0], 400)
+    eq(_rows(root, "txns"), before, "none of those wrote anything")
+    with _offline():
+        st, _h, out = _http(root, "POST", "/api/command", body=cmd)
+    eq(st, 200, out)
+    eq(len(_rows(root, "txns")), len(before) + 1)
+
+
+@test
+def gui_log_name_traversal_is_404():
+    a, root = _gui_root(ledger=False)
+    out = os.path.join(root, "out")
+    secret = os.path.join(root, "secret.log")
+    open(secret, "w").write("TOP SECRET\n")
+    open(os.path.join(out, "run_2026-12-24.log"), "w").write("a\nb\nc\n")
+    os.symlink(secret, os.path.join(out, "run_evil.log"))
+    os.symlink(secret, os.path.join(out, "chart_evil.png"))
+    for name in ("..", "../secret.log", secret, "run_../../secret.log",
+                 "run_evil.log", "gui_token", "report.json"):
+        eq(_api_error(lambda n=name: a.log(root, n)).status, 404, name)
+    for name in ("chart_evil.png", "../data/portfolio.db", "report.json"):
+        eq(_api_error(lambda n=name: a.image_path(root, n)).status, 404, name)
+    true("run_evil.log" not in [r["name"] for r in a.logs(root)["data"]["logs"]])
+    eq(a.log(root, "run_2026-12-24.log", 2)["data"]["lines"], ["b", "c"])
+    st, _h, body = _http(root, "GET", "/api/logs/..%2Fsecret.log")
+    eq(st, 404)
+    true(b"SECRET" not in body)
+    eq(_api_error(lambda: a.report(root, "india", "../..")).status, 400)
+
+
+@test
+def gui_command_whitelist_rejects_unknown():
+    a, root = _gui_root()
+    before = _rows(root, "txns")
+    for text in ("/shutdown", "/bash -c ls", "buy RELIANCE 1 1400", "", "/",
+                 "/holdings\n/undo", "/buy " + "A" * 500, None, 7):
+        a._HITS.clear()
+        eq(_api_error(lambda t=text: a.command(root, t)).status, 400,
+           repr(text))
+    eq(_rows(root, "txns"), before)
+    a._HITS.clear()
+    with _offline():
+        true("Commands" in a.command(root, "/help")["html"])
+        true("IPO" in a.command(root, "/ipo")["html"])
+        for _ in range(8):
+            a.command(root, "/help")
+        eq(_api_error(lambda: a.command(root, "/help")).status, 429,
+           "ten commands a minute")
+
+
+@test
+def gui_reader_device_refuses_every_write_and_writer_jobs():
+    a, root = _gui_root()
+    open(os.path.join(root, "data", "device_role"), "w").write("reader\n")
+    before = (_rows(root, "txns"), _rows(root, "cash_txns"))
+    msg = a.reader_message(root)
+    writes = [lambda: a.command(root, "/buy RELIANCE 1 1400"),
+              lambda: a.command(root, "/undo"),
+              lambda: a.command(root, "/ipo applied X 100"),
+              lambda: a.command(root, "/delete T1 confirm"),
+              lambda: a.ledger_void(root, "T1", True),
+              lambda: a.ledger_void(root, "T1", False),
+              lambda: a.ledger_restore(root, "T1"),
+              lambda: a.ledger_undo(root)]
+    writes += [lambda j=j: a.start_job(root, j, "spend-pro-usage", "X",
+                                       popen=_no_popen)
+               for j, spec in a.JOBS.items() if not spec.get("reader")]
+    for fn in writes:
+        a._HITS.clear()
+        e = _api_error(fn)
+        eq((e.status, e.message, e.extra.get("role")), (403, msg, "reader"))
+    eq((_rows(root, "txns"), _rows(root, "cash_txns")), before)
+    with _offline():
+        true("Commands" in a.command(root, "/help")["html"])
+    allowed = {k for k, v in a.JOBS.items() if v.get("reader")}
+    true({"tests", "doctor", "docs_check", "state_status"} <= allowed)
+    true(not allowed & {"run_india", "run_us", "run_weekly", "resend",
+                        "ipo_docs", "ipo_why_fetch", "self_update_dry"})
+    for j in allowed:
+        true(a.JOBS[j].get("confirm") is None, j)
+
+
+def _no_popen(*_a, **_k):
+    raise AssertionError("a refused job must never start a process")
+
+
+class _FakeProc:
+    def __init__(self, argv, **kw):
+        self.argv, self.kw, self.pid = argv, kw, os.getpid()
+
+    def wait(self, timeout=None):
+        return 0
+
+
+@test
+def gui_config_edit_only_example_keys_and_type_checked():
+    a, root = _gui_root(ledger=False)
+    local = os.path.join(root, "config.local.yaml")
+    for key, value in (("model", "x"), ("gui.host", "0.0.0.0"),
+                       ("costs.tax.crypto_pct", 1), ("costs", {}),
+                       ("nope", 1), (None, 1)):
+        eq(_api_error(lambda k=key, v=value: a.config_set(root, k, v)).status,
+           400, f"{key} is not editable")
+    for value in ("abc", "", "nan", "inf", True, None, [1]):
+        eq(_api_error(lambda v=value: a.config_set(
+            root, "capital.reserve_pct", v)).status, 400, repr(value))
+    eq(_api_error(lambda: a.config_set(
+        root, "intl.broker.fractional_shares", "yes")).status, 400)
+    true(not os.path.exists(local), "a refused edit writes nothing")
+    open(local, "w").write("# mine\ncapital:\n  investable_inr: 5\n")
+    r = a.config_set(root, "capital.reserve_pct", "10")
+    true("+  reserve_pct: 10" in r["diff"], r["diff"])
+    true("comments" in r["note"])
+    true("# mine" in open(local + ".bak").read(), "the old file is kept")
+    from config_loader import load as lc
+    got = lc(root, local=True)["capital"]
+    eq((got["investable_inr"], got["reserve_pct"]), (5, 10))
+    keys = {k["key"]: k for k in a.config(root)["data"]["keys"]}
+    eq((keys["capital.reserve_pct"]["source"],
+        keys["capital.reserve_pct"]["editable"]), ("local", True))
+    eq((keys["model"]["source"], keys["model"]["editable"]),
+       ("default", False))
+
+
+@test
+def gui_config_redacts_secrets():
+    a, root = _gui_root(ledger=False)
+    open(os.path.join(root, "config.local.yaml"), "w").write(
+        "telegram:\n  bot_token: SEKRET1\n  chat_id: SEKRET2\n"
+        "x_passphrase: SEKRET3\nfeeds:\n  - name: a\n    api_key: SEKRET4\n"
+        "nested:\n  client_secret:\n    value: SEKRET5\n")
+    import json as _j
+    text = _j.dumps(a.config(root))
+    true("SEKRET" not in text, "a secret-looking key leaked")
+    true("[redacted]" in text)
+
+
+@test
+def gui_missing_file_is_null_with_fix_command():
+    a, root = _gui_root(ledger=False)
+    for fn, needle in ((a.risk, "scripts/risk.py analyse"),
+                       (a.scorecard, "run_weekly.sh"),
+                       (a.charts, "scripts/chart.py run"),
+                       (a.calls, "run_daily.sh"),
+                       (a.portfolio, "/buy"),
+                       (a.tax, "/buy"),
+                       (a.intl, "scripts/intl.py analyse")):
+        with _offline():
+            d = fn(root)
+        eq((d["ok"], d["data"]), (True, None), needle)
+        true("not written yet" in d["reason"] and needle in d["reason"],
+             d["reason"])
+    true(not os.path.exists(os.path.join(root, "data", "portfolio.db")),
+         "a read must not create a ledger")
+
+
+@test
+def gui_ledger_rows_match_list_ids():
+    import re as _re
+    a, root = _gui_root()
+    a.module(root, "ipo", "rw").record_application("TESTCO", 14000)
+    with _offline():
+        a.ledger_void(root, "T2", True)
+    pf = a.module(root, "portfolio", "rw")
+    for kind, arg, voided in (("all", "50", False), ("trades", "trades", False),
+                              ("cash", "cash", False), ("ipo", "ipo", False),
+                              ("all", "voided", True)):
+        want = _re.findall(r"<code>([TCI]\d+)</code>", pf.list_entries(arg))
+        n = 50 if arg in ("50",) else 10
+        got = [r["id"] for r in a.ledger(root, kind, voided, n)[
+            "data"]["entries"]]
+        eq(got, want, arg)
+        true(got, f"{arg}: the fixture must have rows")
+    rows = {r["id"]: r for r in a.ledger(root)["data"]["entries"]}
+    eq((rows["T1"]["ticker"], rows["T1"]["value"], rows["T1"]["linked_id"]),
+       ("RELIANCE.NS", 14000.0, "C2"))
+    eq(rows["C2"]["linked_id"], "T1")
+    eq(rows["I1"]["name"], "TESTCO")
+    true("T2" not in rows)
+
+
+_TAXBOOK_GOLDEN = """\
+================================================================
+TAX BOOK \u2014 FY 2026-27   (2 sale(s) recorded)
+================================================================
+  indian equity st         Rs    -1,000.00
+  indian equity lt         Rs   190,000.00
+----------------------------------------------------------------
+Estimated tax              Rs     8,320.00
+  indian equity lt         Rs    64,000.00 @ 13.0% = Rs 8,320.00
+Sec 112A allowance used    Rs   125,000.00 of Rs 125,000
+Allowance still available  Rs         0.00
+----------------------------------------------------------------
+Wallet: INR 5,000.00
+================================================================
+"""
+
+
+@test
+def gui_taxbook_cli_output_unchanged_after_refactor():
+    """The golden text is what plan.py printed BEFORE taxbook_data existed."""
+    import io
+    p, conn = _temp_db(_TMP)
+    conn.execute("ALTER TABLE txns ADD COLUMN voided_at TEXT")
+    for date, ticker, qty, price in (("2024-01-10", "AAA.NS", 100, 100.0),
+                                     ("2026-04-10", "BBB.NS", 50, 200.0)):
+        _buy(conn, date, ticker, qty, price)
+    for date, ticker, qty, price in (("2026-06-01", "AAA.NS", 100, 2000.0),
+                                     ("2026-07-01", "BBB.NS", 20, 150.0)):
+        conn.execute(
+            "INSERT INTO txns (txn_date,ticker,side,qty,price,purpose,"
+            "currency,note,created) VALUES (?,?,'SELL',?,?,'invest','INR',"
+            "'',?)", (date, ticker, qty, price, date))
+    conn.commit()
+    p.record_cash(5000, "INR", "DEPOSIT", date="2026-04-01")
+    out = io.StringIO()
+    with _ctx.redirect_stdout(out):
+        p.show_taxbook("2026-27")
+    eq(out.getvalue(), _TAXBOOK_GOLDEN)
+    d = p.taxbook_data("2026-27")
+    eq((d["sales"], d["tax"]["total_tax"], d["tax"]["allowance_left"]),
+       (2, 8320.0, 0.0))
+
+
+@test
+def gui_plan_buy_matches_cli_numbers():
+    a, root = _gui_root()
+    with _offline():
+        got = a.plan(root, "buy", {"ticker": "RELIANCE", "amount": 14000,
+                                   "price": 1400})["plan"]
+        by_qty = a.plan(root, "buy", {"ticker": "RELIANCE", "qty": "10",
+                                      "price": "1400"})["plan"]
+        sell = a.plan(root, "sell", {"ticker": "RELIANCE", "qty": 4,
+                                     "price": 1500})["plan"]
+        cli = a.module(root, "plan", "rw")
+        eq(got, cli.plan_buy("RELIANCE.NS", 14000.0, 1400.0, "INR"))
+        eq(sell, cli.plan_sell("RELIANCE.NS", 4.0, 1500.0, "INR"))
+    close(by_qty["quantity"], 10, 0.01, "quantity asked for is planned")
+    close(by_qty["actually_invested_inr"], 14000, 1.0)
+    for body in ({"ticker": "RELIANCE"}, {"ticker": "a;rm", "qty": 1},
+                 {"ticker": "RELIANCE", "qty": -1, "price": 1},
+                 {"ticker": "RELIANCE", "qty": 1, "price": "nan"}):
+        eq(_api_error(lambda b=body: a.plan(root, "buy", b)).status, 400, body)
+
+
+@test
+def gui_void_preview_then_confirm():
+    a, root = _gui_root()
+    before = (_rows(root, "txns"), _rows(root, "cash_txns"))
+    r = a.ledger_void(root, "T2", False)
+    true("Delete T2?" in r["html"] and r["confirmed"] is False, r["html"])
+    eq((_rows(root, "txns"), _rows(root, "cash_txns")), before,
+       "a preview changes nothing")
+    with _offline():
+        true("Voided" in a.ledger_void(root, "T2", True)["html"])
+        eq([x["id"] for x in a.ledger(root, "trades", True)[
+            "data"]["entries"]], ["T2"])
+        true("Restored" in a.ledger_restore(root, "T2")["html"])
+        true("Undid" in a.ledger_undo(root)["html"])
+    eq(_api_error(lambda: a.ledger_void(root, "T1; drop", True)).status, 400)
+    eq(_api_error(lambda: a.ledger_void(root, "T1", "false")).status, 400,
+       "the string 'false' must not confirm a delete")
+
+
+@test
+def gui_job_argv_is_fixed_and_name_validated():
+    a, root = _gui_root(ledger=False)
+    for spec in a.JOBS.values():
+        true(spec["argv"][0] in ("python3", "bash"))
+    for job_name in (None, "rm", "tests; ls", ["tests"]):
+        eq(_api_error(lambda j=job_name: a.start_job(
+            root, j, popen=_no_popen)).status, 400)
+    for bad in (None, "", "-rf", "--fetch", "a;b", "$(id)", "../x", "a|b",
+                "x" * 41):
+        eq(_api_error(lambda b=bad: a.start_job(
+            root, "ipo_why_fetch", arg=b, popen=_no_popen)).status, 400,
+           repr(bad))
+    started = []
+
+    def popen(argv, **kw):
+        started.append((argv, kw))
+        return _FakeProc(argv, **kw)
+    a.start_job(root, "ipo_why_fetch", arg="Acme & Sons Ltd.", popen=popen)
+    a.start_job(root, "tests", arg="--evil", popen=popen)
+    eq(started[0][0], ["python3", "scripts/ipo_doc.py", "diagnose",
+                       "Acme & Sons Ltd.", "--fetch"])
+    eq(started[1][0], ["python3", "tests/run_tests.py"],
+       "extra input never reaches a fixed argv")
+    for _argv, kw in started:
+        true(not kw.get("shell"), "no shell")
+        eq(kw["cwd"], root)
+
+
+@test
+def gui_run_job_refused_while_run_lock_alive():
+    a, root = _gui_root(ledger=False)
+    lock = os.path.join(root, "data", ".run.lock")
+    open(lock, "w").write(f"{os.getpid()}\n")
+    for j in ("run_india", "run_us", "run_weekly"):
+        eq(_api_error(lambda n=j: a.start_job(
+            root, n, "spend-pro-usage", popen=_no_popen)).status, 409, j)
+    open(lock, "w").write("999999999\n")            # stale lock
+    eq(a.start_job(root, "run_india", "spend-pro-usage",
+                   popen=_FakeProc)["job"]["job"], "run_india")
+
+
+@test
+def gui_jobs_need_confirm_phrase():
+    a, root = _gui_root(ledger=False)
+    for j, phrase in (("run_india", "spend-pro-usage"),
+                      ("run_us", "spend-pro-usage"),
+                      ("run_weekly", "spend-pro-usage"),
+                      ("resend", "send-telegram")):
+        eq(a.JOBS[j]["confirm"], phrase)
+        for given in (None, "", "yes", phrase.upper()):
+            eq(_api_error(lambda n=j, g=given: a.start_job(
+                root, n, g, popen=_no_popen)).status, 400, f"{j} {given!r}")
+
+
+@test
+def archive_keeps_n_days_and_never_fails_run():
+    import datetime as _d
+    import io
+    m = load("archive_reports")
+    _a, root = _gui_root(ledger=False)
+    today = _d.date.today()
+    base = os.path.join(root, "out", "archive")
+    for back in (1, 4, 5, 9):
+        os.makedirs(os.path.join(base, (today - _d.timedelta(back)).isoformat()))
+    stale = os.path.join(root, "out", "week_ahead.json")
+    open(stale, "w").write("{}")
+    os.utime(stale, (0, 0))
+    r = m.archive(root, today, days=5)
+    eq(sorted(r["copied"]), ["report.json", "report_us.json"],
+       "only today's files are filed under today")
+    eq(sorted(os.listdir(base)), sorted(
+        (today - _d.timedelta(b)).isoformat() for b in (0, 1, 4)))
+    saved = m.archive
+    m.archive = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+    try:
+        with _ctx.redirect_stdout(io.StringIO()):
+            eq(m.main(), 0, "a failed snapshot never fails a run")
+    finally:
+        m.archive = saved
+    for script in ("run_daily.sh", "run_us.sh", "run_weekly.sh"):
+        with open(os.path.join(SCRIPTS, script)) as f:
+            true("stage archive_reports python3 scripts/archive_reports.py "
+                 '>>"$LOG" 2>&1 || true' in f.read(), script)
+
+
+@test
+def gui_audit_log_written_and_trimmed():
+    import json as _j
+    a, root = _gui_root()
+    path = os.path.join(root, "data", "gui_audit.jsonl")
+    with _offline():
+        _http(root, "POST", "/api/command", body=b'{"text": "/help"}')
+    _http(root, "POST", "/api/command", body=b'{"text": "/nope"}')
+    _http(root, "POST", "/api/plan/buy",
+          body=b'{"ticker": "TCS", "qty": 1, "price": 10}')
+    rows = [_j.loads(x) for x in open(path)]
+    eq([(r["endpoint"], r["detail"], r["result"]) for r in rows],
+       [("/api/command", "/help", "ok"), ("/api/command", "/nope", "400")],
+       "writes are logged, read-only previews are not")
+    true("tkn" not in open(path).read(), "no headers, no token")
+    keep, a.AUDIT_KEEP = a.AUDIT_KEEP, 5
+    try:
+        for i in range(9):
+            a.audit(root, "/x", str(i), "ok")
+        eq([_j.loads(x)["detail"] for x in open(path)],
+           ["4", "5", "6", "7", "8"])
+    finally:
+        a.AUDIT_KEEP = keep
+
+
+@test
+def gui_endpoint_shapes():
+    """Every GET in section B answers with the envelope on a fixture root."""
+    import json as _j
+    a, root = _gui_root()
+
+    def put(rel, text):
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        open(os.path.join(root, rel), "w").write(text)
+    for name in ("week_ahead", "scorecard", "charts", "lifecycle", "news",
+                 "pre_gate", "shortlist", "analyst_brief", "market_status",
+                 "market_context", "risk", "intl", "ipo", "ipo_analysis",
+                 "value", "earnings", "official", "attribution", "capital"):
+        put(f"out/{name}.json", "{}")
+    put("out/portfolio.json", '{"positions": []}')
+    put("out/usage.jsonl", '{"date": "2026-12-24", "ok": true}\nbroken\n')
+    put("data/lessons.md", "L1 [2026-12-01, 3 cases, BULLISH]: x\n")
+    put("data/funnel.jsonl", '{"date": "2026-12-24"}\n')
+    t = a.module(root, "tracker", "rw")
+    conn = t.db()
+    conn.execute("INSERT INTO calls (pub_date, section, ticker, currency, "
+                 "status) VALUES ('2026-12-01','trade','AAA.NS','INR',"
+                 "'PENDING')")
+    conn.commit()
+    conn.close()
+    paths = ["status", "today", "report/india", "report/us", "report/weekly",
+             "idea/AAA", "prices/AAA", "charts", "calls",
+             "calls?market=india&status=pending&epoch=pre-epoch&limit=5",
+             "calls/1", "scorecard", "attribution", "shadow",
+             "portfolio", "ledger", "tax", "tax?fy=2025-26", "risk", "intl",
+             "compliance", "ipo", "value", "markets", "pipeline", "usage",
+             "logs", "config", "help", "jobs"]
+    ro = a.module(root, "portfolio")
+    before = (_rows(root, "txns"), _rows(root, "cash_txns"))
+    with _offline() as tried:
+        for p in paths:
+            st, _h, body = _http(root, "GET", "/api/" + p)
+            eq(st, 200, f"{p}: {body[:300]}")
+            d = _j.loads(body)
+            true(d["ok"] is True and "data" in d and "as_of" in d
+                 and isinstance(d["sources"], list), p)
+            for s in d["sources"]:
+                eq(sorted(s), ["age_h", "mtime", "path", "stale"], p)
+    eq(tried, [], "no GET may reach the network without being asked")
+    eq((_rows(root, "txns"), _rows(root, "cash_txns")), before)
+    eq(len(_j.loads(_http(root, "GET", "/api/calls?market=us")[2])[
+        "data"]["calls"]), 0)
+    true(ro is not None)
+    got = {r[1] for r in load("gui_server").ROUTES if r[0] == "GET"}
+    for need in ("status", "today", "idea", "prices", "calls", "ledger",
+                 "tax", "ipo/why", "pipeline", "logs", "config", "help",
+                 "file"):
+        true(any(need in g for g in got), f"route missing: {need}")
+    for bad, want in (("calls/99", 404), ("report/nope", 404),
+                      ("ledger?kind=x", 400), ("tax?fy=2026", 400),
+                      ("idea/..%2F..", 400), ("prices/AAA?range=9y", 400)):
+        eq(_http(root, "GET", "/api/" + bad)[0], want, bad)
+
+
+@test
+def gui_day_change_never_mixes_currencies():
+    p = load("portfolio")
+    pos = [{"ticker": "A", "currency": "INR", "invested": 100.0,
+            "market_value": 120.0},
+           {"ticker": "B", "currency": "USD", "invested": 10.0},
+           {"ticker": "C", "currency": "INR", "invested": 5.0}]
+    series = {"A": [("2026-12-22", 10.0), ("2026-12-23", 12.0)],
+              "B": [("2026-12-22", 5.0), ("2026-12-23", 4.0)]}
+    lots = {"A": [{"date": "2026-01-01", "qty": 5, "price": 1.0},
+                  {"date": "2026-12-23", "qty": 5, "price": 11.0}],
+            "B": [{"date": "2026-01-01", "qty": 2, "price": 5.0}]}
+    d = p.day_change(pos, series, lots_fn=lots.__getitem__)
+    eq(d["by_currency"]["INR"]["change"], 15.0,
+       "old lot from the previous close, today's lot from its own price")
+    eq(d["by_currency"]["USD"]["change"], -2.0)
+    eq(d["missing"], ["C"])
+    t = p.totals_by_currency(pos)
+    eq((t["INR"]["invested"], t["INR"]["value"], t["USD"]["value"]),
+       (105.0, 125.0, 10.0))
+
+
+@advisory
+def gui_server_starts_and_serves_index():
+    import threading
+    import urllib.request
+    import io
+    g = load("gui_server")
+    _a, root = _gui_root(ledger=False)
+    srv = g.Server("127.0.0.1", 0, root, "abc")
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    with _ctx.redirect_stderr(io.StringIO()):
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}))
+            true(b"sentinel-token" in opener.open(base + "/", timeout=10).read())
+            req = urllib.request.Request(
+                base + "/api/status", headers={"X-Sentinel-Token": "abc"})
+            true(b'"ok": true' in opener.open(req, timeout=10).read())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(5)
+
+
 def main() -> int:
     global _TMP, _TMP2
     import tempfile

@@ -213,6 +213,10 @@ day, a pullback entry in sessions 2-10, stop below the reaction-day low, and
 the S&P 500 regime (not India's) decides whether it is allowed at half size.
 See [Reports](reports.md#results-just-out).
 
+**Last, before the backup,** `archive_reports.py` copies the day's report files
+into `out/archive/<date>/` for the [local GUI](gui.md#past-reports). It never
+fails a run.
+
 ---
 
 ## Regimes are per market

@@ -388,6 +388,7 @@ Three processes, no server, no database server, no web framework.
 │  plan.py enrich ───── rupee-exact deployment block             │
 │  tracker.py log ───── record calls for later grading           │
 │  send_telegram.py ─── render + chunked HTML delivery           │
+│  archive_reports.py ─ today's report files, for the GUI        │
 │  sync.sh push ─────── encrypted state → private git repo       │
 └────────────────────────────────────────────────────────────────┘
 ```
@@ -463,6 +464,8 @@ FX conversion, affordability. You supply research and judgement, not sums."*
 | `config_loader.py`             | The one config reader: `config.yaml` with the gitignored `config.local.yaml` (your capital, slab, broker) deep-merged over it.                                                                                                                                                                                                                 |
 | `prices.py`                    | `data/prices.db`, the one price store. The screener backfills a year once and then fetches only new days; every other script reads through `frames()` / `last_close()`, batched, and a name refreshed within `fresh_minutes` costs no request.                                                                                                 |
 | `state.py`, `sync.sh`          | Text dumps of the databases, AES-256 encryption of the holdings dump, push/pull against a private git repo.                                                                                                                                                                                                                                    |
+| `gui_server.py`, `gui_api.py`  | The local GUI server and its endpoints ([gui.md](gui.md)). It computes through the same modules as the pipeline and writes through the same code as Telegram. |
+| `archive_reports.py`           | Copies the day's report files into `out/archive/`; never fails a run. |
 | `doctor.sh`                    | Environment, packages, network, secrets, delivery, data, self-test, git and scheduler checks, each with its exact fix.                                                                                                                                                                                                                         |
 
 ## The gates, with their actual thresholds

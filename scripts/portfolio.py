@@ -464,6 +464,12 @@ CLI_COMMANDS = [
          summary="Write out/capital.json (the one planning-capital number)"),
     dict(cmd="python3 scripts/lifecycle.py show", changes="",
          summary="Ranked durability table"),
+    dict(cmd="bash scripts/gui.sh", changes="data",
+         summary="Start the local GUI server (docs/gui.md)"),
+    dict(cmd="python3 scripts/gui_server.py serve|token|routes",
+         changes="data", summary="GUI server, its token and its API routes"),
+    dict(cmd="python3 scripts/archive_reports.py", changes="data",
+         summary="Snapshot today's reports for the GUI (run scripts do it)"),
     dict(cmd="python3 scripts/send_telegram.py test|resend", changes="sends",
          summary="Delivery test / re-send the last report"),
 ]
@@ -887,6 +893,18 @@ def list_entries(arg: str = "") -> str:
     elif a:
         return ("Usage: <code>/list [N|trades|cash|ipo|voided]</code>")
     conn = _ledger()
+    entries = ledger_entries(conn, kinds, only_voided, n)
+    if not entries:
+        return ("Nothing voided." if only_voided
+                else "No entries yet. Try /help")
+    title = "Voided entries" if only_voided else "Recent entries"
+    return "\n".join([f"<b>{title}</b>"]
+                     + [entry_line(conn, e) for e in entries])
+
+
+def ledger_entries(conn, kinds: set, only_voided: bool, n: int) -> list:
+    """The newest `n` entries across the chosen ledgers, as entry dicts.
+    /list and the GUI ledger both read this, so their IDs always match."""
     flt = "IS NOT NULL" if only_voided else "IS NULL"
     items = []
     if "T" in kinds:
@@ -909,13 +927,8 @@ def list_entries(arg: str = "") -> str:
                 items.append(((r["applied_on"], "", r["id"]),
                               {"kind": "I", "id": r["id"], "row": r,
                                "voided_at": r.get("voided_at")}))
-    if not items:
-        return ("Nothing voided." if only_voided
-                else "No entries yet. Try /help")
     items.sort(key=lambda x: x[0], reverse=True)
-    title = "Voided entries" if only_voided else "Recent entries"
-    return "\n".join([f"<b>{title}</b>"]
-                     + [entry_line(conn, e) for _k, e in items[:n]])
+    return [e for _k, e in items[:n]]
 
 
 def _unmatched(rows: list) -> dict:
@@ -1506,6 +1519,55 @@ def positions(with_prices: bool = True) -> list[dict]:
         mv = p.get("market_value") or p["invested"]
         p["weight_pct"] = round(100 * mv / total_mv, 1) if total_mv else 0
     return sorted(out, key=lambda p: p["weight_pct"], reverse=True)
+
+
+def day_change(pos: list, series: dict, lots_fn=None) -> dict:
+    """Change since the previous session, per currency (never added across
+    currencies). `series` is {ticker: [(iso_date, close), ...]} oldest first.
+    A lot bought on the latest session is measured from its own price, not
+    from a close it never owned."""
+    lots_fn = lots_fn or lots_for
+    by_ccy, missing, as_of = {}, [], None
+    for p in pos:
+        s = series.get(p["ticker"]) or []
+        if len(s) < 2:
+            missing.append(p["ticker"])
+            continue
+        (_, prev), (last_day, last) = s[-2], s[-1]
+        change = base_total = 0.0
+        for lot in lots_fn(p["ticker"]):
+            base = lot["price"] if lot["date"] >= last_day else prev
+            change += (last - base) * lot["qty"]
+            base_total += base * lot["qty"]
+        b = by_ccy.setdefault(p["currency"], [0.0, 0.0])
+        b[0] += change
+        b[1] += base_total
+        as_of = max(as_of or last_day, last_day)
+    return {"as_of": as_of, "missing": missing,
+            "by_currency": {
+                c: {"change": round(v[0], 2),
+                    "change_pct": round(100 * v[0] / v[1], 2) if v[1] else None}
+                for c, v in by_ccy.items()}}
+
+
+def totals_by_currency(pos: list) -> dict:
+    """Invested, value and unrealised per currency. A dollar total and a
+    rupee total are different numbers and are never added here."""
+    out = {}
+    for p in pos:
+        t = out.setdefault(p["currency"], {"invested": 0.0, "value": 0.0,
+                                           "positions": 0, "unpriced": 0})
+        t["invested"] += p["invested"]
+        t["value"] += p.get("market_value") or p["invested"]
+        t["positions"] += 1
+        t["unpriced"] += 0 if p.get("market_value") is not None else 1
+    for t in out.values():
+        gain = t["value"] - t["invested"]
+        t.update(invested=round(t["invested"], 2), value=round(t["value"], 2),
+                 unrealized=round(gain, 2),
+                 unrealized_pct=round(100 * gain / t["invested"], 2)
+                 if t["invested"] else None)
+    return out
 
 
 # --------------------------------------------------------------- reports

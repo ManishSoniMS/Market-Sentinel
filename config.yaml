@@ -570,6 +570,14 @@ chart:
 universe_india: "data/universe_india.csv"
 universe_us: "data/universe_us.csv"
 
+gui:                               # Sentinel Desk, the local GUI (docs/gui.md)
+  host: "127.0.0.1"                # loopback only; anything else is refused at start
+  port: 8765
+  stale_hours: 26                  # as-of stamp turns amber
+  archive_days: 90                 # report snapshots kept in out/archive/
+  job_timeout_min: 45              # a job started from the GUI is killed after this
+  log_tail_lines: 2000             # most log lines one request returns
+
 # ------------------------------------------------------------------
 # Costs & taxes (verified Jul 2026, FY 2025-26 / AY 2026-27).
 # Budget-day changes = edit here, no code change.

@@ -544,6 +544,16 @@ def _load_lots(tickers: list) -> dict:
         return {}
 
 
+def _plan():
+    """scripts/plan.py. A function so the GUI can hand in its offline copy."""
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location(
+        "plan", os.path.join(ROOT, "scripts", "plan.py"))
+    mod = ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def diagnose(print_out: bool = True) -> dict:
     positions = load_portfolio()
     if not positions:
@@ -563,12 +573,7 @@ def diagnose(print_out: bool = True) -> dict:
                     default=dt.date.today().isoformat())
     fx, non_eq = {}, set()
     try:
-        import importlib.util as ilu
-        import yaml
-        spec = ilu.spec_from_file_location(
-            "plan", os.path.join(ROOT, "scripts", "plan.py"))
-        pm = ilu.module_from_spec(spec)
-        spec.loader.exec_module(pm)
+        pm = _plan()
         fx = {"USD": pm.rate_for("USD")}
         non_eq = {t.upper() for t in
                   load_config()["costs"].get("non_equity_etfs", [])}
