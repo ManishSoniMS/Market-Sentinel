@@ -1,10 +1,11 @@
 /* The perpetual animations. Each is a memoised leaf so it can never
    re-render its parent; the third one, the skeleton shimmer, is CSS. */
-import { motion, useReducedMotion } from "framer-motion";
+import { motion } from "framer-motion";
 import { memo } from "react";
+import { useReduced } from "../lib/motion";
 
 export const Pulse = memo(function Pulse({ className = "bg-accent" }: { className?: string }) {
-  const reduced = useReducedMotion();
+  const reduced = useReduced();
   if (reduced) return <span data-motion="static" className={`inline-block size-2 rounded-full ${className}`} />;
   return (
     <motion.span
@@ -17,7 +18,7 @@ export const Pulse = memo(function Pulse({ className = "bg-accent" }: { classNam
 });
 
 export const Breathing = memo(function Breathing({ alive }: { alive: boolean }) {
-  const reduced = useReducedMotion();
+  const reduced = useReduced();
   const label = alive ? "listener running" : "listener not running";
   if (!alive || reduced)
     return <span role="img" aria-label={label} data-motion="static" className={`inline-block size-2 rounded-full ${alive ? "bg-gain" : "bg-label-3"}`} />;

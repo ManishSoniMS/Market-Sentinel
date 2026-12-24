@@ -1,8 +1,8 @@
-import { motion, useReducedMotion } from "framer-motion";
+import { motion } from "framer-motion";
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useEscape } from "../lib/layers";
-import { motionFor } from "../lib/motion";
+import { motionFor, useReduced } from "../lib/motion";
 
 const FOCUSABLE = 'a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled),[tabindex]:not([tabindex="-1"])';
 
@@ -16,7 +16,7 @@ export function Sheet({ title, onClose, children, role = "dialog", width = 560 }
 }) {
   const id = useId();
   const panel = useRef<HTMLDivElement>(null);
-  const reduced = useReducedMotion();
+  const reduced = useReduced();
   useEscape(true, onClose);
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;

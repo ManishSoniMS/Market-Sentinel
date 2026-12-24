@@ -111,6 +111,9 @@ first and rolls back if the self-test suite fails.
 | `python3 scripts/gui_server.py token`     | Print the running server's token      | [gui.md](gui.md) |
 | `python3 scripts/gui_server.py routes`    | List the API routes                   | [gui.md](gui.md) |
 
+Jobs you can start from the Runs screen, and what each costs:
+[gui.md](gui.md#jobs-and-what-each-costs).
+
 ## Check health
 
 | Command                                                      | Does                                          | Guide                                      |

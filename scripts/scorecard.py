@@ -87,6 +87,21 @@ def closed_summary(calls: list) -> dict:
             "expectancy_r": round(sum(rs) / len(rs), 2) if rs else None}
 
 
+R_BUCKETS = (("below -1R", None, -1.0), ("-1R to 0R", -1.0, 0.0),
+             ("0R to 1R", 0.0, 1.0), ("1R to 2R", 1.0, 2.0),
+             ("2R or more", 2.0, None))
+
+
+def r_distribution(calls: list) -> list:
+    """Closed calls counted by R multiple, lower bound included."""
+    rs = [c["r_multiple"] for c in calls
+          if c.get("close_date") and c.get("status") in ("WON", "LOST")
+          and c.get("r_multiple") is not None]
+    return [{"label": label, "count": sum(
+        1 for r in rs if (lo is None or r >= lo) and (hi is None or r < hi))}
+        for label, lo, hi in R_BUCKETS]
+
+
 def split_by_setup(calls: list, min_sample: int = 20) -> dict:
     """Results per setup: calls, hit rate, average R. Rows with no setup are
     'general'. `sample_small` stays true below `min_sample` closed calls so

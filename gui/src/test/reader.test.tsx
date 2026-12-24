@@ -6,7 +6,7 @@ import { renderApp } from "./app";
 test("on a reader every write control is disabled and says why", async () => {
   renderApp("/ledger", { role: "reader" });
   expect((await screen.findAllByText(READER_REASON)).length).toBeGreaterThan(0);
-  const actions = screen.getByRole("toolbar", { name: "Ledger actions" });
+  const actions = await screen.findByRole("toolbar", { name: "Ledger actions" });
   const buttons = within(actions).getAllByRole("button");
   expect(buttons).toHaveLength(8);
   for (const button of buttons) {

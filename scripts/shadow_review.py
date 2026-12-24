@@ -6,6 +6,8 @@ enough. Pure functions over rows, so both are tested on fixtures.
 """
 from __future__ import annotations
 
+import json
+
 MIN_GROUP = 20            # closed calls needed in EACH group to recommend
 
 RISK_ON = {"BULLISH", "RECOVERY"}
@@ -58,10 +60,44 @@ def breadth_disagreements(funnel_rows: list, closes: dict,
     return {"days": len(out), "rows": out[-10:]}
 
 
+def per_check_summary(rows: list) -> list:
+    """For each chart check, closed calls it would have blocked against the
+    ones it would have passed. rows: [{pct_return, checks_json}]. Under
+    MIN_GROUP closed calls a group shows its count and no rates: a hit rate
+    over three calls reads like a finding and is noise."""
+    parsed = []
+    for r in rows:
+        try:
+            checks = json.loads(r.get("checks_json") or "{}")
+        except ValueError:
+            continue
+        parsed.append((r, checks))
+    names = sorted({k for _r, c in parsed for k in c})
+    out = []
+    for name in names:
+        out.append({
+            "check": name,
+            "would_block": gated(_stats(
+                [r for r, c in parsed if c.get(name) is True])),
+            "would_pass": gated(_stats(
+                [r for r, c in parsed if c.get(name) is False]))})
+    return out
+
+
+def gated(stats: dict) -> dict:
+    """A group's figures, or why they are withheld."""
+    if stats["n"] >= MIN_GROUP:
+        return {**stats, "note": None}
+    return {"n": stats["n"], "hit_rate_pct": None, "avg_return_pct": None,
+            "note": f"not enough data: {stats['n']} of {MIN_GROUP} "
+                    f"closed calls"}
+
+
 def closed_shadow_rows(conn) -> list:
     """Closed, tracked calls that have a chart_shadow row."""
-    return [dict(zip(("pct_return", "would_block"), r)) for r in conn.execute(
-        "SELECT c.pct_return, s.would_block FROM calls c JOIN "
+    keys = ("pct_return", "would_block", "checks_json")
+    return [dict(zip(keys, r)) for r in conn.execute(
+        "SELECT c.pct_return, s.would_block, s.checks_json FROM calls c JOIN "
         "chart_shadow s ON s.call_id=c.id WHERE c.close_date IS NOT NULL "
         "AND c.pct_return IS NOT NULL AND COALESCE(c.tracked,1)=1")]
 

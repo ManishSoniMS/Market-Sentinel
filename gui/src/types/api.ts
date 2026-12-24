@@ -125,6 +125,7 @@ export interface Status {
   listener: { alive: boolean };
   health_warnings: string[];
   stale_hours: number;
+  about?: { build_hash: string | null; pid: number; token_path: string; disclaimer: string };
 }
 export interface MarketStatus {
   date?: string; nse_open_today?: boolean; us_open_today?: boolean;

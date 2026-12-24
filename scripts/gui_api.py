@@ -24,6 +24,7 @@ from __future__ import annotations
 import datetime as dt
 import difflib
 import glob
+import html
 import importlib.util
 import json
 import math
@@ -61,6 +62,7 @@ JOBS_KEEP = 50
 RATE_PER_MIN = 10
 RANGES = {"3m": 63, "6m": 126, "1y": 252, "2y": 504}
 COMMAND_MAX_LEN = 400
+NEAR_LONG_TERM_DAYS = 60
 
 
 class ApiError(Exception):
@@ -439,7 +441,17 @@ def status(root: str) -> dict:
         "listener": listener(root),
         "usage_runs": runs[-5:] if runs is not None else None,
         "stale_hours": src.stale_h,
+        "about": about(root),
     })
+
+
+def about(root: str) -> dict:
+    """Never the token, only where it is kept."""
+    return {"build_hash": _first_line(os.path.join(root, "gui", "dist",
+                                                   "BUILD_HASH")),
+            "pid": os.getpid(),
+            "token_path": os.path.join(root, "out", "gui_token"),
+            "disclaimer": "Research automation, not SEBI-registered advice."}
 
 
 def _report_counts(rep: dict | None) -> dict | None:
@@ -920,9 +932,41 @@ def call(root: str, call_id) -> dict:
         "chart_shadow": shadow[0] if shadow else None})
 
 
+def scorecard_groups(root: str, rows: list) -> list:
+    """One entry per ruleset epoch and market; neither is ever pooled."""
+    sc = module(root, "scorecard")
+    keyed: dict = {}
+    for c in rows:
+        keyed.setdefault((c.get("ruleset_version") or PRE_EPOCH,
+                          _market_of(c)), []).append(c)
+    current = str(config_loader.load(root).get("ruleset_version") or "")
+    return [{"epoch": e, "market": m, "current": e == current,
+             **sc.closed_summary(cs),
+             "r_distribution": sc.r_distribution(cs)}
+            for (e, m), cs in sorted(
+                keyed.items(),
+                key=lambda kv: (kv[0][0] != current, kv[0]))]
+
+
 def scorecard(root: str) -> dict:
     src = Sources(root)
-    return src.envelope(src.json("out/scorecard.json", RUN_WK))
+    doc = src.json("out/scorecard.json", RUN_WK)
+    groups = None
+    if src.use("data/calls.db", RUN_IN):
+        groups = scorecard_groups(root, _query(
+            src.path("data/calls.db"),
+            "SELECT * FROM calls WHERE COALESCE(tier,'published')='published' "
+            "AND COALESCE(tracked,1)=1"))
+    if doc is None and groups is None:
+        return src.envelope(None)
+    invariants = None
+    if doc is not None:
+        broken = doc.get("integrity_warnings") or []
+        invariants = [{"name": "Cumulative closed counts never shrink",
+                       "ok": not broken, "detail": "; ".join(broken) or None}]
+    return src.envelope({"groups": groups or [], "invariants": invariants,
+                         "week_ending": (doc or {}).get("week_ending"),
+                         "weekly": doc})
 
 
 def attribution(root: str) -> dict:
@@ -943,6 +987,7 @@ def shadow(root: str) -> dict:
     if not src.use("data/calls.db", RUN_IN):
         return src.envelope(None)
     funnel = src.jsonl("data/funnel.jsonl", RUN_IN) or []
+    sr_checks: list = []
     closes = dict(_series(root, ["^NSEI"]).get("^NSEI") or [])
     if closes:
         src.use("data/prices.db")
@@ -951,11 +996,19 @@ def shadow(root: str) -> dict:
         sr = module(root, "shadow_review")
         try:
             data = sr.review(conn, funnel, closes)
+            sr_checks = sr.per_check_summary(sr.closed_shadow_rows(conn))
         except sqlite3.OperationalError:
             data = {"chart_shadow": sr.chart_shadow_summary([]),
                     "breadth_shadow": sr.breadth_disagreements(funnel, closes)}
     finally:
         conn.close()
+    chart = data["chart_shadow"]
+    data["chart_shadow"] = {
+        "would_block": sr.gated(chart["would_block"]),
+        "would_pass": sr.gated(chart["would_pass"]),
+        "recommendation": chart["recommendation"]}
+    data["checks"] = sr_checks
+    data["min_group"] = sr.MIN_GROUP
     return src.envelope(data)
 
 
@@ -1083,7 +1136,39 @@ def tax(root: str, fy: str | None = None) -> dict:
     src = Sources(root)
     if not src.use("data/portfolio.db", LEDGER):
         return src.envelope(None)
-    return src.envelope(module(root, "plan").taxbook_data(fy))
+    plan_ = module(root, "plan")
+    data = plan_.taxbook_data(fy)
+    data["sales_rows"] = plan_.realised_sales(data["fy"])
+    this = plan_.fy_of(dt.date.today().isoformat())
+    seen = {this, data["fy"]}
+    for r in _query(src.path("data/portfolio.db"),
+                    "SELECT DISTINCT txn_date d FROM txns "
+                    "WHERE side='SELL' AND voided_at IS NULL"):
+        seen.add(plan_.fy_of(r["d"]))
+    data["years"] = sorted(seen, reverse=True)
+    near = [p for p in module(root, "portfolio").positions(with_prices=False)
+            if 0 < (p.get("days_to_ltcg") or 0) <= NEAR_LONG_TERM_DAYS]
+    data["near_long_term"] = [
+        {"ticker": p["ticker"], "qty": p["qty"],
+         "days_to_long_term": p["days_to_ltcg"], "first_buy": p["first_buy"]}
+        for p in sorted(near, key=lambda p: p["days_to_ltcg"])]
+    data["near_days"] = NEAR_LONG_TERM_DAYS
+    tax_cfg = config_loader.load(root).get("costs", {}).get("tax", {})
+    data["rates"] = {k: v for k, v in tax_cfg.items()
+                     if isinstance(v, (int, float))}
+    return src.envelope(data)
+
+
+def intl_routes(root: str, amount) -> dict:
+    """intl.py routes AMOUNT, as data."""
+    value_ = _number(amount, "amount")
+    if value_ > 1e9:
+        raise ApiError(400, "amount is too large")
+    src = Sources(root)
+    src.use(config_loader.TRACKED)
+    mod = module(root, "intl")
+    return src.envelope({"amount_inr": value_,
+                         "routes": mod.ranked_routes(value_)})
 
 
 def risk(root: str) -> dict:
@@ -1110,6 +1195,77 @@ def compliance(root: str) -> dict:
 
 
 # ======================================================================= ipo
+def _plain(fragment: str) -> str:
+    """Telegram HTML back to plain text."""
+    return html.unescape(re.sub(r"<[^>]+>", "", fragment))
+
+
+def ipo_view(root: str, i: dict) -> dict:
+    """One IPO as the two Telegram cards show it, in their order."""
+    st = module(root, "send_telegram")
+    dc = i.get("doc_check") or {}
+    read = st._doc_read(dc)
+    facts = dc.get("facts") or {}
+
+    def fact(label, f, money):
+        return {"label": label, "value": st._fv(f, money),
+                "verified": f.get("status") == "verified",
+                "page": f.get("page"), "quote": f.get("quote"),
+                "reason": f.get("reason") or None}
+
+    margins = next((c.get("margins") or [] for c in dc.get("checks") or []
+                    if str(c.get("name", "")).startswith("PAT margin")), [])
+    pat = []
+    for per in dc.get("periods") or []:
+        f = facts.get(f"pat.{per}")
+        if f and f.get("status") == "verified":
+            pat.append({"period": per, "value": st._fv(f, True),
+                        "margin_pct": dict(margins).get(per)})
+    pe = dc.get("pe_at_upper_band")
+    pe_verified = pe is not None and (facts.get("eps_basic") or {}).get(
+        "status") == "verified"
+    if not pe_verified:
+        pe = i.get("pe_at_upper_band")
+    analyst = dc.get("verdict_original")
+    verdict = i.get("verdict")
+    return {
+        "name": i.get("name"), "exchange": i.get("exchange"),
+        "open_date": i.get("open_date"), "close_date": i.get("close_date"),
+        "listing_date": i.get("listing_date"),
+        "band_low": i.get("price_band_low"),
+        "band_high": i.get("price_band_high"),
+        "lot_size": i.get("lot_size"), "lot_cost_inr": i.get("lot_cost_inr"),
+        "affordable": i.get("affordable"),
+        "budget_fit": i.get("affordability") or i.get("verdict_final"),
+        "budget_reason": i.get("affordability_reason"),
+        "verdict": verdict,
+        "analyst_verdict": analyst if analyst and analyst != verdict else None,
+        "gate_reason": dc.get("gate_reason"),
+        "doc": {"read": read, "status": dc.get("doc_status"),
+                "reason": None if read else _plain(
+                    st.doc_reason(dc, i.get("name") or "NAME")),
+                "type": dc.get("doc_type"), "date": dc.get("doc_date"),
+                "url": dc.get("doc_url"),
+                "matched_name": dc.get("matched_name"),
+                "facts_verified": dc.get("facts_verified"),
+                "facts_total": dc.get("facts_total"),
+                "differs": dc.get("differs")},
+        "fact_groups": [{"title": g, "facts": [fact(*r) for r in rows]}
+                        for g, rows in st.fact_sheet(dc)],
+        "peers": dc.get("peers") or [], "checks": dc.get("checks") or [],
+        "risks": dc.get("risks") or [],
+        "web_vs_doc": [d for d in dc.get("web_vs_doc") or []
+                       if d.get("status") != "match"],
+        "pre_ipo": dc.get("pre_ipo") or [],
+        "pe_at_upper_band": pe, "pe_from_document": bool(pe_verified),
+        "pat": pat,
+        "gmp": None if i.get("gmp") is None else {
+            "value": i["gmp"], "source": i.get("gmp_source") or "not stated"},
+        "thesis": i.get("thesis"), "red_flags": i.get("red_flags"),
+        "what_would_change_it": i.get("what_would_change_it"),
+        "data_problems": i.get("data_problems") or []}
+
+
 def ipo(root: str) -> dict:
     src = Sources(root)
     cal = src.json("out/ipo.json", "python3 scripts/ipo.py calendar")
@@ -1125,6 +1281,7 @@ def ipo(root: str) -> dict:
             latest[r["name"]] = r
     apps = mod.open_applications()
     data = {"calendar": cal, "analysis": analysis,
+            "ipos": [ipo_view(root, i) for i in (cal or {}).get("ipos") or []],
             "gates": list(latest.values()), "documents": docs,
             "open_applications": apps,
             "budget": {
@@ -1143,6 +1300,90 @@ def ipo_why(root: str, name: str) -> dict:
 
 
 # ============================================= value, markets, pipeline
+def value_rows(root: str, screen: dict | None, tranches: list,
+               reports: list, dossiers: dict, today: str) -> list:
+    """The value book: every name published or passing today's screen."""
+    vm = module(root, "value")
+    costs = module(root, "costs")
+    cap = float(vm.VCFG.get("max_plausible_upside_pct", 60))
+    screened = {c["ticker"]: c for c in (screen or {}).get("candidates") or []}
+    ideas: dict = {}
+    for rep in reports:
+        for i in (rep or {}).get("ideas") or []:
+            if i.get("setup") == "value" or i.get("section") == "value":
+                ideas[i.get("ticker")] = i
+    held: dict = {}
+    for r in tranches:
+        if (r.get("setup") or "value") == "value":
+            held.setdefault(r["ticker"], []).append(r)
+    firsts = [dict(min(rs, key=lambda r: (r.get("pub_date") or "",
+                                          r.get("tranche_no") or 0)))
+              for rs in held.values()]
+    ltcg = float(config_loader.load(root)["costs"]["tax"]["ltcg_equity_pct"])
+    alerts = {a["ticker"]: a["line"] for a in vm.method_alerts(
+        firsts, dossiers, ltcg, today)} if dossiers else {}
+    out = []
+    for tk in list(held) + [t for t in screened if t not in held]:
+        cand, idea = screened.get(tk), ideas.get(tk)
+        rows = held.get(tk) or []
+        fv = (cand or {}).get("fair_value")
+        block = (idea or {}).get("value") or {}
+        mid = block.get("fair_mid") or (fv or {}).get("mid")
+        low = block.get("fair_low") or (fv or {}).get("low")
+        high = block.get("fair_high") or (fv or {}).get("high")
+        method, as_of = None, None
+        if block.get("fair_mid"):
+            method = ("adjusted by the analyst"
+                      if block.get("adjusted") else "latest EPS x median P/E")
+            as_of = idea.get("date") or (screen or {}).get("as_of")
+        elif fv:
+            method = (f"{fv.get('eps_basis') or 'latest'} EPS x own and "
+                      f"sector median P/E")
+            as_of = (screen or {}).get("as_of")
+        elif rows:
+            latest = max(rows, key=lambda r: r.get("pub_date") or "")
+            mid, as_of = latest.get("fair_mid"), latest.get("pub_date")
+            method = "midpoint stored at publication"
+        price, price_as_of = (cand or {}).get("price"), (screen or {}).get(
+            "as_of")
+        if price is None and rows:
+            latest = max(rows, key=lambda r: r.get("updated") or "")
+            price, price_as_of = latest.get("last_price"), latest.get(
+                "updated")
+        flags = []
+        up = (fv or {}).get("after_tax_upside_pct")
+        if up is not None and up > cap:
+            flags.append(f"fair value likely distorted (+{up:g}% after tax, "
+                         f"above the {cap:g}% plausible cap)")
+        if tk in alerts:
+            flags.append(alerts[tk])
+        if (idea or {}).get("value_cap_flag"):
+            flags.append(idea["value_cap_flag"])
+        verdict = None
+        if fv is not None:
+            # without the analyst's thesis-break the last rule cannot be
+            # judged, so it is not reported as a failure of the numbers
+            why = costs.value_verdict(
+                idea or {"thesis_break": "not judged by the analyst yet"},
+                dossiers.get(tk), fv, vm.VCFG)
+            verdict = why or ("passes every value gate" if idea
+                              else "passes the numbers; not judged by the "
+                                   "analyst today")
+        out.append({
+            "ticker": tk,
+            "name": (cand or idea or (rows[0] if rows else {})).get("name"),
+            "published": bool(rows), "price": price,
+            "price_as_of": price_as_of,
+            "fair_low": low, "fair_mid": mid, "fair_high": high,
+            "method": method, "fair_as_of": as_of,
+            "margin_of_safety_pct": vm.margin_of_safety_pct(price, mid),
+            "after_tax_upside_pct": up,
+            "tranches": vm.tranche_state(rows, (cand or {}).get("plan")),
+            "verdict": verdict, "flags": flags,
+            "notes": (cand or {}).get("flags") or []})
+    return out
+
+
 def value(root: str) -> dict:
     src = Sources(root)
     doc = src.json("out/value.json", "python3 scripts/value.py")
@@ -1151,9 +1392,33 @@ def value(root: str) -> dict:
         tranches = _query(src.path("data/calls.db"),
                           "SELECT * FROM value_tranches ORDER BY pub_date "
                           "DESC, ticker, tranche_no")
-    data = None if doc is None and tranches is None else {
-        "screen": doc, "tranches": tranches}
-    return src.envelope(data)
+    if doc is None and tranches is None:
+        return src.envelope(None)
+    reports = [src.json(f"out/{f}", cmd) for f, cmd in
+               (("report.json", RUN_IN), ("report_us.json", RUN_US))]
+    dossiers = module(root, "value").load_dossiers()
+    return src.envelope({
+        "screen": doc, "tranches": tranches,
+        "rows": value_rows(root, doc, tranches or [], reports, dossiers,
+                           dt.date.today().isoformat()),
+        "rebalance": (doc or {}).get("rebalance") or []})
+
+
+def market_movers(root: str) -> dict | None:
+    """/most, as data."""
+    term = module(root, "terminal")
+    cache = module(root, "pricecache").load(term._cache_path())
+    if not cache.get("tickers"):
+        return None
+    out = {"as_of": cache.get("as_of"), "markets": {}}
+    for market, rows in term.movers(cache).items():
+        if not rows:
+            continue
+        out["markets"][market] = {"names": len(rows), **{
+            kind: [{"ticker": r[0], "chg_1d_pct": round(r[1], 2),
+                    "volume_x": round(r[2], 1), "close": r[3]} for r in top]
+            for kind, top in term.top_movers(rows).items()}}
+    return out
 
 
 def markets(root: str) -> dict:
@@ -1166,10 +1431,62 @@ def markets(root: str) -> dict:
                         "python3 scripts/official.py run")
     if ctx is None and news is None and earnings is None and official is None:
         return src.envelope(None)
+    week = src.json("out/week_ahead.json", RUN_WK)
+    fx = src.json("out/fx_rate.json", RUN_IN)
+    movers = None
+    if src.use("out/price_cache.json", RUN_IN):
+        movers = market_movers(root)
     return src.envelope({"context": ctx, "news": news, "earnings": earnings,
-                         "official": official,
+                         "official": official, "week": week,
+                         "usd_inr": (fx or {}).get("usd_inr"),
+                         "movers": movers,
                          "nse": (ctx or {}).get("nse"),
                          "events_ahead": _events_ahead(news, 20)})
+
+
+FUNNEL_STAGES = (
+    ("universe", "Universe"), ("screened", "Shortlist"),
+    ("pre_gate", "Removed by pre-gate"), ("considered", "Considered"),
+    ("proposed", "Proposed"), ("published", "Published"),
+    ("near_misses", "Near misses"))
+
+
+def _universe_size(root: str) -> int | None:
+    path = os.path.join(root, "data", "universe_india.csv")
+    try:
+        with open(path, errors="replace") as f:
+            return max(0, sum(1 for line in f if line.strip()) - 1)
+    except OSError:
+        return None
+
+
+def funnel_view(row: dict | None, gate: dict | None,
+                universe: int | None) -> dict | None:
+    """One India run's funnel. The counts are funnel.jsonl's, the same ones
+    the Telegram report prints."""
+    if row is None:
+        return None
+    dropped: list = []
+    for m in ((gate or {}).get("markets") or {}).values():
+        if m.get("date") in (None, row.get("date")):
+            dropped += m.get("dropped") or []
+    reasons: dict = {}
+    for d in dropped:
+        # the reason is per name; group on the words, not on the figures
+        words = re.sub(r"[\d.]+%?", "#", str(d.get("why") or "no reason"))
+        g = reasons.setdefault(words, {"reason": d.get("why"), "tickers": []})
+        g["tickers"].append({"ticker": d.get("ticker"), "why": d.get("why")})
+    counts = {**row, "universe": universe,
+              "pre_gate": (row.get("dropped_by_gate") or {}).get("pre_gate",
+                                                                 0)}
+    return {"date": row.get("date"), "regime": row.get("regime"),
+            "cause": row.get("cause"),
+            "stages": [{"key": k, "label": label, "count": counts.get(k, 0)}
+                       for k, label in FUNNEL_STAGES
+                       if not (k == "universe" and universe is None)],
+            "pre_gate_groups": list(reasons.values()),
+            "rejected_by_stage": row.get("rejected_by_stage") or {},
+            "dropped_by_gate": row.get("dropped_by_gate") or {}}
 
 
 def pipeline(root: str, date: str | None = None) -> dict:
@@ -1182,9 +1499,21 @@ def pipeline(root: str, date: str | None = None) -> dict:
     if os.path.exists(src.path("out/lite_run.json")):
         lite = src.json("out/lite_run.json", RUN_IN)
     funnel = src.jsonl("data/funnel.jsonl", RUN_IN)
+    view = history = None
+    if funnel:
+        rows = [r for r in funnel if not date or r.get("date") == date]
+        view = funnel_view(rows[-1] if rows else None, gate,
+                           _universe_size(root))
     if funnel is not None:
         since = (dt.date.today() - dt.timedelta(days=60)).isoformat()
         funnel = [r for r in funnel if str(r.get("date", "")) >= since]
+    if funnel:
+        history = [{"key": k, "label": label, "values": [
+            (r.get("dropped_by_gate") or {}).get("pre_gate", 0)
+            if k == "pre_gate" else r.get(k, 0) for r in funnel],
+            "latest": ((funnel[-1].get("dropped_by_gate") or {}).get(
+                "pre_gate", 0) if k == "pre_gate" else funnel[-1].get(k, 0))}
+            for k, label in FUNNEL_STAGES if k != "universe"]
     lessons = None
     if src.use("data/lessons.md", RUN_WK):
         mod = module(root, "lessons")
@@ -1197,10 +1526,14 @@ def pipeline(root: str, date: str | None = None) -> dict:
             "as_of": brief.get("as_of"), "market": brief.get("market"),
             "counts": {k: len(v) for k, v in brief.items()
                        if isinstance(v, (list, dict))},
-            "chart_lines": brief.get("charts"), "nse_line": brief.get("nse")}
+            "chart_lines": brief.get("charts"), "nse_line": brief.get("nse"),
+            "world": brief.get("world")}
     return src.envelope({"shortlist": shortlist, "pre_gate": gate,
                          "brief": summary, "lite_run": lite,
-                         "funnel": funnel, "lessons": lessons}, date=date)
+                         "funnel": funnel, "funnel_view": view,
+                         "history": history, "lessons": lessons},
+                        date=date, archive_dates=_archive_dates(
+                            root, "pre_gate.json"))
 
 
 def usage(root: str, n=60) -> dict:
@@ -1208,6 +1541,126 @@ def usage(root: str, n=60) -> dict:
     runs = src.jsonl("out/usage.jsonl", RUN_IN)
     return src.envelope(None if runs is None else
                         {"runs": runs[-_int(n, 60, 1, 400):]})
+
+
+# =================================================================== health
+FRESH_FILES = (
+    ("out/report.json", RUN_IN), ("out/report_us.json", RUN_US),
+    ("out/market_context.json", RUN_IN), ("out/news.json", RUN_IN),
+    ("out/earnings.json", "python3 scripts/earnings.py scan"),
+    ("out/official.json", "python3 scripts/official.py run"),
+    ("out/portfolio.json", P_EXPORT), ("out/value.json",
+                                       "python3 scripts/value.py"),
+    ("out/ipo.json", "python3 scripts/ipo.py calendar"),
+    ("out/intl.json", "python3 scripts/intl.py analyse"),
+    ("out/risk.json", "python3 scripts/risk.py analyse"),
+    ("out/scorecard.json", RUN_WK), ("out/week_ahead.json", RUN_WK))
+
+
+def _first_line(path: str) -> str | None:
+    try:
+        with open(path, errors="replace") as f:
+            return f.readline().strip() or None
+    except OSError:
+        return None
+
+
+def _cron_from_doctor(root: str) -> tuple:
+    """What the last Doctor job said about cron; this endpoint never runs
+    crontab itself."""
+    for rec in _job_records(root):
+        if rec.get("job") != "doctor" or rec.get("status") == "running":
+            continue
+        try:
+            with open(os.path.join(_jobs_dir(root), rec["log"]),
+                      errors="replace") as f:
+                lines = [ln.strip() for ln in f if "cron" in ln.lower()]
+        except (OSError, KeyError):
+            break
+        if lines:
+            return " ".join(lines[:3]), rec.get("ended")
+        break
+    return None, None
+
+
+def health(root: str) -> dict:
+    src = Sources(root)
+    items: list = []
+
+    def add(key, label, status_, value_, fix=None):
+        items.append({"key": key, "label": label, "status": status_,
+                      "value": value_, "fix": fix})
+
+    r = role(root)
+    add("role", "Device role", "ok", r,
+        None if r == "writer" else
+        "echo writer > data/device_role (on the one writer device)")
+    add("version", "Version", "ok",
+        " ".join(x for x in (version(root), _commit(root)) if x) or "unknown")
+    su = src.json("out/self_update.json",
+                  "bash scripts/self_update.sh --dry-run")
+    if su is None:
+        add("self_update", "Self-update", "missing", "no result yet",
+            "bash scripts/self_update.sh --dry-run")
+    else:
+        alert = su.get("alert")
+        add("self_update", "Self-update", "failed" if alert else "ok",
+            " — ".join(x for x in (su.get("line") or su.get("action"),
+                                   alert) if x),
+            "bash scripts/doctor.sh" if alert else None)
+    good = _first_line(os.path.join(root, "data", ".last_good_commit"))
+    add("last_good", "Last verified code", "ok" if good else "missing",
+        good[:7] if good else "none yet")
+    bad = _first_line(os.path.join(root, "data", ".bad_commit"))
+    add("bad_commit", "Rejected remote code", "failed" if bad else "ok",
+        bad[:7] if bad else "none",
+        "fix the failing tests upstream, then push" if bad else None)
+    st = module(root, "state")
+    dumps = [(f, _mtime(os.path.join(root, "state", f)))
+             for _db, f, *_ in st.ARTIFACTS]
+    dumps = [(f, m) for f, m in dumps if m]
+    backup = [_plain(x) for x in
+              module(root, "send_telegram").backup_health_lines(root)]
+    add("backup", "Backup state",
+        "missing" if not dumps else "stale" if backup else "ok",
+        "; ".join(backup) if backup else "; ".join(
+            f"{f} {int((time.time() - m) / 3600)}h old" for f, m in dumps)
+        or "no state dump yet", "python3 scripts/state.py dump"
+        if backup or not dumps else None)
+    has = bool(st.PASSPHRASE)
+    add("passphrase", "STATE_PASSPHRASE set", "ok" if has else "missing",
+        "yes" if has else "no",
+        None if has else "add STATE_PASSPHRASE to .env")
+    li = listener(root)
+    add("listener", "Telegram listener", "ok" if li["alive"] else "stale",
+        f"running since {li['since']}" if li["alive"] else "not running",
+        None if li["alive"] else "python3 scripts/portfolio.py listen")
+    cron, when = _cron_from_doctor(root)
+    add("cron", "Cron", "missing" if cron is None else "ok",
+        f"{cron} (Doctor, {when})" if cron else "not checked: run Doctor",
+        None if cron else "bash scripts/doctor.sh")
+    warnings = _warnings(src)
+    add("warnings", "Self-test warnings", "stale" if warnings else "ok",
+        "; ".join(warnings) or "none",
+        "python3 tests/run_tests.py" if warnings else None)
+    today_ = dt.date.today().isoformat()
+    stops = [{"host": os.path.basename(p)[len("STOPPED_"):],
+              "why": _first_line(p)} for p in sorted(glob.glob(
+                  os.path.join(root, "out", "fetch_cache", today_,
+                               "STOPPED_*")))]
+    add("stops", "Fetch-policy stops today", "capped" if stops else "ok",
+        "; ".join(f"{s['host']}: {s['why'] or 'stopped'}" for s in stops)
+        or "none", "clears by itself tomorrow" if stops else None)
+    files = []
+    for rel, cmd in FRESH_FILES:
+        present = src.use(rel)
+        row = src.rows.get(rel) or {}
+        files.append({"path": rel, "mtime": row.get("mtime"),
+                      "age_h": row.get("age_h"),
+                      "status": "missing" if not present else
+                      "stale" if row.get("stale") else "ok", "fix": cmd})
+    src.missing.clear()         # listed per file above
+    return src.envelope({"items": items, "files": files})
 
 
 # ============================================================== logs, files
@@ -1338,7 +1791,38 @@ def config(root: str) -> dict:
             "source": "local" if k in mine else "default",
             "editable": k in editable and not secret,
             "type": _type(sample if sample is not None else value_)})
-    return src.envelope({"keys": keys})
+    sections = config_sections(root)
+    for k in keys:
+        parts = k["key"].split(".")
+        k["anchor"] = next(
+            (s["anchor"] for n in range(len(parts), 0, -1) for s in sections
+             if ".".join(parts[:n]) in s["keys"]), None)
+    return src.envelope({"keys": keys, "sections": [
+        {k: v for k, v in s.items() if k != "keys"} for s in sections]})
+
+
+def config_sections(root: str) -> list:
+    """The `### ` sections under "## config.yaml" in docs/reference.md, with
+    the keys each documents, read the way docs_check reads them."""
+    path = os.path.join(root, "docs", "reference.md")
+    if not os.path.exists(path):
+        return []
+    with open(path, errors="replace") as f:
+        text = f.read()
+    body = re.search(r"^## config\.yaml$(.*?)(?=^## )", text, re.M | re.S)
+    if not body:
+        return []
+    dc = module(root, "docs_check")
+    out = []
+    for part in re.split(r"^### ", body.group(1), flags=re.M)[1:]:
+        title, _, rest = part.partition("\n")
+        keys = set()
+        for key, _line in dc.config_key_paths(rest):
+            keys.add(key)
+        out.append({"title": title.strip(),
+                    "anchor": dc.github_anchor(title.strip()),
+                    "text": rest.strip(), "keys": keys})
+    return out
 
 
 def _parse_value(raw, sample):
@@ -1383,7 +1867,7 @@ def _parse_value(raw, sample):
     raise ApiError(400, "this key cannot be edited here")
 
 
-def config_set(root: str, key: str, value_) -> dict:
+def config_set(root: str, key: str, value_, preview=False) -> dict:
     import yaml
     base, local, example = _config_parts(root)
     if (not isinstance(key, str) or key not in
@@ -1408,14 +1892,18 @@ def config_set(root: str, key: str, value_) -> dict:
         cur = nxt
     cur[leaf] = parsed
     new = yaml.safe_dump(local, sort_keys=False, allow_unicode=True)
-    with _LOCK:
-        if old:
-            _write_atomic(path + ".bak", old)
-        _write_atomic(path, new)
+    if not isinstance(preview, bool):
+        raise ApiError(400, "preview must be true or false")
+    if not preview:
+        with _LOCK:
+            if old:
+                _write_atomic(path + ".bak", old)
+            _write_atomic(path, new)
     diff = "".join(difflib.unified_diff(
         old.splitlines(True), new.splitlines(True),
         "config.local.yaml (before)", "config.local.yaml (after)"))
     return {"ok": True, "key": key, "value": parsed, "diff": diff,
+            "saved": not preview,
             "note": "config.local.yaml was rewritten: comments in it are "
                     "lost. The previous file is config.local.yaml.bak."}
 
@@ -1435,7 +1923,15 @@ def help_(root: str) -> dict:
     return src.envelope({
         "groups": pf.GROUPS, "commands": pf.COMMANDS,
         "cli_commands": pf.CLI_COMMANDS,
-        "terminal_codes": sorted(term.COMMANDS)})
+        "terminal_codes": sorted(term.COMMANDS), "ask": ask_state(term)})
+
+
+def ask_state(term) -> dict:
+    c = term.cfg()
+    limit, used = int(c.get("ask_daily_limit", 5)), term.ask_used_today()
+    return {"enabled": bool(c.get("ask_enabled")), "limit": limit,
+            "used": used, "left": max(0, limit - used),
+            "model": c.get("ask_model")}
 
 
 # =================================================================== writes
@@ -1503,7 +1999,12 @@ def command(root: str, text) -> dict:
             name_ = os.path.basename(photo)
         except ApiError:
             name_ = None
-    return {"ok": True, "html": reply, "photo": name_}
+    out = {"ok": True, "html": reply, "photo": name_}
+    args = text.split()[1:]
+    if name_ and name == "gp" and args:
+        # the file name turns . & - into _, so the screen cannot read it back
+        out["ticker"] = terminal.resolve(args[0])[0]
+    return out
 
 
 def _number(value_, what: str, required: bool = True) -> float | None:
@@ -1644,11 +2145,31 @@ def _job_records(root: str) -> list:
     return sorted((r for r in out if r), key=lambda r: r["id"], reverse=True)
 
 
+RUN_KINDS = {"run_india": "india", "run_us": "us", "run_weekly": "weekly"}
+
+
+def run_estimate(runs: list, job_name: str) -> int | None:
+    """Median wall time of the last 10 good runs of this kind, in minutes.
+    Early and failed runs are short and understated what a run takes now."""
+    kind = RUN_KINDS.get(job_name)
+    walls = sorted([r["wall_s"] for r in runs
+                    if kind and r.get("kind") == kind and r.get("wall_s")
+                    and r.get("ok") is not False][-10:])
+    if not walls:
+        return None
+    mid = len(walls) // 2
+    median = (walls[mid] if len(walls) % 2
+              else (walls[mid - 1] + walls[mid]) / 2)
+    return max(1, round(median / 60))
+
+
 def jobs(root: str) -> dict:
     src = Sources(root)
     writer = role(root) == "writer"
+    runs = src.jsonl("out/usage.jsonl", RUN_IN) or []
     return src.envelope({
         "available": [{"job": k, "confirm": v.get("confirm"),
+                       "estimate_min": run_estimate(runs, k),
                        "needs_name": bool(v.get("name")),
                        "allowed": writer or bool(v.get("reader"))}
                       for k, v in JOBS.items()],
@@ -1726,7 +2247,10 @@ def start_job(root: str, name, confirm=None, arg=None, popen=None) -> dict:
         with open(log_path, "wb") as out:
             proc = (popen or subprocess.Popen)(
                 argv, cwd=root, stdout=out, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, start_new_session=True)
+                stdin=subprocess.DEVNULL, start_new_session=True,
+                # a file is block-buffered: without this the live log sits
+                # silent for minutes and then arrives all at once
+                env={**os.environ, "PYTHONUNBUFFERED": "1"})
         rec = {"id": job_id, "job": name, "argv": argv, "pid": proc.pid,
                "status": "running", "exit_code": None, "started": _now(),
                "ended": None, "log": f"job_{job_id}.log"}

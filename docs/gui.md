@@ -8,6 +8,7 @@ server, its API and the screens. The design rules are in
 
 - [Start and stop](#start-and-stop)
 - [Screens](#screens)
+- [Settings](#settings)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Rebuilding the screens](#rebuilding-the-screens)
 - [The token and what protects it](#the-token-and-what-protects-it)
@@ -43,8 +44,19 @@ itself needs a restart.
 | Calls | Published calls, filtered by market, status and ruleset version, with a summary per market |
 | Portfolio | Totals, holdings with their FIFO lots, allocation, and market versus stock picking |
 | Ledger | Every trade, cash and IPO row with the ids `/list` shows; Buy, Sell, Deposit, Withdraw, FX, Alias, Price, Undo, Void and Restore |
-
-The other sidebar entries say "Arrives in the next update".
+| Value book | Value names with fair value, method and date, price, margin of safety, tranches bought and planned, the next tranche, flags and verdict, and gold or silver rebalance lines |
+| IPOs | Live issues with band, lot cost, budget fit, verdict and offer document; each issue's facts marked verified or unverified with page and quote; applications, releases, allotments and supplying a document; past verdicts |
+| Tax | Realised short term, long term and crypto figures, estimated tax, each sale with the FIFO lots it consumed, lots within 60 days of long term, and the rates used |
+| International | Route costs for an amount you enter, India-listed ETF premiums to NAV, LRS headroom and Schedule FA |
+| Calls | Published calls, filtered by market, status and ruleset version, with a summary per market |
+| Scorecard | Each ruleset and market on its own: hit rate, return, expectancy and the spread of R results; the counter checks; the weekly report; attribution |
+| Shadow checks | What each shadow check would have blocked or passed. A group under 20 closed calls shows "not enough data" and no rates |
+| Markets | World (regimes, indices, commodities, crypto), Movers, Calendar, News, and Official (each source's status, NSE context, close mismatches, corporate actions) |
+| Terminal | Terminal codes with history (Up and Down), Tab completion and quick picks for the selected ticker; `/gp` shows its image and a link to the live chart; `/ask` shows the calls left today before you send |
+| Pipeline | The funnel for a date, what the pre-gate removed and why, 60 days of funnel history, active lessons and the analyst brief |
+| Runs & logs | Start jobs, watch their logs live, and read past runs with their wall time, Claude turns, tokens and stage times |
+| Health | Device role, version, self-update, backup, listener, cron and data freshness, each with the command that fixes it |
+| Settings | Appearance, your values, every config key, and version details |
 
 Each form shows the Telegram command it will run. Buy and Sell show Python's
 preview of fees and tax before **Register** turns on. Voiding shows what will be
@@ -53,6 +65,18 @@ voided and needs a second click. On a reader every write control is off.
 Under 768px wide the sidebar becomes a tab bar and the inspector a sheet. The
 theme follows the system unless you pick Light or Dark at the foot of the
 sidebar.
+
+## Settings
+
+- **Appearance** (theme, reduced motion, compact density) is kept in this
+  browser only.
+- **Your values** are the keys listed in `config.local.example.yaml`. Save
+  first shows the change to `config.local.yaml` line by line; nothing is
+  written until you choose **Write the file**.
+- **All config** is read only and searchable, with secrets redacted. A key
+  that is documented opens its section of [reference.md](reference.md).
+- **About** shows the version, build hash, server process id and where the
+  token file is. The token itself is never shown.
 
 ## Keyboard shortcuts
 
@@ -151,6 +175,12 @@ another run holds `data/.run.lock`. A job is killed after
 running if the browser closes. If the **server** is stopped, a running job
 continues, but nothing enforces its time limit and its exit code is not
 recorded (it shows as `unknown`).
+
+A job that spends Claude usage or sends Telegram opens a confirmation that
+states the cost first. The time it quotes is the median of the last 10
+successful runs of that kind. The button is off while a run holds the lock,
+while the same job is running, and on a reader for writer-only jobs. Logs
+stream as the job writes them, and a dropped stream resumes where it stopped.
 
 ## Past reports
 

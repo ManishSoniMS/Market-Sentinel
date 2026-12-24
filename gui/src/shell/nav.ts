@@ -3,24 +3,24 @@ import {
   Lightbulb, ListChecks, Newspaper, Receipt, Rocket, Scroll, Tag, Terminal, Wallet, type Icon,
 } from "@phosphor-icons/react";
 
-export interface NavItem { path: string; label: string; icon: Icon; ready?: boolean }
+export interface NavItem { path: string; label: string; icon: Icon }
 
 export const GROUPS: { title: string; items: NavItem[] }[] = [
-  { title: "Overview", items: [{ path: "/", label: "Today", icon: House, ready: true }] },
+  { title: "Overview", items: [{ path: "/", label: "Today", icon: House }] },
   { title: "Research", items: [
-    { path: "/reports", label: "Reports", icon: Newspaper, ready: true },
-    { path: "/ideas", label: "Ideas", icon: Lightbulb, ready: true },
+    { path: "/reports", label: "Reports", icon: Newspaper },
+    { path: "/ideas", label: "Ideas", icon: Lightbulb },
     { path: "/value", label: "Value book", icon: Tag },
     { path: "/ipos", label: "IPOs", icon: Rocket },
   ] },
   { title: "Money", items: [
-    { path: "/portfolio", label: "Portfolio", icon: Wallet, ready: true },
-    { path: "/ledger", label: "Ledger", icon: Scroll, ready: true },
+    { path: "/portfolio", label: "Portfolio", icon: Wallet },
+    { path: "/ledger", label: "Ledger", icon: Scroll },
     { path: "/tax", label: "Tax", icon: Receipt },
     { path: "/international", label: "International", icon: GlobeHemisphereEast },
   ] },
   { title: "Track record", items: [
-    { path: "/calls", label: "Calls", icon: ListChecks, ready: true },
+    { path: "/calls", label: "Calls", icon: ListChecks },
     { path: "/scorecard", label: "Scorecard", icon: ChartBar },
     { path: "/shadow", label: "Shadow checks", icon: Flask },
   ] },

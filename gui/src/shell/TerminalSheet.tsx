@@ -5,7 +5,7 @@ import { Sheet } from "../ui/Sheet";
 import { SkeletonBlock } from "../ui/Skeleton";
 import { TelegramText } from "../ui/TelegramText";
 
-export interface Reply { ok: true; html: string; photo: string | null }
+export interface Reply { ok: true; html: string; photo: string | null; ticker?: string }
 
 export function TerminalSheet({ command, onClose }: { command: string; onClose: () => void }) {
   const reply = useQuery({
@@ -28,7 +28,7 @@ export function TerminalSheet({ command, onClose }: { command: string; onClose: 
 }
 
 /** Images need the token header, so they are fetched and shown from a blob. */
-function ChartImage({ name }: { name: string }) {
+export function ChartImage({ name }: { name: string }) {
   const image = useQuery({
     queryKey: ["file", name],
     queryFn: async () => {

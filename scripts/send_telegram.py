@@ -1037,11 +1037,44 @@ _LABEL = {
 }
 
 
+def fact_sheet(dc: dict) -> list:
+    """[(group title, [(label, fact, is money)])] in the order the second
+    Telegram card prints them. The GUI reads this too, so a fact cannot sit
+    in one and be missing from the other."""
+    facts = dict(dc.get("facts") or {})
+
+    def money(f):
+        return f.get("value_cr") is not None
+
+    out, used = [], set()
+    for grp, keys in _FACT_GROUPS:
+        got = [k for k in keys if k in facts]
+        if got:
+            used.update(got)
+            out.append((grp, [(_LABEL.get(k, k), facts[k], money(facts[k]))
+                              for k in got]))
+    objs = sorted(k for k in facts
+                  if k.startswith("object.") or k == "gcp_amount")
+    if objs:
+        used.update(objs)
+        out.append(("Use of money", [
+            (facts[k].get("label") or _LABEL.get(k, k), facts[k],
+             money(facts[k])) for k in objs]))
+    fin = sorted(k for k in facts if k not in used and "." in k)
+    if fin:
+        rows = []
+        for k in fin:
+            metric, _, per = k.partition(".")
+            rows.append((f"{metric.replace('_', ' ')} {per}", facts[k],
+                         money(facts[k])))
+        out.append(("Financials", rows))
+    return out
+
+
 def fmt_ipo_card2(i: dict) -> str:
     """Message 2: the fact sheet. Every fact with its verification mark,
     then the checks, every document-vs-web difference, GMP last."""
     dc = i.get("doc_check") or {}
-    facts = dict(dc.get("facts") or {})
     title = f"📋 <b>{esc(i.get('name', '?'))} — fact sheet</b>"
     if not _doc_read(dc):
         why = doc_reason(dc, i.get("name", "?"))
@@ -1050,35 +1083,10 @@ def fmt_ipo_card2(i: dict) -> str:
     else:
         lines = [title]
 
-    def row(label, f, money=None):
-        money = classify_money(f) if money is None else money
-        lines.append(f"├ {esc(label)}: {esc(_fv(f, money))} {_mark(f)}")
-
-    def classify_money(f):
-        return f.get("value_cr") is not None
-
-    used = set()
-    for grp, keys in _FACT_GROUPS:
-        got = [k for k in keys if k in facts]
-        if not got:
-            continue
+    for grp, rows in fact_sheet(dc):
         lines.append(f"\n<b>{grp}</b>")
-        for k in got:
-            used.add(k)
-            row(_LABEL.get(k, k), facts[k])
-    objs = [k for k in facts if k.startswith("object.") or k == "gcp_amount"]
-    if objs:
-        lines.append("\n<b>Use of money</b>")
-        for k in sorted(objs):
-            used.add(k)
-            row(facts[k].get("label") or _LABEL.get(k, k), facts[k])
-    fin = [k for k in facts if k not in used and "." in k]
-    if fin:
-        lines.append("\n<b>Financials</b>")
-        for k in sorted(fin):
-            used.add(k)
-            metric, _, per = k.partition(".")
-            row(f"{metric.replace('_', ' ')} {per}", facts[k])
+        for label, f, money in rows:
+            lines.append(f"├ {esc(label)}: {esc(_fv(f, money))} {_mark(f)}")
     if dc.get("peers"):
         lines.append("\n<b>Peer table (Basis for Offer Price)</b>")
         for p in dc["peers"]:

@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
+
+// screens load lazily; on a busy machine the first one can pass the 1s default
+configure({ asyncUtilTimeout: 4000 });
 
 export const media = { reduced: false };
 window.matchMedia = ((query: string) => ({

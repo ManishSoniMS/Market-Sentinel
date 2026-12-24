@@ -15,6 +15,20 @@ export function write(key: string, value: string) {
     /* private mode: the choice lasts for this page only */
   }
 }
+export function applyDensity(compact: boolean) {
+  if (compact) document.documentElement.dataset.density = "compact";
+  else delete document.documentElement.dataset.density;
+}
+const listeners = new Set<() => void>();
+export function applyMotion(reduce: boolean) {
+  if (reduce) document.documentElement.dataset.motion = "reduce";
+  else delete document.documentElement.dataset.motion;
+  listeners.forEach((f) => f());
+}
+export function onMotion(f: () => void) {
+  listeners.add(f);
+  return () => void listeners.delete(f);
+}
 export function applyTheme(theme: Theme) {
   if (theme === "system") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = theme;

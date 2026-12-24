@@ -1,17 +1,15 @@
-import { Hourglass } from "@phosphor-icons/react";
-import { Link, useLocation } from "react-router";
-import { ALL, titleOf } from "../shell/nav";
+import { Link } from "react-router";
+import { ALL } from "../shell/nav";
 import { Page } from "../shell/Screen";
 import { ThemeSelect } from "../shell/Sidebar";
 import { Toolbar } from "../shell/Toolbar";
 import { EmptyState } from "../ui/EmptyState";
 
-export function Placeholder() {
-  const title = titleOf(useLocation().pathname);
+export function NotFound() {
   return (
     <>
-      <Toolbar title={title} />
-      <Page><EmptyState icon={Hourglass} title="Arrives in the next update." /></Page>
+      <Toolbar title="Sentinel Desk" />
+      <Page><EmptyState title="There is no screen at this address." /></Page>
     </>
   );
 }

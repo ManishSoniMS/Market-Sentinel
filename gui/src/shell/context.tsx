@@ -25,7 +25,7 @@ export const AppContext = createContext<App>({
 });
 export const useApp = () => useContext(AppContext);
 
-export type Kind = "idea" | "call" | "holding" | "entry";
+export type Kind = "idea" | "call" | "holding" | "entry" | "ipo";
 
 /** The selection lives in the URL, so the back button closes the inspector. */
 export function useSelection() {

@@ -772,6 +772,14 @@ def movers(cache: dict) -> dict:
     return out
 
 
+def top_movers(rows: list, n: int = 5) -> dict:
+    """Gainers, losers and volume spikes of one market's movers() rows."""
+    return {"gainers": sorted(rows, key=lambda r: -r[1])[:n],
+            "losers": sorted(rows, key=lambda r: r[1])[:n],
+            "spikes": sorted([r for r in rows if r[2] >= 1.5],
+                             key=lambda r: -r[2])[:n]}
+
+
 def cmd_most(arg: str) -> Reply:
     cache = pricecache.load(_cache_path())
     if not cache.get("tickers"):
@@ -782,9 +790,8 @@ def cmd_most(arg: str) -> Reply:
         rows = mv[mk]
         if not rows:
             continue
-        g = sorted(rows, key=lambda r: -r[1])[:5]
-        l = sorted(rows, key=lambda r: r[1])[:5]
-        s = sorted([r for r in rows if r[2] >= 1.5], key=lambda r: -r[2])[:5]
+        top = top_movers(rows)
+        g, l, s = top["gainers"], top["losers"], top["spikes"]
         lines.append(f"<b>{mk.upper()}</b> ({len(rows)} names)")
         tbl = [f"{'gainers':<11}{'chg%':>7}  {'losers':<11}{'chg%':>7}"]
         for i in range(5):

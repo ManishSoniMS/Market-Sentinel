@@ -1,11 +1,12 @@
 import { X } from "@phosphor-icons/react";
-import { motion, useReducedMotion } from "framer-motion";
+import { motion } from "framer-motion";
 import { useEscape } from "../lib/layers";
-import { motionFor } from "../lib/motion";
+import { motionFor, useReduced } from "../lib/motion";
 import { CallPanel } from "../screens/inspectors/CallPanel";
 import { EntryPanel } from "../screens/inspectors/EntryPanel";
 import { HoldingPanel } from "../screens/inspectors/HoldingPanel";
 import { IdeaPanel } from "../screens/inspectors/IdeaPanel";
+import { IpoPanel } from "../screens/inspectors/IpoPanel";
 import { EmptyState } from "../ui/EmptyState";
 import { useSelection, type Kind } from "./context";
 
@@ -14,11 +15,12 @@ const PANELS: Record<Kind, (id: string) => React.ReactNode> = {
   call: (id) => <CallPanel key={id} id={id} />,
   holding: (id) => <HoldingPanel key={id} ticker={id} />,
   entry: (id) => <EntryPanel key={id} id={id} />,
+  ipo: (id) => <IpoPanel key={id} name={id} />,
 };
 
 export function Inspector({ onClose }: { onClose: () => void }) {
   const { kind, id, select } = useSelection();
-  const reduced = useReducedMotion();
+  const reduced = useReduced();
   const close = () => {
     onClose();
     if (kind) select(null);

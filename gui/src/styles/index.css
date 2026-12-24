@@ -132,6 +132,11 @@
     background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--bg-content) 60%, transparent), transparent);
     animation: shimmer 1.4s linear infinite;
   }
+  :root[data-density="compact"] td { padding-top: 2px; padding-bottom: 2px; }
+  :root[data-density="compact"] th { padding-top: 4px; padding-bottom: 4px; }
+  :root[data-motion="reduce"] * { transition-duration: 100ms !important; scroll-behavior: auto !important; }
+  :root[data-motion="reduce"] .shimmer::after { animation: none; content: none; }
+  :root[data-motion="reduce"] .animate-spin { animation: none; }
   .tg { white-space: pre-wrap; overflow-wrap: anywhere; }
   .tg code, .tg pre { font-family: var(--font-mono); font-size: 0.8125rem; }
   .tg pre { margin: 4px 0; overflow-x: auto; }

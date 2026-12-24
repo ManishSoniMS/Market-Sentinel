@@ -18,16 +18,20 @@ export const LEDGER = {
 /** The real App over a fake server. `routes` maps a path prefix to `data`. */
 export function renderApp(at: string, { role = "writer", routes = {} as Record<string, unknown> } = {}) {
   const sent: Sent[] = [];
+  const asked: string[] = [];
   vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (init?.method !== "POST") asked.push(path);
     const reply = (doc: unknown) => ({ ok: true, status: 200, json: async () => doc });
     if (init?.method === "POST") {
       const body = JSON.parse(String(init.body));
       sent.push({ path, body });
       if (path.startsWith("/api/plan/")) return reply({ ok: true, plan: { you_spend_inr: 17050, fees: { total: 34 }, fee_pct: 0.2, actually_invested_inr: 17016, quantity: 12, enough_held: true } });
+      if (path === "/api/config/local") return reply({ ok: true, diff: "-investable_inr: 0\n+investable_inr: 5000", note: "rewritten" });
       return reply({ ok: true, html: `<b>Preview of ${body.id ?? body.text}</b>`, photo: null });
     }
     if (path === "/api/status") return reply(envelope({ role, version: "v3.26", listener: { alive: true }, health_warnings: [] }));
-    const hit = Object.keys(routes).find((k) => path.startsWith(k));
+    // longest prefix first, so /api/ipo/why is not answered by /api/ipo
+    const hit = Object.keys(routes).sort((a, b) => b.length - a.length).find((k) => path.startsWith(k));
     if (hit) return reply(envelope(routes[hit]));
     if (path.startsWith("/api/ledger")) return reply(envelope(LEDGER));
     return reply(envelope(null, { reason: "out/report.json not written yet \u2014 bash scripts/run_daily.sh --force" }));
@@ -40,5 +44,5 @@ export function renderApp(at: string, { role = "writer", routes = {} as Record<s
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  return { ...view, sent };
+  return { ...view, sent, asked };
 }

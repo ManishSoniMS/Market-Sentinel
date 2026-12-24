@@ -25,7 +25,8 @@ python3 scripts/archive_reports.py     # snapshot today's reports for the GUI (e
 
 ### Sentinel Desk (local GUI)
 
-See [gui.md](gui.md).
+See [gui.md](gui.md) for the screens, the [job costs](gui.md#jobs-and-what-each-costs)
+and [Settings](gui.md#settings).
 
 ```bash
 bash scripts/gui.sh                            # start the server (opens the browser on the Mac)

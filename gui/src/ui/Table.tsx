@@ -1,8 +1,8 @@
 import { CaretDown, CaretRight, CaretUp } from "@phosphor-icons/react";
 import clsx from "clsx";
-import { motion, useReducedMotion } from "framer-motion";
+import { motion } from "framer-motion";
 import { Fragment, useRef, useState, type ReactNode } from "react";
-import { spring } from "../lib/motion";
+import { spring, useReduced } from "../lib/motion";
 import { Menu, type MenuItem } from "./Menu";
 
 export interface Column<T> {
@@ -26,7 +26,7 @@ interface Props<T> {
   empty?: ReactNode;
 }
 
-const ROW = 36;
+const rowHeight = () => (document.documentElement.dataset.density === "compact" ? 28 : 36);
 const VIRTUAL_OVER = 200;
 
 export function Table<T>({ label, columns, rows, rowKey, selected, onOpen, actions, expand, empty }: Props<T>) {
@@ -37,7 +37,8 @@ export function Table<T>({ label, columns, rows, rowKey, selected, onOpen, actio
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const body = useRef<HTMLTableSectionElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
-  const reduced = useReducedMotion();
+  const reduced = useReduced();
+  const ROW = rowHeight();
 
   const by = sort && columns.find((c) => c.key === sort.key)?.sort;
   const sorted = by

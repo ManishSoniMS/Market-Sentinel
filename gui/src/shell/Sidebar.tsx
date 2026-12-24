@@ -1,8 +1,8 @@
 import clsx from "clsx";
-import { motion, useReducedMotion } from "framer-motion";
+import { motion } from "framer-motion";
 import { useState } from "react";
 import { NavLink } from "react-router";
-import { motionFor } from "../lib/motion";
+import { motionFor, useReduced } from "../lib/motion";
 import { applyTheme, read, write, type Theme } from "../lib/prefs";
 import { useStatus } from "../lib/queries";
 import { Breathing } from "../ui/Live";
@@ -28,7 +28,7 @@ export function ThemeSelect() {
 }
 
 export function Sidebar() {
-  const reduced = useReducedMotion();
+  const reduced = useReduced();
   const status = useStatus().data?.data;
   return (
     <nav aria-label="Screens" className="sidebar material border-separator gap-3 border-r p-3">

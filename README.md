@@ -42,6 +42,7 @@ arithmetic, and a validator cannot be argued with.
 | **[Indian market run](docs/run-india.md)** | Test run and daily operation of the 07:15 India briefing                                                     |
 | **[US market run](docs/run-us.md)**        | Test run, the 17:30/18:30 timing, and why daylight saving needs two cron slots                               |
 | **[Reading the reports](docs/reports.md)** | What every block on your phone means — ideas, holdings, the no-trade funnel, IPO cards, the weekly scorecard |
+| **[Sentinel Desk (local GUI)](docs/gui.md)** | Every screen in your browser, on this machine only: reports, holdings, markets, runs and settings |
 
 **Your money**
 
@@ -55,7 +56,6 @@ arithmetic, and a validator cannot be argued with.
 
 | Guide                                                    | What it covers                                                                                            |
 |----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
-| **[Sentinel Desk (local GUI)](docs/gui.md)**             | Screens and shortcuts, starting it, the token, reader and writer, jobs, rebuilding |
 | **[GUI design rules](docs/gui-design.md)**               | The rules the screens follow |
 | **[Operations and troubleshooting](docs/operations.md)** | The doctor, the Android failures that actually happen, encrypted state backup, and what a failed run does |
 | **[Every command in one place](docs/commands.md)**       | One page listing every Telegram, terminal and shell command, with the guide that explains each            |

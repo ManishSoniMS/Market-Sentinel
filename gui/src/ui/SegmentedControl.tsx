@@ -1,7 +1,7 @@
 import clsx from "clsx";
-import { motion, useReducedMotion } from "framer-motion";
+import { motion } from "framer-motion";
 import { useId, useRef } from "react";
-import { motionFor } from "../lib/motion";
+import { motionFor, useReduced } from "../lib/motion";
 
 interface Props<T extends string> {
   label: string;
@@ -12,7 +12,7 @@ interface Props<T extends string> {
 
 export function SegmentedControl<T extends string>({ label, value, options, onChange }: Props<T>) {
   const id = useId();
-  const reduced = useReducedMotion();
+  const reduced = useReduced();
   const box = useRef<HTMLDivElement>(null);
   const move = (step: number) => {
     const i = options.findIndex((o) => o.value === value);

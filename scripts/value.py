@@ -249,6 +249,36 @@ def method_alerts(pubs: list, dossiers: dict, ltcg_pct: float, today: str,
     return out
 
 
+def margin_of_safety_pct(price, fair_mid) -> float | None:
+    """How far the price sits below the fair-value midpoint, as a share of
+    that midpoint. Negative when the price is above it."""
+    if not price or not fair_mid or fair_mid <= 0:
+        return None
+    return round((1 - price / fair_mid) * 100, 1)
+
+
+def tranche_state(rows: list, plan: dict | None) -> dict:
+    """Tranches bought against planned, and what triggers the next one.
+    rows: value_tranches rows of ONE name; plan: the screen's plan, used when
+    nothing has been published yet."""
+    live = sorted((r for r in rows if r.get("status") != "CANCELLED"),
+                  key=lambda r: (r.get("pub_date") or "",
+                                 r.get("tranche_no") or 0))
+    if live:
+        waiting = next((r for r in live if r.get("status") == "PENDING"), None)
+        return {"bought": sum(1 for r in live if r.get("status") == "FILLED"),
+                "planned": len(live),
+                "next": None if waiting is None else {
+                    "level": waiting.get("level_price"),
+                    "deadline": waiting.get("deadline"),
+                    "amount_inr": waiting.get("planned_inr")}}
+    steps = (plan or {}).get("tranches") or []
+    return {"bought": 0, "planned": len(steps),
+            "next": None if not steps else {
+                "level": steps[0].get("level"), "deadline": None,
+                "amount_inr": steps[0].get("amount_inr")}}
+
+
 # ----------------------------------------------------------- staged buying
 def build_plan(price: float, planned_inr: float, vcfg: dict | None = None,
                min_ticket: float = 0.0) -> dict:
