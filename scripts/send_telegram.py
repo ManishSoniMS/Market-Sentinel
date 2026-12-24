@@ -235,6 +235,84 @@ def inr(x) -> str:
     return f"{sign}\u20b9{d}"
 
 
+# ------------------------------------------------- data shared with the GUI
+# Sentinel Desk shows the same report blocks. The words and the rules behind
+# them live here once, so the screen and the message cannot disagree.
+CAPITAL_HOW = {"config": "from config", "wallet": "from wallet + portfolio",
+               "portfolio": "from portfolio value", "fallback": "assumed"}
+STAGE_LABELS = {"regime": "market trend", "lesson": "learned lesson",
+                "theme_cap": "theme full", "catalyst": "waiting on event",
+                "valuation": "too expensive", "geometry": "no sane levels",
+                "news": "news risk", "other": "other"}
+STAGE_LABELS_US = {"regime": "US trend", "lesson": "learned lesson",
+                   "sector_cap": "sector full", "catalyst": "waiting on event",
+                   "valuation": "too expensive", "geometry": "no sane levels",
+                   "news": "news risk", "fx_cost": "edge too thin after FX",
+                   "other": "other"}
+STAGE_LABELS_WEEK = {"regime": "market trend", "lesson": "learned lessons",
+                     "theme_cap": "theme limits",
+                     "catalyst": "waiting on events", "valuation": "valuation",
+                     "geometry": "no sane levels", "news": "news risk",
+                     "other": "other"}
+GATE_SHORT = {"pre_gate": "no setup could pass at this volatility",
+              "classification": "label vs horizon",
+              "geometry": "unreachable levels",
+              "post_earnings": "post-earnings rules not met",
+              "stop_cap": "stop too wide", "value": "value rules not met",
+              "us_section": "US section switched off",
+              "net_rr": "weak reward after costs",
+              "net_edge": "profit too small after tax",
+              "portfolio_full": "book full", "other": "other"}
+# the weekly line never labelled post-earnings drops; kept as it was
+GATE_WEEKLY = {"pre_gate": "no setup could pass at this volatility",
+               "classification": "label vs horizon",
+               "geometry": "unreachable levels", "stop_cap": "stop too wide",
+               "net_rr": "weak reward after costs",
+               "net_edge": "profit too small after tax",
+               "value": "value rules not met",
+               "us_section": "US section switched off",
+               "portfolio_full": "book full", "other": "other"}
+GLOBAL_WINDOW_MAX_PCT = 2.0
+
+
+def cheap_etfs(intl: dict | None) -> list:
+    """India-listed global ETFs trading close enough to NAV to be buyable."""
+    return [p for p in ((intl or {}).get("etf_premiums") or [])
+            if p.get("premium_pct") is not None
+            and p["premium_pct"] <= GLOBAL_WINDOW_MAX_PCT]
+
+
+def funnel_verdict(fw: dict) -> str:
+    """Was a quiet week the market's doing or the filters'?"""
+    c = fw.get("day_causes") or {}
+    sys_days = c.get("filter", 0)
+    mkt_days = c.get("judgment", 0) + c.get("empty", 0)
+    if fw["published"] == 0 and sys_days > mkt_days:
+        return ("mostly SYSTEM-driven: ideas were found but filters "
+                "removed them. A rule may be too strict \u2014 review it.")
+    if fw["published"] == 0:
+        return ("mostly MARKET-driven: Claude found nothing worth "
+                "buying. Silence is the correct output here.")
+    return f"{fw['published']} idea(s) cleared every check."
+
+
+def health_verdict(sc: dict) -> str:
+    """The weekly review's plain-language verdict on the current ruleset."""
+    ep = sc.get("epoch_stats") or {}
+    er, n = ep.get("expectancy_r"), ep.get("closed", 0)
+    if er is None or n < 3:
+        return (f"too early to judge \u2014 only {n} closed call(s) under "
+                    f"{sc.get('epoch', '')}. Need ~20 before the verdict "
+                    f"means anything.")
+    if er >= 0.3:
+        return "healthy \u2014 edge is positive after risk"
+    if er >= 0:
+        return ("flat \u2014 wins aren't paying for losses yet; watch "
+                "avg-loss size vs avg-win size")
+    return ("negative \u2014 the system is currently destroying value; "
+            "review lessons.md and cut position count")
+
+
 def fmt_capital_line(rep: dict) -> list:
     """One line with the planning capital, so no two parts of a report can
     disagree about how much money the owner has. All numbers are Python's
@@ -248,9 +326,7 @@ def fmt_capital_line(rep: dict) -> list:
             return []
     if not cap.get("capital_inr"):
         return []
-    how = {"config": "from config", "wallet": "from wallet + portfolio",
-           "portfolio": "from portfolio value",
-           "fallback": "assumed"}.get(cap.get("source"), "")
+    how = CAPITAL_HOW.get(cap.get("source"), "")
     parts = [f"\U0001F4BC Planning capital {inr(cap['capital_inr'])} ({how})",
              f"invested {inr(cap.get('invested_inr', 0))}"]
     if cap.get("cash_inr") is not None:
@@ -1144,9 +1220,7 @@ def daily() -> None:
         if os.path.exists(ipath):
             with open(ipath) as f:
                 _i = json.load(f)
-            cheap = [p for p in (_i.get("etf_premiums") or [])
-                     if p.get("premium_pct") is not None
-                     and p["premium_pct"] <= 2.0]
+            cheap = cheap_etfs(_i)
             if cheap:
                 head.append(
                     "\n🌍 <b>GLOBAL WINDOW OPEN</b> — " + ", ".join(
@@ -1176,18 +1250,6 @@ def daily() -> None:
     head += fmt_rebalance_lines()
     ideas = rep.get("ideas", [])
     fn = rep.get("funnel") or {}
-    STAGE = {"regime": "market trend", "lesson": "learned lesson",
-             "theme_cap": "theme full", "catalyst": "waiting on event",
-             "valuation": "too expensive", "geometry": "no sane levels",
-             "news": "news risk", "other": "other"}
-    GATE = {"pre_gate": "no setup could pass at this volatility",
-            "classification": "label vs horizon", "geometry": "unreachable levels",
-            "post_earnings": "post-earnings rules not met",
-            "stop_cap": "stop too wide", "value": "value rules not met",
-            "us_section": "US section switched off",
-            "net_rr": "weak reward after costs",
-            "net_edge": "profit too small after tax", "portfolio_full": "book full",
-            "other": "other"}
     if fn and not ideas:
         cause_txt = {
             "filter": ("⚙️ <b>System-driven:</b> Claude found "
@@ -1209,11 +1271,11 @@ def daily() -> None:
             f"{fn.get('proposed', 0)} proposed → "
             f"<b>{fn.get('published', 0)} published</b>")
         for g, n in (fn.get("dropped_by_gate") or {}).items():
-            head.append(f"├ ⚙️ {n} removed: {GATE.get(g, g)}")
+            head.append(f"├ ⚙️ {n} removed: {GATE_SHORT.get(g, g)}")
         for r in (rep.get("rejected_candidates") or [])[:5]:
             head.append(
                 f"├ ✋ {esc(r.get('ticker', ''))} — "
-                f"{STAGE.get((r.get('stage') or '').lower(), r.get('stage', ''))}"
+                f"{STAGE_LABELS.get((r.get('stage') or '').lower(), r.get('stage', ''))}"
                 f": {esc(r.get('reason', ''))}")
     if rep.get("no_trade_day") or not ideas:
         head.append(
@@ -1307,16 +1369,11 @@ def us_daily() -> None:
 
     ideas = rep.get("ideas") or []
     if not ideas:
-        STAGE = {"regime": "US trend", "lesson": "learned lesson",
-                 "sector_cap": "sector full", "catalyst": "waiting on event",
-                 "valuation": "too expensive", "geometry": "no sane levels",
-                 "news": "news risk", "fx_cost": "edge too thin after FX",
-                 "other": "other"}
         head.append("\n🔍 <b>WHY NO US IDEAS TONIGHT</b>")
         for r in (rep.get("rejected_candidates") or [])[:5]:
             head.append(
                 f"├ ✋ {esc(r.get('ticker', ''))} — "
-                f"{STAGE.get((r.get('stage') or '').lower(), r.get('stage', ''))}"
+                f"{STAGE_LABELS_US.get((r.get('stage') or '').lower(), r.get('stage', ''))}"
                 f": {esc(r.get('reason', ''))}")
         head.append("\n🧘 <b>No US setup worth the FX round trip tonight.</b> "
                     "A 2% cost floor means staying out is often correct.")
@@ -1760,18 +1817,6 @@ def weekly() -> None:
     # ============ IDEA FUNNEL: market silence vs system silence ============
     fw = sc.get("funnel_week")
     if fw:
-        STAGE = {"regime": "market trend", "lesson": "learned lessons",
-                 "theme_cap": "theme limits", "catalyst": "waiting on events",
-                 "valuation": "valuation", "geometry": "no sane levels",
-                 "news": "news risk", "other": "other"}
-        GATE = {"pre_gate": "no setup could pass at this volatility",
-                "classification": "label vs horizon",
-                "geometry": "unreachable levels", "stop_cap": "stop too wide",
-                "net_rr": "weak reward after costs",
-                "net_edge": "profit too small after tax",
-                "value": "value rules not met",
-                "us_section": "US section switched off",
-                "portfolio_full": "book full", "other": "other"}
         msg.append(f"\n🔍 <b>IDEA FUNNEL</b> — {fw['days']} trading days "
                    f"<i>(regime: {esc(', '.join(fw['regimes']))})</i>")
         pv = fw.get("published_value") or 0
@@ -1788,23 +1833,13 @@ def weekly() -> None:
                 f"{sh['window_long']} days")
         if fw["rejected_by_stage"]:
             msg.append("├ Claude said no because: " + ", ".join(
-                f"{STAGE.get(k, k)} {v}"
+                f"{STAGE_LABELS_WEEK.get(k, k)} {v}"
                 for k, v in list(fw["rejected_by_stage"].items())[:4]))
         if fw["dropped_by_gate"]:
             msg.append("├ Filters removed: " + ", ".join(
-                f"{GATE.get(k, k)} {v}"
+                f"{GATE_WEEKLY.get(k, k)} {v}"
                 for k, v in list(fw["dropped_by_gate"].items())[:4]))
-        c = fw["day_causes"]
-        sys_days, mkt_days = c.get("filter", 0), c.get("judgment", 0) + c.get("empty", 0)
-        if fw["published"] == 0 and sys_days > mkt_days:
-            verdict = ("mostly SYSTEM-driven: ideas were found but filters "
-                       "removed them. A rule may be too strict — review it.")
-        elif fw["published"] == 0:
-            verdict = ("mostly MARKET-driven: Claude found nothing worth "
-                       "buying. Silence is the correct output here.")
-        else:
-            verdict = f"{fw['published']} idea(s) cleared every check."
-        msg.append(f"└ Verdict: {verdict}")
+        msg.append(f"└ Verdict: {funnel_verdict(fw)}")
 
     # ============ SHADOW CHECKS (never gates) ============
     cs, bs = sc.get("chart_shadow"), sc.get("breadth_shadow")
@@ -1929,25 +1964,7 @@ def weekly() -> None:
         f"{sc['model_inception_pct']:+.2f}% since {esc(sc['inception'])}"
     )
 
-    # plain-language health verdict
-    ep_stats = sc.get("epoch_stats") or {}
-    er = ep_stats.get("expectancy_r")
-    closed_n = ep_stats.get("closed", 0)
-    if er is None or closed_n < 3:
-        msg.append(
-            f"\n🩺 <b>Health:</b> too early to judge — only {closed_n} "
-            f"closed call(s) under {esc(sc.get('epoch',''))}. "
-            f"Need ~20 before the verdict means anything.")
-    if er is not None and closed_n >= 3:
-        if er >= 0.3:
-            verdict = "healthy — edge is positive after risk"
-        elif er >= 0:
-            verdict = ("flat — wins aren't paying for losses yet; watch "
-                       "avg-loss size vs avg-win size")
-        else:
-            verdict = ("negative — the system is currently destroying value; "
-                       "review lessons.md and cut position count")
-        msg.append(f"\n🩺 <b>Health:</b> {verdict}")
+    msg.append(f"\n🩺 <b>Health:</b> {health_verdict(sc)}")
     vs = sc.get("value_summary") or {}
     if vs.get("names"):
         line = (f"💎 Value book: {vs['names']} name(s), "

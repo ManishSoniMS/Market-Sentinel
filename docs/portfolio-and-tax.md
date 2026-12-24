@@ -46,6 +46,9 @@ like a fresh one and the system will not tell you it is already long-term.
   listed equity, 730 for foreign shares and the gold/silver ETFs listed in
   `costs.non_equity_etfs`, none for crypto
 - **Concentration warnings** when one position or sector dominates
+- **Totals and weights in rupees**: US cost converts at the USD/INR stored on
+  each purchase and US value at today's rate, so a rupee gain includes the
+  currency move. Each holding's own price and P&L stay in dollars
 - **Risk-share analysis**: the position that is 19% of capital but 33% of
   volatility
 - **Exit alerts repeated** for anything you actually own

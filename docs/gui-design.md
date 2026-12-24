@@ -69,12 +69,24 @@ tool, so the dials are set to:
 | `--fill`        | `rgba(118,118,128,.12)` | `rgba(118,118,128,.24)` | control backgrounds                           |
 | `--label`       | `#1D1D1F`               | `#F2F2F5`               | primary text                                  |
 | `--label-2`     | `#5E5E66`               | `#A1A1AA`               | secondary text                                |
-| `--label-3`     | `#8A8A93`               | `#71717A`               | tertiary, placeholders                        |
+| `--label-3`     | `#6A6A71`               | `#9A9AA1`               | tertiary, placeholders                        |
 | `--separator`   | `rgba(60,60,67,.16)`    | `rgba(255,255,255,.09)` | hairlines                                     |
 | `--accent`      | `#3A7BD5`               | `#5B93E6`               | selection, primary buttons, focus ring, links |
 | `--gain`        | `#2E9E62`               | `#3FBF7A`               | positive P&L                                  |
 | `--loss`        | `#D64545`               | `#E86A6A`               | negative P&L, destructive                     |
 | `--warn`        | `#B97E12`               | `#E0A43A`               | stale data, caps, warnings                    |
+
+The four hues above colour dots, borders, icons and chart marks. They are too
+light for small text, so text and filled controls use these:
+
+| Token                       | Light                  | Dark                   |
+|-----------------------------|------------------------|------------------------|
+| `--accent-text`             | `#336CBB`              | `#689CE8`              |
+| `--gain-text`               | `#247B4C`              | `#3FBF7A`              |
+| `--loss-text`               | `#BE3D3D`              | `#EA7979`              |
+| `--warn-text`               | `#90620E`              | `#E0A43A`              |
+| `--accent-fill`/`--on-accent` | `#336CBB` / `#FFFFFF` | `#5B93E6` / `#111113` |
+| `--loss-fill`/`--on-loss`   | `#BE3D3D` / `#FFFFFF`  | `#E86A6A` / `#111113`  |
 
 - Shadows are tinted to the background: `0 8px 24px -12px rgb(20 20 30 / .18)`.
   Use them only on floating layers: popover, sheet, menu, inspector on

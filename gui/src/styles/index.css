@@ -1,0 +1,148 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+/* Latin and Latin Extended (the rupee sign lives in the latter) only. */
+@font-face {
+  font-family: "Geist";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@fontsource-variable/geist/files/geist-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Geist";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@fontsource-variable/geist/files/geist-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@fontsource-variable/geist-mono/files/geist-mono-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1E00-1E9F, U+20A0-20AB, U+20AD-20C0, U+2113;
+}
+
+@theme inline {
+  --color-window: var(--bg-window);
+  --color-content: var(--bg-content);
+  --color-grouped: var(--bg-grouped);
+  --color-elevated: var(--bg-elevated);
+  --color-fill: var(--fill);
+  --color-label: var(--label);
+  --color-label-2: var(--label-2);
+  --color-label-3: var(--label-3);
+  --color-separator: var(--separator);
+  --color-accent: var(--accent);
+  --color-gain: var(--gain);
+  --color-loss: var(--loss);
+  --color-warn: var(--warn);
+  --color-accent-text: var(--accent-text);
+  --color-gain-text: var(--gain-text);
+  --color-loss-text: var(--loss-text);
+  --color-warn-text: var(--warn-text);
+  --color-accent-fill: var(--accent-fill);
+  --color-on-accent: var(--on-accent);
+  --color-loss-fill: var(--loss-fill);
+  --color-on-loss: var(--on-loss);
+  --font-sans: "Geist", system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+  --radius-control: 8px;
+  --radius-panel: 12px;
+  --radius-sheet: 14px;
+  --shadow-float: var(--shadow-float);
+}
+
+/* gui-design.md section 5 */
+@utility text-largeTitle { font-size: 1.625rem; line-height: 2rem; letter-spacing: -0.02em; font-weight: 600; }
+@utility text-title1 { font-size: 1.25rem; line-height: 1.625rem; font-weight: 600; }
+@utility text-title2 { font-size: 1.0625rem; line-height: 1.375rem; font-weight: 600; }
+@utility text-headline { font-size: 0.875rem; line-height: 1.25rem; font-weight: 600; }
+@utility text-body { font-size: 0.875rem; line-height: 1.25rem; font-weight: 400; }
+@utility text-callout { font-size: 0.8125rem; line-height: 1.125rem; font-weight: 400; }
+@utility text-footnote { font-size: 0.75rem; line-height: 1rem; font-weight: 400; }
+@utility text-caption { font-size: 0.6875rem; line-height: 0.875rem; font-weight: 500; }
+@utility text-metric { font-size: 1.75rem; line-height: 2rem; letter-spacing: -0.02em; font-weight: 600; font-variant-numeric: tabular-nums; }
+@utility tnum { font-variant-numeric: tabular-nums; }
+@utility prose-width { max-width: 65ch; }
+
+@layer base {
+  body {
+    margin: 0;
+    background: var(--bg-window);
+    color: var(--label);
+    font-family: var(--font-sans);
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  a { color: var(--accent-text); }
+  h1, h2, h3, p { margin: 0; }
+}
+
+@layer components {
+  /* z layers: content 0, toolbar 10, inspector overlay 20, popover 30,
+     sheet and alert 40, toast 50 */
+  .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100dvh; }
+  .shell[data-inspector="open"] { grid-template-columns: 240px minmax(0, 1fr) 360px; }
+  .material {
+    background: color-mix(in srgb, var(--bg-window) 72%, transparent);
+    backdrop-filter: blur(20px) saturate(170%);
+    box-shadow: inset 0 1px 0 var(--inner-edge);
+  }
+  .sidebar { display: flex; flex-direction: column; position: sticky; top: 0; height: 100dvh; overflow-y: auto; }
+  .inspector { position: sticky; top: 0; height: 100dvh; overflow-y: auto; background: var(--bg-grouped); border-left: 1px solid var(--separator); }
+  .tabbar { display: none; }
+  .bento-2-1, .bento-1-14 { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+  @media (min-width: 768px) {
+    .bento-1-14 { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
+  }
+  @media (min-width: 1280px) {
+    .bento-2-1 { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+  }
+  @media (max-width: 1279px) {
+    .shell[data-inspector="open"] { grid-template-columns: 240px minmax(0, 1fr); }
+    .inspector { position: fixed; right: 0; width: min(360px, 100%); z-index: 20; box-shadow: var(--shadow-float); }
+  }
+  @media (max-width: 1023px) {
+    .shell, .shell[data-inspector="open"] { grid-template-columns: 64px minmax(0, 1fr); }
+    .sidebar .side-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  }
+  @media (max-width: 767px) {
+    .shell, .shell[data-inspector="open"] { grid-template-columns: minmax(0, 1fr); padding-bottom: 64px; }
+    .sidebar { display: none; }
+    .tabbar { display: grid; grid-template-columns: repeat(5, 1fr); position: fixed; inset: auto 0 0 0; z-index: 10; padding-bottom: env(safe-area-inset-bottom); border-top: 1px solid var(--separator); }
+    .inspector { top: auto; bottom: 0; left: 0; width: 100%; height: 85dvh; border-left: 0; border-radius: 14px 14px 0 0; }
+    button:not([role="switch"]), a[role="button"], input, select { min-height: 44px; }
+    /* the switch keeps its shape; only its touch area grows */
+    [role="switch"]::after { content: ""; position: absolute; inset: -12px -6px; }
+  }
+  .shimmer { position: relative; overflow: hidden; background: var(--fill); }
+  .shimmer::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--bg-content) 60%, transparent), transparent);
+    animation: shimmer 1.4s linear infinite;
+  }
+  .tg { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .tg code, .tg pre { font-family: var(--font-mono); font-size: 0.8125rem; }
+  .tg pre { margin: 4px 0; overflow-x: auto; }
+}
+
+@keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .material { background: var(--bg-window); backdrop-filter: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shimmer::after { animation: none; content: none; }
+  * { transition-duration: 100ms !important; scroll-behavior: auto !important; }
+}

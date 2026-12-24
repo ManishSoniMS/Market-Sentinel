@@ -1,0 +1,86 @@
+/* gui-design.md section 4. The plain hues colour dots, borders and chart
+   marks; the -text and -fill variants carry text and meet 4.5:1 on every
+   surface (test/contrast.test.ts). */
+:root {
+  color-scheme: light;
+  --bg-window: #f5f5f7;
+  --bg-content: #ffffff;
+  --bg-grouped: #f2f2f4;
+  --bg-elevated: #ffffff;
+  --fill: rgba(118, 118, 128, 0.12);
+  --label: #1d1d1f;
+  --label-2: #5e5e66;
+  --label-3: #6a6a71;
+  --separator: rgba(60, 60, 67, 0.16);
+  --accent: #3a7bd5;
+  --gain: #2e9e62;
+  --loss: #d64545;
+  --warn: #b97e12;
+  --accent-text: #336cbb;
+  --gain-text: #247b4c;
+  --loss-text: #be3d3d;
+  --warn-text: #90620e;
+  --accent-fill: #336cbb;
+  --on-accent: #ffffff;
+  --loss-fill: #be3d3d;
+  --on-loss: #ffffff;
+  --inner-edge: rgb(255 255 255 / 0.6);
+  --shadow-float: 0 8px 24px -12px rgb(20 20 30 / 0.18);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-window: #141416;
+    --bg-content: #1c1c1f;
+    --bg-grouped: #111113;
+    --bg-elevated: #26262a;
+    --fill: rgba(118, 118, 128, 0.24);
+    --label: #f2f2f5;
+    --label-2: #a1a1aa;
+    --label-3: #9a9aa1;
+    --separator: rgba(255, 255, 255, 0.09);
+    --accent: #5b93e6;
+    --gain: #3fbf7a;
+    --loss: #e86a6a;
+    --warn: #e0a43a;
+    --accent-text: #689ce8;
+    --gain-text: #3fbf7a;
+    --loss-text: #ea7979;
+    --warn-text: #e0a43a;
+    --accent-fill: #5b93e6;
+    --on-accent: #111113;
+    --loss-fill: #e86a6a;
+    --on-loss: #111113;
+    --inner-edge: rgb(255 255 255 / 0.08);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-window: #141416;
+  --bg-content: #1c1c1f;
+  --bg-grouped: #111113;
+  --bg-elevated: #26262a;
+  --fill: rgba(118, 118, 128, 0.24);
+  --label: #f2f2f5;
+  --label-2: #a1a1aa;
+  --label-3: #9a9aa1;
+  --separator: rgba(255, 255, 255, 0.09);
+  --accent: #5b93e6;
+  --gain: #3fbf7a;
+  --loss: #e86a6a;
+  --warn: #e0a43a;
+  --accent-text: #689ce8;
+  --gain-text: #3fbf7a;
+  --loss-text: #ea7979;
+  --warn-text: #e0a43a;
+  --accent-fill: #5b93e6;
+  --on-accent: #111113;
+  --loss-fill: #e86a6a;
+  --on-loss: #111113;
+  --inner-edge: rgb(255 255 255 / 0.08);
+}
+@media (prefers-contrast: more) {
+  :root {
+    --separator: currentColor;
+  }
+}

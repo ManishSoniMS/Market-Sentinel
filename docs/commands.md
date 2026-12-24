@@ -106,7 +106,7 @@ first and rolls back if the self-test suite fails.
 
 | Command                                   | Does                                  | Guide            |
 |-------------------------------------------|---------------------------------------|------------------|
-| `bash scripts/gui.sh`                     | Start the server (screens not built)  | [gui.md](gui.md) |
+| `bash scripts/gui.sh`                     | Start the server                      | [gui.md](gui.md) |
 | `python3 scripts/gui_server.py serve`     | The same, with `--port N` or `--open` | [gui.md](gui.md) |
 | `python3 scripts/gui_server.py token`     | Print the running server's token      | [gui.md](gui.md) |
 | `python3 scripts/gui_server.py routes`    | List the API routes                   | [gui.md](gui.md) |

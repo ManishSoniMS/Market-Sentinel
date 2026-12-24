@@ -8295,6 +8295,331 @@ def gui_server_starts_and_serves_index():
             th.join(5)
 
 
+# ------------------------------------------------------- GUI frontend (v3.26)
+def _gui_build_hash(gui: str) -> str:
+    """The same walk and digest as scripts/gui_build_hash.mjs."""
+    import hashlib
+    files = ["index.html", "package-lock.json", "vite.config.ts"]
+    for base, dirs, names in os.walk(os.path.join(gui, "src")):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        files += [os.path.relpath(os.path.join(base, n), gui).replace(os.sep, "/")
+                  for n in names if not n.startswith(".")]
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        h.update(rel.encode() + b"\0")
+        with open(os.path.join(gui, rel), "rb") as f:
+            h.update(f.read())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+@test
+def gui_dist_matches_source():
+    gui = os.path.join(ROOT, "gui")
+    path = os.path.join(gui, "dist", "BUILD_HASH")
+    fix = ("frontend source changed: run `cd gui && npm run check` and commit "
+           "`gui/dist`")
+    true(os.path.exists(path), fix)
+    with open(path) as f:
+        eq(f.read().strip(), _gui_build_hash(gui), fix)
+
+
+@test
+def gui_dist_index_gets_the_token():
+    _a, root = _gui_root(ledger=False)
+    os.makedirs(os.path.join(root, "gui", "dist"))
+    with open(os.path.join(ROOT, "gui", "index.html"), "rb") as f:
+        page = f.read()
+    with open(os.path.join(root, "gui", "dist", "index.html"), "wb") as f:
+        f.write(page)
+    body = _http(root, "GET", "/ledger")[2]
+    eq(body.count(b'name="sentinel-token"'), 1, "exactly one token tag")
+    true(b'content="tkn"' in body and b"__SENTINEL_TOKEN__" not in body)
+
+
+@test
+def gui_emoji_map_covers_scripts():
+    import glob
+    import re
+    pat = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF"
+                     "\u2139\u231A\u231B\u23E9-\u23FA]")
+    esc = re.compile(r"\\U([0-9A-Fa-f]{8})|\\u([0-9A-Fa-f]{4})")
+
+    def literal(m):
+        n = int(m[1] or m[2], 16)
+        return "" if 0xD800 <= n <= 0xDFFF or n > 0x10FFFF else chr(n)
+
+    with open(os.path.join(ROOT, "gui", "src", "lib", "telegram.ts")) as f:
+        mapped = set(re.findall(r'"([0-9A-F]{4,5})":', f.read()))
+    missing = {}
+    for path in (glob.glob(os.path.join(ROOT, "scripts", "*.py"))
+                 + glob.glob(os.path.join(ROOT, "scripts", "*.md"))):
+        with open(path, encoding="utf-8") as f:
+            text = esc.sub(literal, f.read())
+        for ch in pat.findall(text):
+            if f"{ord(ch):X}" not in mapped:
+                missing[f"U+{ord(ch):X}"] = os.path.basename(path)
+    eq(missing, {}, "add these to EMOJI in gui/src/lib/telegram.ts")
+
+
+@test
+def gui_call_summary_counts_closed_calls_only():
+    sc = load("scorecard")
+    rows = [
+        {"close_date": "2026-12-01", "status": "WON", "pct_return": 10.0, "r_multiple": 2.0},
+        {"close_date": "2026-12-02", "status": "LOST", "pct_return": -4.0, "r_multiple": -1.0},
+        {"close_date": None, "status": "TRIGGERED", "pct_return": None, "r_multiple": None},
+        {"close_date": None, "status": "EXPIRED", "pct_return": None, "r_multiple": None},
+    ]
+    eq(sc.closed_summary(rows),
+       {"calls": 4, "closed": 2, "wins": 1, "losses": 1, "hit_rate_pct": 50.0,
+        "avg_return_pct": 3.0, "expectancy_r": 0.5})
+    eq(sc.closed_summary([])["hit_rate_pct"], None, "no calls is not 0%")
+
+
+@test
+def gui_nearest_calls_and_allocation_are_computed_in_python():
+    a = load("gui_api")
+    calls = [
+        {"id": 1, "ticker": "AAA.NS", "status": "TRIGGERED", "last_price": 100.0,
+         "stop_loss": 95.0, "target_1": 130.0},
+        {"id": 2, "ticker": "BBB", "currency": "USD", "status": "PENDING",
+         "last_price": 100.0, "stop_loss": 80.0, "target_1": 101.0},
+        {"id": 3, "ticker": "CCC.NS", "status": "PENDING", "last_price": None,
+         "stop_loss": 1.0, "target_1": 2.0},
+    ]
+    near = a.nearest_calls(calls, {"charts": {"AAA.NS": {"atr": 2.5}}})
+    eq([(n["id"], n["nearest"], n["distance_pct"]) for n in near],
+       [(2, "target", 1.0), (1, "stop", 5.0)])
+    eq(near[1]["distance_atr"], 2.0)
+    got = a.allocation(
+        [{"ticker": "AAA.NS", "currency": "INR", "invested": 900.0,
+          "market_value": 900.0},
+         {"ticker": "BBB", "currency": "USD", "invested": 1.0,
+          "market_value": 10.0}], 90.0)
+    eq(got["by_market"], [{"label": "India", "weight_pct": 50.0},
+                          {"label": "US", "weight_pct": 50.0}],
+       "dollars are converted before they are compared with rupees")
+
+
+@test
+def gui_telegram_shared_verdicts():
+    tg = load("send_telegram")
+    quiet = {"published": 0, "day_causes": {"filter": 3, "judgment": 1}}
+    true(tg.funnel_verdict(quiet).startswith("mostly SYSTEM-driven"))
+    eq(tg.funnel_verdict({"published": 2}), "2 idea(s) cleared every check.")
+    true(tg.health_verdict({"epoch": "v9"}).startswith("too early to judge"))
+    true(tg.health_verdict(
+        {"epoch_stats": {"closed": 5, "expectancy_r": 0.4}}).startswith("healthy"))
+    true(tg.health_verdict(
+        {"epoch_stats": {"closed": 5, "expectancy_r": -0.4}}).startswith("negative"))
+    eq([p["ticker"] for p in tg.cheap_etfs({"etf_premiums": [
+        {"ticker": "A", "premium_pct": 2.0}, {"ticker": "B", "premium_pct": 9},
+        {"ticker": "C", "premium_pct": None}]})], ["A"])
+
+
+@test
+def holding_weights_convert_dollars_to_rupees():
+    pf = load("portfolio")
+    lots = {"AAA.NS": [{"qty": 1, "price": 900.0, "currency": "INR",
+                        "date": "2026-01-05", "purpose": "invest"}],
+            "BBB": [{"qty": 1, "price": 10.0, "currency": "USD",
+                     "date": "2026-01-05", "purpose": "invest"}]}
+
+    class _DB:
+        def execute(self, *_a):
+            return [{"ticker": t} for t in lots]
+
+    class _Plan:
+        def rate_for(self, currency, stored=None):
+            return 90.0 if currency == "USD" else 1.0
+
+    names = ("db", "lots_for", "days_to_long_term", "held_prices",
+             "symbol_candidates", "yahoo_sym", "_plan")
+    keep = {n: getattr(pf, n) for n in names}
+    pf.db = lambda: _DB()
+    pf.lots_for = lambda t: lots[t]
+    pf.days_to_long_term = lambda *_a: 100
+    pf.held_prices = lambda tickers: {"AAA.NS": 900.0, "BBB": 10.0}
+    pf.symbol_candidates = lambda t: [t]
+    pf.yahoo_sym = lambda t: t
+    pf._plan = lambda: _Plan()
+    try:
+        priced, unpriced = pf.positions(), pf.positions(with_prices=False)
+    finally:
+        for n, f in keep.items():
+            setattr(pf, n, f)
+    for got in (priced, unpriced):
+        eq({p["ticker"]: p["weight_pct"] for p in got},
+           {"AAA.NS": 50.0, "BBB": 50.0}, "$10 at 90 is Rs 900")
+    eq([p["market_value"] for p in priced if p["ticker"] == "BBB"], [10.0],
+       "the holding's own value stays in dollars")
+
+
+def _mixed_book():
+    """(portfolio, restore): one rupee and one dollar holding, the dollar one
+    bought at 80 and worth 90 a dollar now. Nothing touches disk."""
+    pf = load("portfolio")
+    base = {"purpose": "invest", "date": "2026-01-05", "side": "BUY",
+            "txn_date": "2026-01-05"}
+    lots = {"AAA.NS": [dict(base, qty=1, price=900.0, currency="INR")],
+            "BBB": [dict(base, qty=1, price=10.0, currency="USD",
+                         fx_rate=80.0)]}
+
+    class _Rows(list):
+        def fetchall(self):
+            return self
+
+    class _DB:
+        def execute(self, sql, args=()):
+            if "DISTINCT" in sql:
+                return _Rows({"ticker": t} for t in lots)
+            return _Rows(lots[args[0]])
+
+    class _Plan:
+        def rate_for(self, currency, stored=None):
+            return (stored or 90.0) if currency == "USD" else 1.0
+
+    names = ("db", "lots_for", "days_to_long_term", "held_prices",
+             "symbol_candidates", "yahoo_sym", "_plan")
+    keep = {n: getattr(pf, n) for n in names}
+    pf.db = lambda: _DB()
+    pf.lots_for = lambda t: [dict(x) for x in lots[t]]
+    pf.days_to_long_term = lambda *_a: 100
+    pf.held_prices = lambda tickers: {"AAA.NS": 900.0, "BBB": 10.0}
+    pf.symbol_candidates = lambda t: [t]
+    pf.yahoo_sym = lambda t: t
+    pf._plan = lambda: _Plan()
+
+    def restore():
+        for n, f in keep.items():
+            setattr(pf, n, f)
+    return pf, lots, restore
+
+
+@test
+def holdings_totals_are_in_rupees():
+    pf, _lots, restore = _mixed_book()
+    try:
+        pos = pf.positions()
+        msg = pf.holdings_message()
+    finally:
+        restore()
+    got = {p["ticker"]: (p["invested_inr"], p["value_inr"]) for p in pos}
+    eq(got, {"AAA.NS": (900.0, 900.0), "BBB": (800.0, 900.0)},
+       "cost at the rate paid, value at today's")
+    true("Invested 1,700 → Value 1,800" in msg, msg)
+
+
+@test
+def realized_total_converts_each_leg_at_its_own_rate():
+    pf, lots, restore = _mixed_book()
+    lots["BBB"].append({"side": "SELL", "qty": 1, "price": 12.0,
+                        "currency": "USD", "fx_rate": 85.0,
+                        "txn_date": "2026-02-05"})
+    try:
+        got = pf.realized_summary()
+    finally:
+        restore()
+    eq(got["realized_pnl"], 220.0, "$12 at 85 less $10 at 80")
+
+
+@test
+def attribution_and_scorecard_sum_rupees():
+    pos = [{"ticker": "AAA.NS", "invested": 900.0, "market_value": 900.0,
+            "invested_inr": 900.0, "value_inr": 900.0, "purpose": "invest"},
+           {"ticker": "BBB", "invested": 10.0, "market_value": 10.0,
+            "invested_inr": 800.0, "value_inr": 900.0, "purpose": "invest"}]
+    ft = load("attribution").follow_through(pos, [{"ticker": "BBB"}])
+    eq((ft["followed"]["invested_inr"], ft["followed"]["pnl_inr"],
+        ft["follow_rate_by_value_pct"]), (800.0, 100.0, 50.0))
+    seg = load("scorecard").segment_totals(pos)
+    eq((seg["invested"], seg["market_value"], seg["by_purpose"]),
+       (1700.0, 1800.0, {"invest": 100.0}))
+
+
+@test
+def rebalance_weighs_a_dollar_metal_in_rupees():
+    V = load("value")
+    out = V.rebalance_lines(
+        [{"ticker": "GOLDX", "market_value": 100.0, "value_inr": 9000.0}],
+        100000, {"gold": 20}, 5)
+    eq((out[0]["current_pct"], out[0]["amount_inr"]), (9.0, 11000),
+       "$100 is Rs 9,000 of the capital, not Rs 100")
+
+
+@test
+def risk_weights_are_in_rupees():
+    import contextlib
+    import io
+    import json
+    import tempfile
+    import numpy as np
+    import pandas as pd
+    risk = load("risk")
+    d = tempfile.mkdtemp(prefix="risk_")
+    with open(os.path.join(d, "portfolio.json"), "w") as f:
+        json.dump({"positions": [
+            {"ticker": "AAA.NS", "qty": 1, "invested": 900.0,
+             "market_value": 900.0, "value_inr": 900.0},
+            {"ticker": "BBB", "qty": 1, "invested": 10.0,
+             "market_value": 10.0, "value_inr": 900.0}]}, f)
+
+    def fake(syms):
+        rng = np.random.default_rng(1)
+        return pd.DataFrame(
+            {s: 100 * np.cumprod(1 + rng.normal(0, 0.01, 200)) for s in syms},
+            index=pd.date_range("2026-01-01", periods=200))
+
+    risk.OUT, risk.fetch = d, fake
+    with contextlib.redirect_stdout(io.StringIO()):
+        risk.analyse()
+    with open(os.path.join(d, "risk.json")) as f:
+        got = json.load(f)
+    eq({r["ticker"]: r["weight_pct"] for r in got["risk_contribution"]},
+       {"AAA.NS": 50.0, "BBB": 50.0})
+
+
+@test
+def gui_today_counts_the_warnings_telegram_shows():
+    a, root = _gui_root()
+    tg = load("send_telegram")
+    keep = tg.self_update_health, tg.backup_health_lines, a.module
+    tg.self_update_health = lambda: ["no role"]
+    tg.backup_health_lines = lambda r=None, env=None: ["no backup"]
+    a.module = lambda r, n, *m: tg if n == "send_telegram" else keep[2](r, n, *m)
+    try:
+        got = a.today(root)["data"]["health"]["warnings"]
+    finally:
+        tg.self_update_health, tg.backup_health_lines, a.module = keep
+    eq(got, ["no role", "no backup"])
+
+
+@test
+def gui_report_carries_the_blocks_telegram_builds():
+    import json
+    a, root = _gui_root()
+    with open(os.path.join(root, "out", "report.json"), "w") as f:
+        json.dump({"date": "2026-12-24", "ideas": []}, f)
+    data = a.report(root, "india")["data"]
+    for key in ("notices", "stage_labels", "gate_labels", "world_channels",
+                "cheap_etfs", "rebalance"):
+        true(key in data["blocks"], key)
+    eq(data["blocks"]["archived"], False)
+    with open(os.path.join(root, "out", "week_ahead.json"), "w") as f:
+        json.dump({"week_ending": "2026-12-21"}, f)
+    tg = load("send_telegram")
+    keep = tg.usage_lines
+    tg.usage_lines = lambda: ["usage line"]
+    try:
+        real = a.module
+        a.module = lambda r, n, *m: tg if n == "send_telegram" else real(r, n, *m)
+        weekly = a.report(root, "weekly")["data"]["blocks"]["notices"]
+    finally:
+        tg.usage_lines, a.module = keep, real
+    true("usage line" in weekly, "the weekly view keeps Telegram's last line")
+
+
 def main() -> int:
     global _TMP, _TMP2
     import tempfile

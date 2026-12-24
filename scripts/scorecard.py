@@ -47,6 +47,46 @@ def check_invariants(previous: dict, current: dict) -> list[str]:
     return broken
 
 
+def segment_totals(sp: list) -> dict:
+    """One portfolio segment in rupees: a segment can hold both currencies."""
+    def cost(p):
+        return p.get("invested_inr", p["invested"])
+
+    def value(p):
+        return p.get("value_inr", p.get("market_value") or p["invested"])
+
+    inv = sum(cost(p) for p in sp)
+    mv = sum(value(p) for p in sp)
+    return {
+        "positions": len(sp),
+        "invested": round(inv, 2),
+        "market_value": round(mv, 2),
+        "unrealized_amt": round(mv - inv, 2),
+        "unrealized_pct": round(100 * (mv - inv) / inv, 2) if inv else 0,
+        "by_purpose": {
+            pur: round(sum(value(p) - cost(p)
+                           for p in sp if p.get("purpose") == pur), 2)
+            for pur in ("trade", "invest", "crypto", "ipo")
+            if any(p.get("purpose") == pur for p in sp)
+        },
+    }
+
+
+def closed_summary(calls: list) -> dict:
+    """Hit rate, average return and expectancy of the closed calls given.
+    Callers pass ONE market and say which epochs; nothing is pooled here."""
+    cl = [c for c in calls
+          if c.get("close_date") and c.get("status") in ("WON", "LOST")]
+    wins = sum(1 for c in cl if c["status"] == "WON")
+    ret = [c["pct_return"] for c in cl if c.get("pct_return") is not None]
+    rs = [c["r_multiple"] for c in cl if c.get("r_multiple") is not None]
+    return {"calls": len(calls), "closed": len(cl), "wins": wins,
+            "losses": len(cl) - wins,
+            "hit_rate_pct": round(100 * wins / len(cl), 1) if cl else None,
+            "avg_return_pct": round(sum(ret) / len(ret), 2) if ret else None,
+            "expectancy_r": round(sum(rs) / len(rs), 2) if rs else None}
+
+
 def split_by_setup(calls: list, min_sample: int = 20) -> dict:
     """Results per setup: calls, hit rate, average R. Rows with no setup are
     'general'. `sample_small` stays true below `min_sample` closed calls so
@@ -411,24 +451,7 @@ def main() -> None:
                 sp = [p for p in pos if pseg(p) == seg]
                 if not sp:
                     continue
-                inv = sum(p["invested"] for p in sp)
-                mv = sum(p.get("market_value") or p["invested"] for p in sp)
-                pf_segments[seg] = {
-                    "positions": len(sp),
-                    "invested": round(inv, 2),
-                    "market_value": round(mv, 2),
-                    "unrealized_amt": round(mv - inv, 2),
-                    "unrealized_pct": round(100 * (mv - inv) / inv, 2)
-                    if inv else 0,
-                    "by_purpose": {
-                        pur: round(sum(
-                            (p.get("market_value") or p["invested"])
-                            - p["invested"]
-                            for p in sp if p.get("purpose") == pur), 2)
-                        for pur in ("trade", "invest", "crypto", "ipo")
-                        if any(p.get("purpose") == pur for p in sp)
-                    },
-                }
+                pf_segments[seg] = segment_totals(sp)
 
             winners = [p for p in pos if (p.get("unrealized_pct") or 0) > 0]
             losers = [p for p in pos if (p.get("unrealized_pct") or 0) < 0]

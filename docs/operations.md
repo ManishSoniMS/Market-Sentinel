@@ -119,6 +119,8 @@ pgrep crond || crond
 | GUI: 421 `unexpected Host header`              | Browse to `127.0.0.1:<port>` or `localhost:<port>`. Through an SSH tunnel use the same port on both ends. |
 | GUI: `gui.host must be a loopback address`     | Set `gui.host` back to `127.0.0.1`; for remote use see [gui.md](gui.md#using-it-from-another-machine). |
 | GUI: a job shows `unknown`                     | The server stopped while it ran. Read its log in `out/gui_jobs/`. |
+| Test `gui_dist_matches_source` fails           | The frontend source and the committed build differ. `cd gui && npm ci && npm run check`, then commit `gui/dist`. |
+| GUI: `port ... is already in use` just after stopping it | On macOS the port stays reserved for a short while. Wait and start again. |
 
 ---
 

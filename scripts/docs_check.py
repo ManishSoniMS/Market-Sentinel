@@ -65,6 +65,8 @@ def md_files(root: str = ROOT) -> list[str]:
         r = os.path.relpath(p, root).replace(os.sep, "/")
         if any(r == d or r.startswith(d + "/") for d in SKIP_DIRS):
             continue
+        if "node_modules" in r.split("/"):   # installed packages, any depth
+            continue
         if "/." in "/" + r:          # dot-directories (.claude, .venv, ...)
             continue
         out.append(p)

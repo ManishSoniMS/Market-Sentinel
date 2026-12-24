@@ -302,7 +302,9 @@ def rebalance_lines(positions: list, capital_inr: float, target: dict,
     for p in positions or []:
         m = metal_of(p.get("ticker"))
         if m:
-            held[m] += float(p.get("market_value") or p.get("invested") or 0)
+            # capital is in rupees; a US holding's market_value is not
+            held[m] += float(p.get("value_inr", p.get("market_value")
+                                   or p.get("invested")) or 0)
     out = []
     for metal, tgt in (target or {}).items():
         cur = 100 * held.get(metal, 0.0) / capital_inr

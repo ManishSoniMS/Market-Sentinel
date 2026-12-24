@@ -472,6 +472,52 @@ def _events_ahead(news: dict | None, n: int = 5) -> list:
                   key=lambda e: e["date"])[:n]
 
 
+def _market_of(call: dict) -> str:
+    if call.get("section") == "crypto":
+        return "crypto"
+    return "us" if call.get("currency") == "USD" else "india"
+
+
+def nearest_calls(rows: list, charts: dict | None, n: int = 5) -> list:
+    """The open calls closest to their stop or target, by the last tracked
+    price. Distance is in percent of that price; ATR is added when the chart
+    file has the ticker. A call with no price or no level is left out."""
+    out = []
+    for c in rows:
+        last = c.get("last_price")
+        if not last:
+            continue
+        levels = [(k, c.get(f)) for k, f in (("stop", "stop_loss"),
+                                             ("target", "target_1"))]
+        gaps = [(abs(last - v) / last * 100, k, v) for k, v in levels if v]
+        if not gaps:
+            continue
+        pct, which, level = min(gaps)
+        chart = _match((charts or {}).get("charts"), c["ticker"])[1] or {}
+        atr = chart.get("atr")
+        out.append({"id": c["id"], "ticker": c["ticker"],
+                    "market": _market_of(c), "status": c["status"],
+                    "last_price": last, "currency": c.get("currency") or "INR",
+                    "nearest": which, "level": level,
+                    "distance_pct": round(pct, 1),
+                    "distance_atr": round(abs(last - level) / atr, 1)
+                    if atr else None,
+                    "updated": c.get("updated")})
+    return sorted(out, key=lambda r: r["distance_pct"])[:n]
+
+
+def _last_runs(runs: list | None) -> list | None:
+    if runs is None:
+        return None
+    latest = {}
+    for r in runs:
+        latest[r.get("kind")] = r
+    return [{"kind": k, "date": r.get("date"), "ok": r.get("ok"),
+             "wall_s": r.get("wall_s"),
+             "turns": (r.get("claude") or {}).get("turns")}
+            for k, r in latest.items() if k]
+
+
 def today(root: str) -> dict:
     src = Sources(root)
     ctx = src.json("out/market_context.json", RUN_IN) or {}
@@ -483,21 +529,31 @@ def today(root: str) -> dict:
     ipo_doc = src.json("out/ipo.json", "python3 scripts/ipo.py calendar")
     runs = src.jsonl("out/usage.jsonl", RUN_IN)
     book = _portfolio_data(root, src, live=False)
-    calls_open = None
+    tg = module(root, "send_telegram")
+    charts = src.json("out/charts.json", "python3 scripts/chart.py run")
+    calls_open = open_by_market = near = None
     if src.use("data/calls.db", RUN_IN):
-        conn = _ro_connect(src.path("data/calls.db"))
-        try:
-            calls_open = {r["status"]: r["n"] for r in conn.execute(
-                "SELECT status, COUNT(*) n FROM calls WHERE close_date IS "
-                "NULL AND COALESCE(tier,'published')='published' AND "
-                "COALESCE(tracked,1)=1 GROUP BY status")}
-        finally:
-            conn.close()
+        rows = _query(
+            src.path("data/calls.db"),
+            "SELECT * FROM calls WHERE close_date IS NULL AND "
+            "COALESCE(tier,'published')='published' AND "
+            "COALESCE(tracked,1)=1 AND status IN ('PENDING','TRIGGERED')")
+        calls_open, open_by_market = {}, {}
+        for r in rows:
+            calls_open[r["status"]] = calls_open.get(r["status"], 0) + 1
+            m = _market_of(r)
+            open_by_market[m] = open_by_market.get(m, 0) + 1
+        near = nearest_calls(rows, charts)
     today_iso = dt.date.today().isoformat()
-    live_ipos = None
+    live_ipos = ipo_rows = None
     if ipo_doc is not None:
-        live_ipos = sum(1 for i in ipo_doc.get("ipos") or []
-                        if str(i.get("close_date") or "9999") >= today_iso)
+        ipo_rows = [
+            {k: i.get(k) for k in ("name", "open_date", "close_date",
+                                   "listing_date", "verdict_final")}
+            | {"doc_status": (i.get("doc_check") or {}).get("doc_status")}
+            for i in ipo_doc.get("ipos") or []
+            if str(i.get("close_date") or "9999") >= today_iso]
+        live_ipos = len(ipo_rows)
     return src.envelope({
         "market_status": src.json(
             "out/market_status.json",
@@ -511,9 +567,17 @@ def today(root: str) -> dict:
         "portfolio": None if book is None else {
             "totals": book["totals"], "day_change": book["day_change"]},
         "open_calls": calls_open,
+        "open_calls_by_market": open_by_market,
+        "nearest_calls": near,
+        "indices": ctx.get("indices"),
+        "last_runs": _last_runs(runs),
+        "ipos": ipo_rows,
         "events": _events_ahead(news),
         "live_ipos": live_ipos,
-        "health": {"warnings": _warnings(src),
+        # the three sources Telegram's SYSTEM HEALTH block counts: advisory
+        # tests alone read "No warnings" while the backup was off
+        "health": {"warnings": _warnings(src) + tg.self_update_health()
+                   + tg.backup_health_lines(root),
                    "self_update": src.json(
                        "out/self_update.json",
                        "bash scripts/self_update.sh --dry-run")},
@@ -542,6 +606,76 @@ def _day_dir(root: str, date: str | None) -> str:
     return d
 
 
+def _report_blocks(root: str, kind: str, base: str, doc: dict,
+                   src: Sources) -> dict:
+    """What send_telegram.py puts around the report JSON. Read from the same
+    files and worded by the same functions, so nothing is re-derived in the
+    frontend. For a past date only what that day archived is shown."""
+    tg = module(root, "send_telegram")
+    live = base == "out"
+
+    def read(name, cmd):
+        rel = f"{base}/{name}"
+        if not os.path.exists(src.path(rel)):
+            return None
+        return src.json(rel, cmd)
+
+    out = {"archived": not live, "notices": [],
+           "stage_labels": {"india": tg.STAGE_LABELS,
+                            "us": tg.STAGE_LABELS_US,
+                            "weekly": tg.STAGE_LABELS_WEEK}[kind],
+           "gate_labels": tg.GATE_WEEKLY if kind == "weekly"
+           else tg.GATE_SHORT,
+           "world_channels": tg.WORLD_CHANNEL}
+    cap = doc.get("capital") or (read("capital.json", "plan.py capital")
+                                 if kind != "weekly" else None)
+    if cap and cap.get("capital_inr"):
+        out["capital"] = dict(cap, how=tg.CAPITAL_HOW.get(cap.get("source"),
+                                                          ""))
+    if live:
+        notes = tg.update_lines()
+        notes += tg.health_warning_lines(
+            tg.self_update_health()
+            + (tg.backup_health_lines(root) if kind == "india" else []))
+        # the weekly message ends with usage, not the daily lite-mode line
+        notes += tg.usage_lines() if kind == "weekly" else tg.lite_lines(kind)
+        out["notices"] = [n.strip() for n in notes]
+    if kind == "india":
+        ctx = read("market_context.json", RUN_IN) or {}
+        out["news_blind"] = bool((ctx.get("data_quality")
+                                  or {}).get("news_blind"))
+        out["cheap_etfs"] = tg.cheap_etfs(read("intl.json",
+                                               "python3 scripts/intl.py"))
+        out["ipo"] = read("ipo.json", "python3 scripts/ipo.py calendar")
+        out["rebalance"] = (read("value.json", "python3 scripts/value.py")
+                            or {}).get("rebalance") or []
+    if kind == "us":
+        status_ = read("market_status.json",
+                       "python3 scripts/market_calendar.py status") or {}
+        out["us_session"] = status_.get("us_session")
+        out["intl"] = read("intl.json", "python3 scripts/intl.py analyse")
+        out["compliance"] = read("compliance.json",
+                                 "python3 scripts/compliance.py")
+    if kind == "weekly":
+        sc = read("scorecard.json", RUN_WK)
+        att = read("attribution.json", RUN_WK)
+        out["attribution"] = att
+        if (att or {}).get("diagnose", {}).get("rows"):
+            out["diagnose_summary"] = module(
+                root, "attribution").diagnose_summary(att["diagnose"])
+        out["intl"] = read("intl.json", "python3 scripts/intl.py analyse")
+        out["compliance"] = read("compliance.json",
+                                 "python3 scripts/compliance.py")
+        out["risk"] = read("risk.json", "python3 scripts/risk.py analyse")
+        news = read("news.json", RUN_IN) if live else None
+        out["events_ahead"] = (news or {}).get("events_ahead")
+        if sc:
+            out["health_verdict"] = tg.health_verdict(sc)
+            if sc.get("funnel_week"):
+                out["funnel_verdict"] = tg.funnel_verdict(sc["funnel_week"])
+    return out
+
+
 def report(root: str, kind: str, date: str | None = None) -> dict:
     if kind not in REPORTS:
         raise ApiError(404, "report is one of india, us, weekly")
@@ -554,6 +688,7 @@ def report(root: str, kind: str, date: str | None = None) -> dict:
         data = {"report": doc}
         if kind == "weekly":
             data["scorecard"] = src.json(f"{base}/scorecard.json", cmd)
+        data["blocks"] = _report_blocks(root, kind, base, doc, src)
     return src.envelope(data, date=date, archive_dates=_archive_dates(
         root, fname))
 
@@ -700,6 +835,19 @@ def _query(path: str, sql: str, args: tuple = ()) -> list:
 PRE_EPOCH = "pre-epoch"
 
 
+def _days_held(c: dict) -> int | None:
+    """Days from the fill to the close (or to today while it is open)."""
+    if not c.get("trigger_date"):
+        return None
+    try:
+        start = dt.date.fromisoformat(c["trigger_date"][:10])
+        end = (dt.date.fromisoformat(c["close_date"][:10])
+               if c.get("close_date") else dt.date.today())
+    except ValueError:
+        return None
+    return (end - start).days
+
+
 def calls(root: str, market: str | None = None, status_: str | None = None,
           epoch: str | None = None, limit=200) -> dict:
     src = Sources(root)
@@ -717,6 +865,9 @@ def calls(root: str, market: str | None = None, status_: str | None = None,
     if status_:
         where.append("status=?")
         args.append(status_.upper())
+    current = str(config_loader.load(root).get("ruleset_version") or "") or None
+    if epoch == "current":
+        epoch = current
     if epoch:
         where.append("COALESCE(ruleset_version,?)=?")
         args += [PRE_EPOCH, epoch]
@@ -730,10 +881,24 @@ def calls(root: str, market: str | None = None, status_: str | None = None,
         adj.setdefault(a["call_id"], []).append(a)
     for r in rows:
         r["adjustments"] = adj.get(r["id"], [])
+        r["market"] = _market_of(r)
+        r["days_held"] = _days_held(r)
+    # the summary covers the chosen epoch and market, whatever the status
+    # filter says, and never adds one market to another
+    sql = "SELECT * FROM calls WHERE COALESCE(tier,'published')='published' " \
+          "AND COALESCE(tracked,1)=1"
+    every = _query(db, sql + (" AND COALESCE(ruleset_version,?)=?"
+                              if epoch else ""),
+                   (PRE_EPOCH, epoch) if epoch else ())
+    sc = module(root, "scorecard")
+    summary = {m: sc.closed_summary([c for c in every if _market_of(c) == m])
+               for m in sorted({_market_of(c) for c in every})
+               if not market or m == market}
     epochs = [r["e"] for r in _query(
         db, "SELECT DISTINCT COALESCE(ruleset_version,?) e FROM calls "
             "ORDER BY e", (PRE_EPOCH,))]
-    return src.envelope({"calls": rows, "epochs": epochs})
+    return src.envelope({"calls": rows, "epochs": epochs, "summary": summary,
+                         "current_epoch": current})
 
 
 def call(root: str, call_id) -> dict:
@@ -767,7 +932,9 @@ def attribution(root: str) -> dict:
     if src.use("out/portfolio.json", P_EXPORT):
         diag = module(root, "attribution").diagnose(print_out=False)
     data = None if doc is None and diag is None else {
-        "weekly": doc, "diagnose": diag}
+        "weekly": doc, "diagnose": diag,
+        "summary": module(root, "attribution").diagnose_summary(diag)
+        if diag else None}
     return src.envelope(data)
 
 
@@ -793,6 +960,31 @@ def shadow(root: str) -> dict:
 
 
 # ================================================================= portfolio
+def allocation(pos: list, usd_inr: float) -> dict:
+    """Weights by holding and by market, in rupees."""
+    def inr_value(p):
+        v = p.get("market_value") or p["invested"]
+        return v * usd_inr if p["currency"] == "USD" else v
+
+    total = sum(inr_value(p) for p in pos)
+    if not total:
+        return {"by_holding": [], "by_market": [], "usd_inr": None}
+    markets: dict = {}
+    for p in pos:
+        m = ("Crypto" if p["ticker"].endswith("-USD")
+             else "US" if p["currency"] == "USD" else "India")
+        markets[m] = markets.get(m, 0.0) + inr_value(p)
+    holding = [{"label": p["ticker"],
+                "weight_pct": round(100 * inr_value(p) / total, 1)}
+               for p in pos]
+    return {"by_holding": sorted(holding, key=lambda r: -r["weight_pct"]),
+            "by_market": [{"label": k, "weight_pct": round(100 * v / total, 1)}
+                          for k, v in sorted(markets.items(),
+                                             key=lambda kv: -kv[1])],
+            "usd_inr": usd_inr if any(p["currency"] == "USD"
+                                      for p in pos) else None}
+
+
 def _portfolio_data(root: str, src: Sources, live: bool) -> dict | None:
     if not src.use("data/portfolio.db", LEDGER):
         return None
@@ -812,11 +1004,23 @@ def _portfolio_data(root: str, src: Sources, live: bool) -> dict | None:
                 break
     if series:
         src.use("data/prices.db")
+    for p in pos:
+        p["lot_rows"] = pf.lots_for(p["ticker"])
+        s = series.get(p["ticker"])
+        p["price_as_of"] = s[-1][0] if s else None
+    plan_mod = module(root, "plan", mode)
+    fy = plan_mod.realised_this_fy()
+    fx = float(_cached_fx(plan_mod)["usd_inr"])
     totals = pf.totals_by_currency(pos)
     wallet = pf._wallet_snapshot()
     return {"positions": pos, "totals": totals,
             "day_change": pf.day_change(pos, series),
             "wallet": wallet, "realized": pf.realized_summary(),
+            "realized_fy": {
+                "fy": fy["fy"], "sales": fy["sales"],
+                "inr": round(sum(fy["buckets"].values())
+                             - fy["crypto_losses_unusable"], 2)},
+            "allocation": allocation(pos, fx),
             "unresolved_prices": [p["ticker"] for p in pos
                                   if p.get("price_source") == "UNRESOLVED"],
             "prices": "fetched" if live else "local price cache"}

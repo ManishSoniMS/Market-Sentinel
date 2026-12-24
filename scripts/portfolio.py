@@ -1341,7 +1341,8 @@ def lots_for(ticker: str) -> list[dict]:
         if r["side"] == "BUY":
             lots.append({"date": r["txn_date"], "qty": r["qty"],
                          "price": r["price"], "purpose": r["purpose"],
-                         "currency": r["currency"]})
+                         "currency": r["currency"],
+                         "fx_rate": dict(r).get("fx_rate")})
         else:
             remaining = r["qty"]
             while remaining > 1e-9 and lots:
@@ -1395,8 +1396,16 @@ def realized_for_sale(ticker: str, qty: float, price: float,
     return result
 
 
+def inr_rate(currency: str | None, stored: float | None = None) -> float:
+    """Rupees per unit: the rate stored on the leg, else today's. A rupee
+    leg never loads plan.py or looks up a rate."""
+    if (currency or "INR").upper() != "USD":
+        return 1.0
+    return _plan().rate_for("USD", stored)
+
+
 def realized_summary() -> dict:
-    """All-time realized P&L across every ticker."""
+    """All-time realized P&L across every ticker, in rupees."""
     conn = db()
     tickers = [r["ticker"] for r in
                conn.execute("SELECT DISTINCT ticker FROM txns "
@@ -1409,9 +1418,10 @@ def realized_summary() -> dict:
         ).fetchall()
         lots: list[dict] = []
         for r in rows:
+            rate = inr_rate(r["currency"], dict(r).get("fx_rate"))
             if r["side"] == "BUY":
                 lots.append({"date": r["txn_date"], "qty": r["qty"],
-                             "price": r["price"]})
+                             "price": r["price"] * rate})
                 continue
             remaining, cost = r["qty"], 0.0
             while remaining > 1e-9 and lots:
@@ -1421,7 +1431,7 @@ def realized_summary() -> dict:
                 remaining -= take
                 if lots[0]["qty"] <= 1e-9:
                     lots.pop(0)
-            pnl = r["qty"] * r["price"] - cost
+            pnl = r["qty"] * r["price"] * rate - cost
             total += pnl
             wins += 1 if pnl > 0 else 0
             losses += 1 if pnl <= 0 else 0
@@ -1477,6 +1487,11 @@ def positions(with_prices: bool = True) -> list[dict]:
             "days_held": held,
             "days_to_ltcg": to_ltcg,
             "lots": len(lots),
+            # cost at the rate each lot was bought at
+            "invested_inr": round(sum(
+                l["qty"] * l["price"]
+                * inr_rate(l["currency"], l.get("fx_rate"))
+                for l in lots), 2),
         })
 
     if with_prices and out:
@@ -1514,10 +1529,16 @@ def positions(with_prices: bool = True) -> list[dict]:
         except Exception as e:  # noqa: BLE001
             print(f"[portfolio] price fetch failed: {e}")
 
-    total_mv = sum(p.get("market_value") or p["invested"] for p in out)
+    # every total and weight is summed in rupees: adding a dollar figure to
+    # rupee figures shrank a US holding about ninety-fold
     for p in out:
-        mv = p.get("market_value") or p["invested"]
-        p["weight_pct"] = round(100 * mv / total_mv, 1) if total_mv else 0
+        mv = p.get("market_value")
+        p["value_inr"] = (p["invested_inr"] if mv is None else
+                          round(mv * inr_rate(p["currency"]), 2))
+    total = sum(p["value_inr"] for p in out)
+    for p in out:
+        p["weight_pct"] = (round(100 * p["value_inr"] / total, 1)
+                           if total else 0)
     return sorted(out, key=lambda p: p["weight_pct"], reverse=True)
 
 
@@ -1576,8 +1597,8 @@ def holdings_message() -> str:
     if not pos:
         return ("📭 No holdings registered yet.\n\n" + render_help())
     inr = [p for p in pos if p["currency"] == "INR"]
-    invested = sum(p["invested"] for p in pos)
-    mv = sum(p.get("market_value") or p["invested"] for p in pos)
+    invested = sum(p["invested_inr"] for p in pos)
+    mv = sum(p["value_inr"] for p in pos)
     unreal = mv - invested
     lines = [
         f"💼 <b>YOUR PORTFOLIO</b> ({len(pos)} positions)",
@@ -1667,8 +1688,8 @@ def export() -> None:
     except Exception:  # noqa: BLE001
         hol = set()
     annotate_ipo_windows(pos, holidays=hol)
-    invested = sum(p["invested"] for p in pos)
-    mv = sum(p.get("market_value") or p["invested"] for p in pos)
+    invested = sum(p["invested_inr"] for p in pos)
+    mv = sum(p["value_inr"] for p in pos)
     data = {
         "as_of": dt.date.today().isoformat(),
         "positions": pos,

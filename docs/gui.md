@@ -2,12 +2,14 @@
 
 # Sentinel Desk: the local GUI
 
-A local, single-user window onto what Market Sentinel already produces. This
-release ships the server and its API. **The screens are not built yet**: the
-page it serves says so. The design rules for them are in
+A local, single-user window onto what Market Sentinel already produces: a
+server, its API and the screens. The design rules are in
 [gui-design.md](gui-design.md).
 
 - [Start and stop](#start-and-stop)
+- [Screens](#screens)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Rebuilding the screens](#rebuilding-the-screens)
 - [The token and what protects it](#the-token-and-what-protects-it)
 - [Reader and writer](#reader-and-writer)
 - [Using it from another machine](#using-it-from-another-machine)
@@ -30,6 +32,59 @@ Settings are under `gui:` in [config.yaml](reference.md#sentinel-desk).
 Pipeline scripts and `gui_api.py` are reloaded when they change, so a
 self-update is picked up on the next request. A change to `gui_server.py`
 itself needs a restart.
+
+## Screens
+
+| Screen | What it shows |
+|---|---|
+| Today | Regime per market, run health and warnings, portfolio value, today's reports, events and live IPOs, open calls |
+| Reports | The India, US and weekly reports as sections, for the latest or an archived date |
+| Ideas | Today's ideas and near misses across both markets; selecting one opens its chart, features, research and news |
+| Calls | Published calls, filtered by market, status and ruleset version, with a summary per market |
+| Portfolio | Totals, holdings with their FIFO lots, allocation, and market versus stock picking |
+| Ledger | Every trade, cash and IPO row with the ids `/list` shows; Buy, Sell, Deposit, Withdraw, FX, Alias, Price, Undo, Void and Restore |
+
+The other sidebar entries say "Arrives in the next update".
+
+Each form shows the Telegram command it will run. Buy and Sell show Python's
+preview of fees and tax before **Register** turns on. Voiding shows what will be
+voided and needs a second click. On a reader every write control is off.
+
+Under 768px wide the sidebar becomes a tab bar and the inspector a sheet. The
+theme follows the system unless you pick Light or Dark at the foot of the
+sidebar.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| Cmd K (Ctrl K elsewhere) | Command palette: screens, tickers, Terminal codes such as `des TCS`, ledger verbs such as `buy RELIANCE 12 1418` |
+| Cmd I (Ctrl I) | Show or hide the inspector |
+| Esc | Close the sheet, menu or inspector |
+| `g` then `t`, `r`, `p`, `l`, `c` | Today, Reports, Portfolio, Ledger, Calls |
+| `/` | Search the table |
+| Up, Down, Enter | Move the row selection, open the row |
+| `?` | The list of shortcuts |
+
+## Rebuilding the screens
+
+The built page in `gui/dist/` is committed, so running Sentinel Desk needs no
+Node. Changing anything under `gui/` does:
+
+```bash
+cd gui
+npm ci              # first time only
+npm run check       # typecheck, tests, build, and write dist/BUILD_HASH
+```
+
+The server picks up a new `dist/` on the next page load. For live reload, start
+the Python server and then, in `gui/`:
+
+```bash
+SENTINEL_TOKEN="$(python3 ../scripts/gui_server.py token)" npm run dev
+```
+
+The frontend only formats. Money, percentages and levels come from Python.
 
 ## The token and what protects it
 

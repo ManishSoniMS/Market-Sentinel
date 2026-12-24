@@ -19,3 +19,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .claude/settings.local.json
+
+# frontend packages; gui/dist is committed
+/gui/node_modules/

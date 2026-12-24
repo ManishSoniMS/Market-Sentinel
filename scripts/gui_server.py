@@ -337,7 +337,10 @@ class Handler(BaseHTTPRequestHandler):
         if target.endswith(".html"):
             meta = (f'<meta name="sentinel-token" '
                     f'content="{self.server.token}">').encode()
-            body = body.replace(b"<head>", b"<head>\n" + meta, 1)
+            # the built page carries a placeholder tag; an older page has none
+            slot = b'<meta name="sentinel-token" content="__SENTINEL_TOKEN__">'
+            body = (body.replace(slot, meta, 1) if slot in body
+                    else body.replace(b"<head>", b"<head>\n" + meta, 1))
             return self._send(200, body, "text/html; charset=utf-8",
                               [("Content-Security-Policy", CSP),
                                ("Cache-Control", "no-store")])

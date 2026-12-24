@@ -94,8 +94,9 @@ def analyse() -> None:
     rets = px.pct_change().dropna(how="all")
 
     # ---- weights (by market value, falling back to cost) ----
-    mv = np.array([p.get("market_value") or p["invested"] for p in positions],
-                  dtype=float)
+    # value_inr, because a US holding's market_value is in dollars
+    mv = np.array([p.get("value_inr", p.get("market_value") or p["invested"])
+                   for p in positions], dtype=float)
     have = [s in rets.columns for s in syms]
     if not any(have):
         print("[risk] no return data for any holding")

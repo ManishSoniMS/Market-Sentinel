@@ -269,7 +269,11 @@ market-sentinel/
 ├── config.local.yaml          YOUR values, deep-merged over config.yaml — gitignored
 ├── config.local.example.yaml  which keys belong in config.local.yaml, placeholders only
 ├── requirements.txt
-├── gui/index.html             Sentinel Desk placeholder page (dist/ replaces it once built)
+├── gui/                       Sentinel Desk screens (React and TypeScript)
+│   ├── src/                   ui/ components, shell/, screens/, lib/, styles/, test/
+│   ├── dist/                  the committed build the server serves, with BUILD_HASH
+│   ├── index.html             page template; the server puts the token in it
+│   └── package.json, package-lock.json, vite.config.ts, tsconfig.json
 ├── calendar/
 │   ├── nse_holidays.csv       NSE holidays, TRACKED (verify each January, commit)
 │   └── global_events.yaml     FOMC, ECB, BoJ, RBI, US CPI and jobs dates, TRACKED (update each January)
@@ -277,7 +281,7 @@ market-sentinel/
 │
 ├── docs/
 │   ├── how-it-works.md        plain English, then technical
-│   ├── gui.md                 Sentinel Desk: the local server, security, jobs
+│   ├── gui.md                 Sentinel Desk: screens, shortcuts, server, security, jobs
 │   ├── gui-design.md          design rules for the GUI screens
 │   ├── sources.md             each data source's terms, quoted, and why it is allowed or refused
 │   ├── setup.md               complete setup
@@ -305,6 +309,7 @@ market-sentinel/
 │   ├── gui.sh                 start Sentinel Desk
 │   ├── gui_server.py          loopback HTTP server: security, routes, static files
 │   ├── gui_api.py             one function per endpoint; no HTTP inside
+│   ├── gui_build_hash.mjs     writes gui/dist/BUILD_HASH after a frontend build
 │   ├── archive_reports.py     daily report snapshots into out/archive/
 │   │
 │   ├── analyst_prompt_daily.md    the India research contract

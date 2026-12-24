@@ -24,7 +24,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 FILES = ["report.json", "report_us.json", "week_ahead.json",
          "scorecard.json", "ipo_analysis.json", "charts.json",
-         "pre_gate.json"]
+         "pre_gate.json", "market_context.json", "ipo.json", "intl.json",
+         "value.json", "attribution.json", "compliance.json", "risk.json",
+         "capital.json", "market_status.json"]
 DEFAULT_DAYS = 90
 
 

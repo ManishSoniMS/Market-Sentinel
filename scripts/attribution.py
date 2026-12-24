@@ -79,17 +79,23 @@ def load_calls() -> list:
 # ------------------------------------------------------- 1. follow-through
 def follow_through(positions: list, calls: list) -> dict:
     ever_called = {norm(c["ticker"]) for c in calls}
-    total_val = sum(p.get("market_value") or p.get("invested", 0)
-                    for p in positions) or 1
+    # rupee figures from portfolio.positions(); a snapshot written before
+    # they existed only has the native ones
+    def value(p):
+        return p.get("value_inr",
+                     p.get("market_value") or p.get("invested", 0))
+
+    total_val = sum(value(p) for p in positions) or 1
 
     followed, self_picked = [], []
     for p in positions:
-        val = p.get("market_value") or p.get("invested", 0)
+        val = value(p)
+        cost = p.get("invested_inr", p.get("invested", 0))
         rec = {
             "ticker": p["ticker"],
             "value_inr": round(val, 2),
-            "invested_inr": round(p.get("invested", 0), 2),
-            "pnl_inr": round(val - p.get("invested", 0), 2),
+            "invested_inr": round(cost, 2),
+            "pnl_inr": round(val - cost, 2),
             "unrealized_pct": p.get("unrealized_pct"),
             "weight_pct": round(100 * val / total_val, 1),
         }
